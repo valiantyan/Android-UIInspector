@@ -336,8 +336,11 @@ public final class WindowCollector {
 
         JSONArray children = new JSONArray();
         if (depth < 64 && budget[0] > 0) {
+            java.util.Set<View> embeddedInterop = null;
             if (ComposeInspector.isComposeHostView(view)) {
-                JSONArray composeKids = ComposeInspector.collectComposeChildren(view, loc[0], loc[1]);
+                embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
+                JSONArray composeKids = ComposeInspector.collectComposeChildren(
+                        view, loc[0], loc[1], fragmentMap, embeddedInterop, depth);
                 for (int i = 0; i < composeKids.length(); i++) {
                     children.put(composeKids.get(i));
                 }
@@ -367,12 +370,13 @@ public final class WindowCollector {
                         }
                         Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
                         for (int i = 0; i < n && budget[0] > 0; i++) {
+                            if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
                             children.put(buildViewNodeJson(sorted[i], fragmentMap, depth + 1, budget));
                         }
                     } else {
                         for (int i = 0; i < count && budget[0] > 0; i++) {
                             View child = vg.getChildAt(i);
-                            if (child != null) {
+                            if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
                                 children.put(buildViewNodeJson(child, fragmentMap, depth + 1, budget));
                             }
                         }
@@ -399,6 +403,9 @@ public final class WindowCollector {
         if (lp instanceof WindowManager.LayoutParams) {
             WindowManager.LayoutParams wlp = (WindowManager.LayoutParams) lp;
             if (wlp.type == WindowManager.LayoutParams.TYPE_TOAST) return "Toast";
+            if (wlp.type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
+                return "PopupWindow";
+            }
             if (wlp.type == WindowManager.LayoutParams.TYPE_APPLICATION_PANEL
                     || wlp.type == WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL) {
                 return "PopupWindow";

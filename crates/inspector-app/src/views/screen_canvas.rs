@@ -28,7 +28,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         })
         .unwrap_or((FALLBACK_PREVIEW_W, FALLBACK_PREVIEW_H));
 
-    let scale = (avail_w / screen_w).min(avail_h / screen_h);
+    let fit_scale = (avail_w / screen_w).min(avail_h / screen_h);
+    let scale = app.canvas_zoom.unwrap_or(fit_scale).clamp(0.15, 3.0);
     let disp_w = (screen_w * scale).round().max(1.0);
     let disp_h = (screen_h * scale).round().max(1.0);
 
@@ -99,6 +100,21 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             };
             let local_x: f32 = (ev.position.x - origin.x).into();
             let local_y: f32 = (ev.position.y - origin.y).into();
+            if this.color_picker_active {
+                let next_hex =
+                    if local_x >= 0.0 && local_y >= 0.0 && local_x <= disp_w && local_y <= disp_h {
+                        this.screenshot_image.as_ref().and_then(|img| {
+                            sample_bgra_hex(img, local_x / disp_w, local_y / disp_h)
+                        })
+                    } else {
+                        None
+                    };
+                if this.picked_color_hex != next_hex {
+                    this.picked_color_hex = next_hex;
+                    cx.notify();
+                }
+                return;
+            }
             let next_hover =
                 if local_x >= 0.0 && local_y >= 0.0 && local_x <= disp_w && local_y <= disp_h {
                     let dev_x = (local_x / scale).round() as i32;
@@ -122,6 +138,17 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 };
                 let local_x: f32 = (ev.position.x - origin.x).into();
                 let local_y: f32 = (ev.position.y - origin.y).into();
+                if this.color_picker_active {
+                    if let Some(hex) = this
+                        .screenshot_image
+                        .as_ref()
+                        .and_then(|img| sample_bgra_hex(img, local_x / disp_w, local_y / disp_h))
+                    {
+                        this.picked_color_hex = Some(hex.clone());
+                        this.copy_to_clipboard(&hex, "像素色值", cx);
+                    }
+                    return;
+                }
                 let dev_x = (local_x / scale).round() as i32;
                 let dev_y = (local_y / scale).round() as i32;
                 if let Some(stack) = this
@@ -148,6 +175,17 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 };
                 let local_x: f32 = (ev.position.x - origin.x).into();
                 let local_y: f32 = (ev.position.y - origin.y).into();
+                if this.color_picker_active {
+                    if let Some(hex) = this
+                        .screenshot_image
+                        .as_ref()
+                        .and_then(|img| sample_bgra_hex(img, local_x / disp_w, local_y / disp_h))
+                    {
+                        this.picked_color_hex = Some(hex.clone());
+                        this.copy_to_clipboard(&hex, "像素色值", cx);
+                    }
+                    return;
+                }
                 let dev_x = (local_x / scale).round() as i32;
                 let dev_y = (local_y / scale).round() as i32;
                 if let Some(hit_id) = this
@@ -424,8 +462,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_1()
                 .pb_1()
                 .border_b_1()
                 .border_color(rgb(0x1e293b))
@@ -433,43 +473,139 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("实时画面（悬停预览 / 点击拾取）"),
+                        .child("实时画面"),
                 )
                 .child(
                     div()
-                        .id("toggle-all-bounds")
-                        .role(Role::Button)
-                        .accessibility_id("toggle-all-bounds")
-                        .aria_label(if app.show_all_bounds {
-                            "全部边框: 开"
-                        } else {
-                            "全部边框: 关"
-                        })
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(if app.show_all_bounds {
-                            rgb(0x0369a1)
-                        } else {
-                            rgb(0x1e293b)
-                        })
-                        .cursor_pointer()
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_all_bounds = !this.show_all_bounds;
-                            this.source_config.show_all_bounds = this.show_all_bounds;
-                            this.save_source_config(cx);
-                            cx.notify();
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(app.color_picker_active.then(|| {
+                            let hex_txt = app
+                                .picked_color_hex
+                                .clone()
+                                .unwrap_or_else(|| "移动吸色".into());
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(rgb(0x334155))
+                                .text_xs()
+                                .text_color(rgb(0xfde68a))
+                                .child(hex_txt)
                         }))
-                        .child("全部边框"),
+                        .child(
+                            div()
+                                .id("btn-color-picker")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if app.color_picker_active {
+                                    rgb(0xb45309)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.color_picker_active = !this.color_picker_active;
+                                    if !this.color_picker_active {
+                                        this.picked_color_hex = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("取色"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-zoom-out")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x1e293b))
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let cur = this.canvas_zoom.unwrap_or(fit_scale);
+                                    this.canvas_zoom = Some((cur * 0.8).max(0.2));
+                                    cx.notify();
+                                }))
+                                .child("-"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-zoom-fit")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if app.canvas_zoom.is_none() {
+                                    rgb(0x0369a1)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.canvas_zoom = None;
+                                    cx.notify();
+                                }))
+                                .child("适应"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-zoom-in")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(0x1e293b))
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let cur = this.canvas_zoom.unwrap_or(fit_scale);
+                                    this.canvas_zoom = Some((cur * 1.25).min(2.5));
+                                    cx.notify();
+                                }))
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-all-bounds")
+                                .role(Role::Button)
+                                .accessibility_id("toggle-all-bounds")
+                                .aria_label(if app.show_all_bounds {
+                                    "全部边框: 开"
+                                } else {
+                                    "全部边框: 关"
+                                })
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if app.show_all_bounds {
+                                    rgb(0x0369a1)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_all_bounds = !this.show_all_bounds;
+                                    this.source_config.show_all_bounds = this.show_all_bounds;
+                                    this.save_source_config(cx);
+                                    cx.notify();
+                                }))
+                                .child("全部边框"),
+                        ),
                 ),
         )
         .child(
             div()
+                .id("canvas-scroll")
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_hidden()
+                .overflow_scroll()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -505,6 +641,26 @@ fn clip_rect_to_stage(
         return None;
     }
     Some((left * scale, top * scale, w * scale, h * scale))
+}
+
+fn sample_bgra_hex(img: &gpui::RenderImage, norm_x: f32, norm_y: f32) -> Option<String> {
+    let bytes = img.as_bytes(0)?;
+    let dim = img.size(0);
+    let w: i32 = dim.width.into();
+    let h: i32 = dim.height.into();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let px_x = (norm_x.clamp(0.0, 0.9999) * w as f32) as usize;
+    let px_y = (norm_y.clamp(0.0, 0.9999) * h as f32) as usize;
+    let off = (px_y * w as usize + px_x) * 4;
+    if off + 3 >= bytes.len() {
+        return None;
+    }
+    let b = bytes[off];
+    let g = bytes[off + 1];
+    let r = bytes[off + 2];
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
 fn collect_visible_rects(node: &UiNode, out: &mut Vec<Rect>, depth: usize) {

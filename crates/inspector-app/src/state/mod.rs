@@ -129,6 +129,9 @@ pub struct InspectorApp {
     pub tree_scroll_handle: ScrollHandle,
     pub pending_scroll_to_selected: bool,
     pub show_all_bounds: bool,
+    pub canvas_zoom: Option<f32>,
+    pub color_picker_active: bool,
+    pub picked_color_hex: Option<String>,
     pub auto_refresh: bool,
     pub use_dp_unit: bool,
     pub dirty_edits: bool,
@@ -481,6 +484,9 @@ impl InspectorApp {
             tree_scroll_handle: ScrollHandle::new(),
             pending_scroll_to_selected: false,
             show_all_bounds: source_config.show_all_bounds,
+            canvas_zoom: None,
+            color_picker_active: false,
+            picked_color_hex: None,
             auto_refresh: source_config.auto_refresh,
             use_dp_unit: source_config.use_dp_unit,
             dirty_edits: false,
@@ -665,9 +671,15 @@ impl Render for InspectorApp {
                                 let hint_text = if self.dirty_edits {
                                     "● 存在内存热修改"
                                 } else if self.screen == AppScreen::Launcher {
-                                    "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
-                                } else {
+                                    if cfg!(target_os = "macos") {
+                                        "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
+                                    } else {
+                                        "Ctrl+R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
+                                    }
+                                } else if cfg!(target_os = "macos") {
                                     "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
+                                } else {
+                                    "Ctrl+R 刷新 · Ctrl+F 搜索 · ↑↓ 遍历"
                                 };
                                 div()
                                     .id("status-dirty-indicator")

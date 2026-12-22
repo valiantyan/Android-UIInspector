@@ -12,6 +12,15 @@
 - **零插件跳转源码**：按包名记住本地 Android 源码目录，自动索引 XML 布局（`View.getSourceLayoutResId` + `@+id/`）、Activity/Fragment/自定义 View 类及 Compose 文件行号，直连唤起 Android Studio / Zed / VS Code。
 - **纯 ADB 只读降级**：连接 Release 包或受限 ROM 时自动降级为 `screencap` + `uiautomator` 只读查看。
 
+## 安装使用（macOS Apple Silicon / arm64）
+
+1. 前往 [Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载 `Android-UI-Inspector-1.0.0-macos-arm64.dmg`，双击挂载后将 `Android UI Inspector.app` 拖入 `Applications`（应用程序）。
+2. 当前版本使用 ad-hoc 本地签名，首次从浏览器下载打开若触发 Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
+   ```bash
+   xattr -cr "/Applications/Android UI Inspector.app"
+   ```
+3. 需本机已安装 Android `adb`（Platform-Tools）并在手机端开启 USB 调试。
+
 ## 构建与运行
 
 ```bash
