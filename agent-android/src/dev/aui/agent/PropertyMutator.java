@@ -5,6 +5,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -195,6 +196,65 @@ public final class PropertyMutator {
                 if (recordUndo) saveOnce(nodeId, key, lp.height);
                 lp.height = requireInt(raw);
                 view.setLayoutParams(lp);
+                break;
+            }
+            case "width_mode":
+            case "height_mode": {
+                ViewGroup.LayoutParams lp = view.getLayoutParams();
+                if (lp == null) throw new IllegalStateException("View has no LayoutParams");
+                boolean isW = "width_mode".equals(key);
+                if (recordUndo) saveOnce(nodeId, isW ? "width" : "height", isW ? lp.width : lp.height);
+                String mode = String.valueOf(raw);
+                int nextDim;
+                if ("MATCH_PARENT".equalsIgnoreCase(mode)) {
+                    nextDim = ViewGroup.LayoutParams.MATCH_PARENT;
+                } else if ("WRAP_CONTENT".equalsIgnoreCase(mode)) {
+                    nextDim = ViewGroup.LayoutParams.WRAP_CONTENT;
+                } else {
+                    nextDim = Math.max(0, isW ? view.getWidth() : view.getHeight());
+                }
+                if (isW) lp.width = nextDim;
+                else lp.height = nextDim;
+                view.setLayoutParams(lp);
+                break;
+            }
+            case "clip_children": {
+                if (!(view instanceof ViewGroup)) throw new IllegalArgumentException("Not a ViewGroup");
+                ViewGroup vg = (ViewGroup) view;
+                if (recordUndo) saveOnce(nodeId, key, vg.getClipChildren());
+                vg.setClipChildren(Boolean.TRUE.equals(raw));
+                break;
+            }
+            case "clip_to_padding": {
+                if (!(view instanceof ViewGroup)) throw new IllegalArgumentException("Not a ViewGroup");
+                ViewGroup vg = (ViewGroup) view;
+                if (recordUndo) saveOnce(nodeId, key, vg.getClipToPadding());
+                vg.setClipToPadding(Boolean.TRUE.equals(raw));
+                break;
+            }
+            case "elevation":
+                if (recordUndo) saveOnce(nodeId, key, view.getElevation());
+                view.setElevation(Math.max(0f, requireFiniteFloat(raw)));
+                break;
+            case "scale_type": {
+                if (!(view instanceof ImageView)) throw new IllegalArgumentException("Not an ImageView");
+                ImageView iv = (ImageView) view;
+                if (recordUndo) saveOnce(nodeId, key, iv.getScaleType().name());
+                iv.setScaleType(ImageView.ScaleType.valueOf(String.valueOf(raw)));
+                break;
+            }
+            case "max_lines": {
+                if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
+                TextView tv = (TextView) view;
+                if (recordUndo) saveOnce(nodeId, key, tv.getMaxLines());
+                tv.setMaxLines(Math.max(1, requireInt(raw)));
+                break;
+            }
+            case "include_font_padding": {
+                if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
+                TextView tv = (TextView) view;
+                if (recordUndo) saveOnce(nodeId, key, tv.getIncludeFontPadding());
+                tv.setIncludeFontPadding(Boolean.TRUE.equals(raw));
                 break;
             }
             case "visibility": {

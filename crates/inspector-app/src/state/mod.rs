@@ -1,5 +1,5 @@
 mod events;
-mod properties;
+pub mod properties;
 mod session;
 mod source;
 
@@ -23,6 +23,38 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeQuickFilter {
+    All,
+    Custom,
+    Compose,
+    ZeroSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    Error,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditDiffRecord {
+    pub node_id: u64,
+    pub node_label: String,
+    pub key: String,
+    pub original_raw: PropertyValue,
+    pub current_raw: PropertyValue,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -81,6 +113,9 @@ pub struct InspectorApp {
     pub adb_logs: VecDeque<AdbLogEntry>,
     pub unread_error_count: usize,
     pub show_log_panel: bool,
+    pub log_filter: LogFilter,
+    pub log_scroll_handle: ScrollHandle,
+    pub pending_log_scroll_bottom: bool,
 
     pub snapshot: Option<Snapshot>,
     pub cached_page_badges: Vec<PageBadge>,
@@ -90,18 +125,28 @@ pub struct InspectorApp {
     pub collapsed_nodes: HashSet<u64>,
     pub compact_system_tree: bool,
     pub hide_invisible_nodes: bool,
+    pub tree_quick_filter: TreeQuickFilter,
     pub tree_scroll_handle: ScrollHandle,
     pub pending_scroll_to_selected: bool,
     pub show_all_bounds: bool,
     pub auto_refresh: bool,
+    pub use_dp_unit: bool,
     pub dirty_edits: bool,
     pub dirty_nodes: HashSet<u64>,
+    pub edit_diffs: HashMap<(u64, String), EditDiffRecord>,
+    pub show_diff_drawer: bool,
+    pub canvas_hit_menu: Option<(f32, f32, Vec<u64>)>,
+    pub show_process_switcher: bool,
+    pub show_source_menu: bool,
+    pub show_ide_menu: bool,
+    pub installed_ides: Vec<PathBuf>,
     pub busy_op: BusyOp,
     pub(crate) pending_refresh: Option<PendingRefresh>,
     pub(crate) scan_gen: u64,
     pub(crate) session_gen: u64,
     pub(crate) edit_seq: Arc<AtomicU64>,
     pub status_text: String,
+    pub status_level: StatusLevel,
 
     pub screen_render_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub canvas_container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -130,9 +175,29 @@ impl InspectorApp {
         self.session.as_deref().map(InspectorSession::mode)
     }
 
+    pub fn set_status(&mut self, level: StatusLevel, msg: impl Into<String>) {
+        self.status_level = level;
+        self.status_text = msg.into();
+    }
+
+    pub fn close_popovers(&mut self) {
+        self.canvas_hit_menu = None;
+        self.show_process_switcher = false;
+        self.show_source_menu = false;
+        self.show_ide_menu = false;
+    }
+
+    pub fn toggle_dp_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.use_dp_unit = !self.use_dp_unit;
+        self.source_config.use_dp_unit = self.use_dp_unit;
+        self.save_source_config(cx);
+        self.rebuild_property_editors(window, cx);
+        cx.notify();
+    }
+
     pub fn copy_to_clipboard(&mut self, text: &str, label: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-        self.status_text = format!("已复制{label}: {text}");
+        self.set_status(StatusLevel::Success, format!("已复制{label}: {text}"));
         cx.notify();
     }
 
@@ -185,7 +250,47 @@ impl InspectorApp {
             return;
         }
 
+        if cmd_or_ctrl && key.eq_ignore_ascii_case("g") && self.screen == AppScreen::Workspace {
+            let matches = views::hierarchy_tree::matching_node_ids(self);
+            if !matches.is_empty() {
+                let backwards = ev.keystroke.modifiers.shift;
+                let cur_idx = self
+                    .selected_node_id
+                    .and_then(|cur| matches.iter().position(|&id| id == cur));
+                let next_idx = match cur_idx {
+                    Some(i) if backwards => {
+                        if i == 0 {
+                            matches.len() - 1
+                        } else {
+                            i - 1
+                        }
+                    }
+                    Some(i) => (i + 1) % matches.len(),
+                    None => 0,
+                };
+                self.select_node(matches[next_idx], window, cx);
+                self.set_status(
+                    StatusLevel::Info,
+                    format!("搜索命中 {}/{}", next_idx + 1, matches.len()),
+                );
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if key == "escape" {
+            if self.canvas_hit_menu.is_some()
+                || self.show_process_switcher
+                || self.show_source_menu
+                || self.show_ide_menu
+                || self.show_diff_drawer
+            {
+                self.close_popovers();
+                self.show_diff_drawer = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if !self.tree_filter_text.is_empty() {
                 self.clear_tree_filter(window, cx);
                 cx.stop_propagation();
@@ -361,6 +466,9 @@ impl InspectorApp {
             adb_logs: VecDeque::new(),
             unread_error_count: 0,
             show_log_panel: false,
+            log_filter: LogFilter::All,
+            log_scroll_handle: ScrollHandle::new(),
+            pending_log_scroll_bottom: false,
             snapshot: None,
             cached_page_badges: Vec::new(),
             screenshot_image: None,
@@ -369,18 +477,28 @@ impl InspectorApp {
             collapsed_nodes: HashSet::new(),
             compact_system_tree: source_config.compact_system_tree,
             hide_invisible_nodes: source_config.hide_invisible_nodes,
+            tree_quick_filter: TreeQuickFilter::All,
             tree_scroll_handle: ScrollHandle::new(),
             pending_scroll_to_selected: false,
             show_all_bounds: source_config.show_all_bounds,
             auto_refresh: source_config.auto_refresh,
+            use_dp_unit: source_config.use_dp_unit,
             dirty_edits: false,
             dirty_nodes: HashSet::new(),
+            edit_diffs: HashMap::new(),
+            show_diff_drawer: false,
+            canvas_hit_menu: None,
+            show_process_switcher: false,
+            show_source_menu: false,
+            show_ide_menu: false,
+            installed_ides: inspector_source::detect_installed_ides(),
             busy_op: BusyOp::Idle,
             pending_refresh: None,
             scan_gen: 0,
             session_gen: 0,
             edit_seq: Arc::new(AtomicU64::new(0)),
             status_text: "正在扫描已连接的 Android 设备...".to_string(),
+            status_level: StatusLevel::Info,
             screen_render_bounds: Rc::new(Cell::new(None)),
             canvas_container_bounds: Rc::new(Cell::new(None)),
             root_focus_handle,
@@ -482,6 +600,10 @@ impl Render for InspectorApp {
             .text_sm()
             .child(body)
             .children(
+                self.show_diff_drawer
+                    .then(|| views::diff_drawer::render(self, cx)),
+            )
+            .children(
                 self.show_log_panel
                     .then(|| views::log_panel::render_drawer(self, cx)),
             )
@@ -498,7 +620,31 @@ impl Render for InspectorApp {
                     .border_color(rgb(0x1e293b))
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child(
+                    .child({
+                        let status_color = match self.status_level {
+                            StatusLevel::Info => {
+                                if self.status_text.contains("失败")
+                                    || self.status_text.contains("错误")
+                                    || self.status_text.contains("无效")
+                                    || self.status_text.contains("断开")
+                                {
+                                    rgb(0xfca5a5)
+                                } else if self.status_text.contains("已")
+                                    || self.status_text.contains("成功")
+                                {
+                                    rgb(0x86efac)
+                                } else if self.status_text.contains("降级")
+                                    || self.status_text.contains("未")
+                                {
+                                    rgb(0xfde68a)
+                                } else {
+                                    rgb(0x94a3b8)
+                                }
+                            }
+                            StatusLevel::Success => rgb(0x86efac),
+                            StatusLevel::Warn => rgb(0xfde68a),
+                            StatusLevel::Error => rgb(0xfca5a5),
+                        };
                         div()
                             .id("status-bar-text")
                             .role(Role::Status)
@@ -506,8 +652,9 @@ impl Render for InspectorApp {
                             .aria_label(self.status_text.clone())
                             .min_w_0()
                             .truncate()
-                            .child(self.status_text.clone()),
-                    )
+                            .text_color(status_color)
+                            .child(self.status_text.clone())
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
@@ -546,6 +693,7 @@ impl Render for InspectorApp {
                                         this.show_log_panel = !this.show_log_panel;
                                         if this.show_log_panel {
                                             this.unread_error_count = 0;
+                                            this.pending_log_scroll_bottom = true;
                                         }
                                         cx.notify();
                                     }))

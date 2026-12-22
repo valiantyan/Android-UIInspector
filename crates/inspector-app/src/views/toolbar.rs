@@ -1,4 +1,4 @@
-use crate::state::InspectorApp;
+use crate::state::{BusyOp, InspectorApp};
 use crate::views::action_btn;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
@@ -38,7 +38,18 @@ pub fn render(
         .unwrap_or_else(|| "Android".into());
 
     let is_connected = app.session.is_some();
-    let can_reset_all = is_connected && app.dirty_edits;
+    let is_read_only = matches!(
+        app.connection_mode(),
+        Some(ConnectionMode::ReadOnlyFallback { .. })
+    );
+    let is_refreshing = app.busy_op == BusyOp::RefreshingSnapshot;
+    let can_reset_all =
+        is_connected && !is_read_only && (app.dirty_edits || !app.edit_diffs.is_empty());
+    let reset_all_label = if !app.dirty_nodes.is_empty() {
+        format!("还原全部热改 ({})", app.dirty_nodes.len())
+    } else {
+        "还原全部热改".to_string()
+    };
 
     let left_bar = div()
         .flex()
@@ -55,20 +66,67 @@ pub fn render(
         .child({
             let full_target = format!("{device_label} · {target_label}");
             div()
-                .id("workspace-target-label")
-                .role(Role::Label)
-                .accessibility_id("workspace-target-label")
-                .aria_label(full_target.clone())
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0x172554))
-                .border_1()
-                .border_color(rgb(0x1d4ed8))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(0x93c5fd))
-                .child(full_target)
+                .relative()
+                .child(
+                    div()
+                        .id("workspace-target-label")
+                        .role(Role::Label)
+                        .accessibility_id("workspace-target-label")
+                        .aria_label(full_target.clone())
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x172554))
+                        .border_1()
+                        .border_color(rgb(0x1d4ed8))
+                        .hover(|s| s.border_color(rgb(0x38bdf8)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x93c5fd))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = !this.show_process_switcher;
+                            this.close_popovers();
+                            this.show_process_switcher = next;
+                            cx.notify();
+                        }))
+                        .child(format!("{full_target} ▾")),
+                )
+                .children(app.show_process_switcher.then(|| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(gpui::px(30.0))
+                        .w(gpui::px(280.0))
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_xs()
+                        .children(app.processes.iter().enumerate().map(|(idx, p)| {
+                            let active = app.selected_process_idx == Some(idx);
+                            div()
+                                .id(SharedString::from(format!("quick-proc-{idx}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(if active { rgb(0x1d4ed8) } else { rgb(0x0f172a) })
+                                .hover(|s| s.bg(rgb(0x1e293b)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.show_process_switcher = false;
+                                    if !active {
+                                        this.connect_process(idx, window, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(p.display_label())
+                        }))
+                }))
         })
         .child(
             div()
@@ -107,26 +165,34 @@ pub fn render(
         .gap_2()
         .child(action_btn(
             "btn-refresh-snap",
-            "刷新 (⌘R)",
+            if is_refreshing {
+                "刷新中…"
+            } else if cfg!(target_os = "macos") {
+                "刷新 (⌘R)"
+            } else {
+                "刷新 (Ctrl+R)"
+            },
             rgb(0x1e293b),
-            is_connected,
+            is_connected && !is_refreshing,
             cx.listener(|this, _, window, cx| this.refresh_snapshot(None, window, cx)),
         ))
         .child(action_btn(
             "btn-auto-sync",
-            if app.auto_refresh {
+            if app.auto_refresh && !is_read_only {
                 "自动同步: 开"
             } else {
                 "自动同步: 关"
             },
-            if app.auto_refresh {
+            if app.auto_refresh && !is_read_only {
                 rgb(0x0f766e)
             } else {
                 rgb(0x334155)
             },
-            true,
+            !is_read_only,
             cx.listener(|this, _, _, cx| {
                 this.auto_refresh = !this.auto_refresh;
+                this.source_config.auto_refresh = this.auto_refresh;
+                this.save_source_config(cx);
                 let enabled = this.auto_refresh;
                 if let Some(session) = this.session.clone() {
                     cx.background_executor()
@@ -140,7 +206,7 @@ pub fn render(
         ))
         .child(action_btn(
             "btn-reset-all",
-            "还原全部热改",
+            reset_all_label,
             if can_reset_all {
                 rgb(0x9a3412)
             } else {
@@ -149,21 +215,97 @@ pub fn render(
             can_reset_all,
             cx.listener(|this, _, window, cx| this.reset_all_edits(window, cx)),
         ))
-        .child(action_btn(
-            "btn-ide",
-            format!("IDE: {} ▾", app.source_config.ide_display_name()),
-            rgb(0x1e293b),
-            true,
-            cx.listener(|this, _, window, cx| this.pick_ide_app(window, cx)),
-        ));
+        .child(
+            div()
+                .relative()
+                .child(action_btn(
+                    "btn-ide",
+                    format!("IDE: {} ▾", app.source_config.ide_display_name()),
+                    rgb(0x1e293b),
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.show_ide_menu;
+                        this.close_popovers();
+                        this.show_ide_menu = next;
+                        cx.notify();
+                    }),
+                ))
+                .children(app.show_ide_menu.then(|| {
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(gpui::px(30.0))
+                        .w(gpui::px(220.0))
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_xs()
+                        .children(app.installed_ides.iter().enumerate().map(|(idx, path)| {
+                            let label = path
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            let p = path.clone();
+                            div()
+                                .id(SharedString::from(format!("ide-opt-{idx}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(|s| s.bg(rgb(0x1e293b)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_ide_menu = false;
+                                    this.source_config.ide_path = Some(p.clone());
+                                    this.save_source_config(cx);
+                                    this.status_text = format!(
+                                        "代码跳转 IDE 已设为 {}",
+                                        this.source_config.ide_display_name()
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        }))
+                        .child(
+                            div()
+                                .id("ide-opt-browse")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .border_t_1()
+                                .border_color(rgb(0x1e293b))
+                                .hover(|s| s.bg(rgb(0x1e293b)))
+                                .cursor_pointer()
+                                .text_color(rgb(0x38bdf8))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_ide_menu = false;
+                                    this.pick_ide_app(window, cx);
+                                }))
+                                .child("选择其他 IDE…"),
+                        )
+                })),
+        );
 
     let current_root = app.current_project_root();
+    let root_missing = current_root.as_ref().is_some_and(|p| !p.is_dir());
     let root_btn_label = current_root
         .as_ref()
         .and_then(|p| p.file_name())
-        .map(|n| format!("源码: {} ▾", n.to_string_lossy()))
+        .map(|n| {
+            if root_missing {
+                format!("⚠ 源码失效: {} ▾", n.to_string_lossy())
+            } else {
+                format!("源码: {} ▾", n.to_string_lossy())
+            }
+        })
         .unwrap_or_else(|| "关联源码目录…".to_string());
-    let root_btn_bg = if current_root.is_some() {
+    let root_btn_bg = if root_missing {
+        rgb(0x7f1d1d)
+    } else if current_root.is_some() {
         rgb(0x1e293b)
     } else {
         rgb(0x78350f)
@@ -183,8 +325,10 @@ pub fn render(
                 .gap_1p5()
                 .child(div().text_xs().text_color(rgb(0x94a3b8)).child("当前页面:"))
                 .children(
-                    app.cached_page_badges
-                        .iter()
+                    (!is_read_only)
+                        .then_some(app.cached_page_badges.as_slice())
+                        .into_iter()
+                        .flatten()
                         .enumerate()
                         .map(|(idx, badge)| {
                             let tag_bg = match badge.kind {
@@ -235,13 +379,122 @@ pub fn render(
                         }),
                 ),
         )
-        .child(action_btn(
-            "btn-workspace-source-root",
-            root_btn_label,
-            root_btn_bg,
-            true,
-            cx.listener(|this, _, window, cx| this.pick_project_root(window, cx)),
-        ));
+        .child(
+            div()
+                .relative()
+                .child(action_btn(
+                    "btn-workspace-source-root",
+                    root_btn_label,
+                    root_btn_bg,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.show_source_menu;
+                        this.close_popovers();
+                        this.show_source_menu = next;
+                        cx.notify();
+                    }),
+                ))
+                .children(app.show_source_menu.then(|| {
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(gpui::px(30.0))
+                        .w(gpui::px(280.0))
+                        .p_1()
+                        .rounded_md()
+                        .bg(rgb(0x0f172a))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .text_xs()
+                        .children(current_root.as_ref().map(|p| {
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_color(if root_missing {
+                                    rgb(0xfca5a5)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .truncate()
+                                .child(p.display().to_string())
+                        }))
+                        .children(
+                            app.source_config
+                                .recent_roots
+                                .iter()
+                                .enumerate()
+                                .take(5)
+                                .map(|(idx, r)| {
+                                    let p = r.clone();
+                                    let label = r
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| r.display().to_string());
+                                    div()
+                                        .id(SharedString::from(format!("src-recent-{idx}")))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .hover(|s| s.bg(rgb(0x1e293b)))
+                                        .cursor_pointer()
+                                        .child(format!("切换: {label}"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.show_source_menu = false;
+                                            this.set_project_root_dir(p.clone(), cx);
+                                        }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("src-menu-pick")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .border_t_1()
+                                .border_color(rgb(0x1e293b))
+                                .hover(|s| s.bg(rgb(0x1e293b)))
+                                .cursor_pointer()
+                                .text_color(rgb(0x38bdf8))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_source_menu = false;
+                                    this.pick_project_root(window, cx);
+                                }))
+                                .child("更换源码目录…"),
+                        )
+                        .children(current_root.as_ref().map(|_| {
+                            div()
+                                .id("src-menu-reindex")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(|s| s.bg(rgb(0x1e293b)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_source_menu = false;
+                                    this.rebuild_source_index(cx);
+                                }))
+                                .child("重建源码索引")
+                        }))
+                        .children(current_root.as_ref().map(|_| {
+                            div()
+                                .id("src-menu-clear")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .hover(|s| s.bg(rgb(0x7f1d1d)))
+                                .cursor_pointer()
+                                .text_color(rgb(0xfca5a5))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_source_menu = false;
+                                    this.clear_project_root(cx);
+                                }))
+                                .child("清除关联")
+                        }))
+                })),
+        );
 
     div()
         .w_full()
