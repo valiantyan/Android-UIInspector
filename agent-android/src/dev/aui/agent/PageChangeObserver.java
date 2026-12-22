@@ -2,11 +2,15 @@ package dev.aui.agent;
 
 import android.app.Activity;
 import android.app.Application;
+import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.CompoundButton;
+import android.widget.ImageView;
+import android.widget.TextView;
 
 import java.util.List;
 import java.util.Map;
@@ -15,7 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Watches Activity transitions, Fragment transactions, Dialog/PopupWindow show/dismiss,
- * and in-Activity layout/drawer/pager changes, pushing debounced + post-animation settle
+ * and deep in-page View/Compose state changes, pushing debounced + post-animation settle
  * PageChanged events so the desktop UI stays in sync immediately.
  */
 public final class PageChangeObserver {
@@ -26,6 +30,9 @@ public final class PageChangeObserver {
     private static final long DEBOUNCE_MS = 150;
     private static final long ANIMATION_SETTLE_MS = 380;
     private static final long POLL_MS = 250;
+    private static final int MAX_VIEW_DEPTH = 32;
+    private static final int MAX_VISIBLE_NODES = 600;
+    private static final int MAX_TEXT_SAMPLE_LEN = 128;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean installed = new AtomicBoolean(false);
@@ -125,11 +132,12 @@ public final class PageChangeObserver {
 
     private static long computeUiSignature() {
         long h = 1469598103934665603L;
+        int[] budget = new int[]{MAX_VISIBLE_NODES};
         List<View> roots = WindowCollector.getGlobalWindowViews();
         h = mix(h, roots.size());
         for (View root : roots) {
             if (root == null) continue;
-            h = hashViewShallow(root, h, 0);
+            h = hashVisibleViewTree(root, h, 0, budget);
         }
         // Include active Fragments across all live Activities so Fragment swaps always trigger refresh
         Map<View, Activity> activities = WindowCollector.buildDecorToActivityMap();
@@ -144,24 +152,72 @@ public final class PageChangeObserver {
         return h;
     }
 
-    private static long hashViewShallow(View v, long h, int depth) {
+    private static long hashVisibleViewTree(View v, long h, int depth, int[] budget) {
+        if (budget[0] <= 0) return h;
+        budget[0]--;
+
+        int vis = v.getVisibility();
         h = mix(h, System.identityHashCode(v));
-        h = mix(h, v.getVisibility());
+        h = mix(h, vis);
+        // Skip GONE/INVISIBLE subtrees (e.g., off-screen tabs) while still noticing visibility flips
+        if (vis != View.VISIBLE) {
+            return h;
+        }
+
+        h = mix(h, v.getLeft());
+        h = mix(h, v.getTop());
         h = mix(h, v.getWidth());
         h = mix(h, v.getHeight());
-        if (depth <= 4) {
-            h = mix(h, v.getScrollX());
-            h = mix(h, v.getScrollY());
+        h = mix(h, v.getScrollX());
+        h = mix(h, v.getScrollY());
+        h = mix(h, Math.round(v.getTranslationX()));
+        h = mix(h, Math.round(v.getTranslationY()));
+        h = mix(h, Math.round(v.getAlpha() * 100f));
+
+        int flags = (v.isSelected() ? 1 : 0)
+                | (v.isEnabled() ? 2 : 0)
+                | (v.isActivated() ? 4 : 0)
+                | (v.isFocused() ? 8 : 0);
+        if (v instanceof CompoundButton && ((CompoundButton) v).isChecked()) {
+            flags |= 16;
         }
-        if (depth < 6 && v instanceof ViewGroup) {
+        h = mix(h, flags);
+
+        Drawable bg = v.getBackground();
+        if (bg != null) {
+            h = mix(h, System.identityHashCode(bg.getCurrent()));
+        }
+        if (v instanceof ImageView) {
+            Drawable d = ((ImageView) v).getDrawable();
+            if (d != null) {
+                h = mix(h, System.identityHashCode(d.getCurrent()));
+            }
+        }
+        if (v instanceof TextView) {
+            CharSequence text = ((TextView) v).getText();
+            if (text != null) {
+                int len = text.length();
+                h = mix(h, len);
+                int sample = Math.min(len, MAX_TEXT_SAMPLE_LEN);
+                for (int i = 0; i < sample; i++) {
+                    h = mix(h, text.charAt(i));
+                }
+            }
+        }
+
+        if (ComposeInspector.isComposeHostView(v)) {
+            h = ComposeInspector.hashComposeTree(v, h, budget);
+        }
+
+        if (depth < MAX_VIEW_DEPTH && v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             int count = vg.getChildCount();
             h = mix(h, count);
-            int limit = Math.min(count, 16);
-            for (int i = 0; i < limit; i++) {
+            for (int i = 0; i < count; i++) {
+                if (budget[0] <= 0) break;
                 View child = vg.getChildAt(i);
                 if (child != null) {
-                    h = hashViewShallow(child, h, depth + 1);
+                    h = hashVisibleViewTree(child, h, depth + 1, budget);
                 }
             }
         }

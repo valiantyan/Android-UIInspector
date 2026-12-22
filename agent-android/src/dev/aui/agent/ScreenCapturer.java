@@ -1,23 +1,74 @@
 package dev.aui.agent;
 
+import android.app.Activity;
 import android.app.Application;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.util.DisplayMetrics;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.view.PixelCopy;
+import android.view.Surface;
 import android.view.View;
+import android.view.Window;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Composites all visible in-process windows (Activity, Dialog, PopupWindow) into a single
- * screen-aligned PNG on the main thread so hit-testing coordinates match pixel-for-pixel.
+ * screen-aligned PNG. Prefers GPU-accurate PixelCopy (API 26+) off the main thread so hardware
+ * clipping (CardView outlines, Compose shaders, Lottie) matches the physical display, falling
+ * back cleanly to View.draw(Canvas) when a window surface is unavailable.
  */
 public final class ScreenCapturer {
+    private static final long PIXEL_COPY_TIMEOUT_MS = 600;
+    private static volatile Handler pixelCopyHandler;
+
     private ScreenCapturer() {}
 
-    public static byte[] capturePng() {
+    public static final class WindowTarget {
+        final View root;
+        final Window window;
+        final Surface surface;
+        final int left;
+        final int top;
+        final int width;
+        final int height;
+
+        WindowTarget(View root, Window window, Surface surface, int left, int top, int width, int height) {
+            this.root = root;
+            this.window = window;
+            this.surface = surface;
+            this.left = left;
+            this.top = top;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    public static final class CapturePlan {
+        final int outW;
+        final int outH;
+        final float scale;
+        final List<WindowTarget> targets;
+
+        CapturePlan(int outW, int outH, float scale, List<WindowTarget> targets) {
+            this.outW = outW;
+            this.outH = outH;
+            this.scale = scale;
+            this.targets = targets;
+        }
+    }
+
+    /** Must be called on the main thread alongside WindowCollector.collectSnapshot(). */
+    public static CapturePlan preparePlanOnMainThread() {
         Application app = NodeRegistry.currentApplication();
         List<View> roots = WindowCollector.getGlobalWindowViews();
         int[] realSize = WindowCollector.getRealScreenSize(app, roots);
@@ -29,30 +80,136 @@ public final class ScreenCapturer {
         int outW = Math.max(1, Math.round(screenW * scale));
         int outH = Math.max(1, Math.round(screenH * scale));
 
-        Bitmap bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        canvas.drawColor(Color.BLACK);
-        if (scale != 1f) {
-            canvas.scale(scale, scale);
-        }
-
+        Map<View, Activity> decorToActivity = WindowCollector.buildDecorToActivityMap();
+        List<WindowTarget> targets = new ArrayList<>();
         int[] loc = new int[2];
         for (View root : roots) {
-            if (root == null || root.getVisibility() != View.VISIBLE || root.getWidth() <= 0 || root.getHeight() <= 0) {
+            if (root == null
+                    || root.getVisibility() != View.VISIBLE
+                    || root.getWidth() <= 0
+                    || root.getHeight() <= 0) {
                 continue;
             }
             root.getLocationOnScreen(loc);
-            int save = canvas.save();
-            canvas.translate(loc[0], loc[1]);
-            try {
-                root.draw(canvas);
-            } catch (Throwable ignored) {}
-            canvas.restoreToCount(save);
+            Window win = resolveWindow(root, decorToActivity);
+            Surface surface = (win == null) ? resolveSurface(root) : null;
+            targets.add(new WindowTarget(root, win, surface, loc[0], loc[1], root.getWidth(), root.getHeight()));
+        }
+        return new CapturePlan(outW, outH, scale, targets);
+    }
+
+    /** Executes PixelCopy on the caller's background thread, falling back to View.draw on main thread. */
+    public static byte[] executePlanOffMainThread(CapturePlan plan) {
+        Bitmap composite = Bitmap.createBitmap(plan.outW, plan.outH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(composite);
+        canvas.drawColor(Color.BLACK);
+
+        for (WindowTarget target : plan.targets) {
+            int dstW = Math.max(1, Math.round(target.width * plan.scale));
+            int dstH = Math.max(1, Math.round(target.height * plan.scale));
+            int dstLeft = Math.round(target.left * plan.scale);
+            int dstTop = Math.round(target.top * plan.scale);
+
+            Bitmap winBmp = tryPixelCopy(target, dstW, dstH);
+            if (winBmp != null) {
+                canvas.drawBitmap(winBmp, dstLeft, dstTop, null);
+                winBmp.recycle();
+            } else {
+                drawRootSoftwareFallback(canvas, target, plan.scale);
+            }
         }
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
-        bitmap.compress(Bitmap.CompressFormat.PNG, 90, baos);
-        bitmap.recycle();
+        composite.compress(Bitmap.CompressFormat.PNG, 90, baos);
+        composite.recycle();
         return baos.toByteArray();
+    }
+
+    private static Bitmap tryPixelCopy(WindowTarget target, int dstW, int dstH) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return null;
+        }
+        if (target.window == null && (target.surface == null || !target.surface.isValid())) {
+            return null;
+        }
+        Bitmap bmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+        try {
+            Handler handler = getPixelCopyHandler();
+            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
+                copyResult.set(result);
+                latch.countDown();
+            };
+            if (target.window != null) {
+                PixelCopy.request(target.window, bmp, listener, handler);
+            } else {
+                PixelCopy.request(target.surface, bmp, listener, handler);
+            }
+            if (latch.await(PIXEL_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    && copyResult.get() == PixelCopy.SUCCESS) {
+                return bmp;
+            }
+        } catch (Throwable ignored) {}
+        bmp.recycle();
+        return null;
+    }
+
+    private static void drawRootSoftwareFallback(Canvas canvas, WindowTarget target, float scale) {
+        try {
+            NodeRegistry.runOnMainThread(() -> {
+                int save = canvas.save();
+                if (scale != 1f) {
+                    canvas.scale(scale, scale);
+                }
+                canvas.translate(target.left, target.top);
+                try {
+                    target.root.draw(canvas);
+                } catch (Throwable ignored) {}
+                canvas.restoreToCount(save);
+                return null;
+            }, 1500);
+        } catch (Throwable ignored) {}
+    }
+
+    private static Window resolveWindow(View root, Map<View, Activity> decorToActivity) {
+        Activity act = decorToActivity.get(root);
+        if (act != null && act.getWindow() != null) {
+            return act.getWindow();
+        }
+        Object win = ComposeInspector.readField(root, "mWindow");
+        if (win instanceof Window) {
+            return (Window) win;
+        }
+        return null;
+    }
+
+    private static Surface resolveSurface(View root) {
+        try {
+            Object vri = ComposeInspector.invokeZeroArg(root, "getViewRootImpl");
+            if (vri == null) return null;
+            Object surf = ComposeInspector.readField(vri, "mSurface");
+            if (surf instanceof Surface && ((Surface) surf).isValid()) {
+                return (Surface) surf;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static Handler getPixelCopyHandler() {
+        Handler h = pixelCopyHandler;
+        if (h == null) {
+            synchronized (ScreenCapturer.class) {
+                h = pixelCopyHandler;
+                if (h == null) {
+                    HandlerThread thread = new HandlerThread("AuiPixelCopy");
+                    thread.setDaemon(true);
+                    thread.start();
+                    h = new Handler(thread.getLooper());
+                    pixelCopyHandler = h;
+                }
+            }
+        }
+        return h;
     }
 }

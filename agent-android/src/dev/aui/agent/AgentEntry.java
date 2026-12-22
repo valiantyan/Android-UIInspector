@@ -108,11 +108,16 @@ public final class AgentEntry {
                     boolean includeShot = req.optBoolean("include_screenshot", true);
                     Object[] result = NodeRegistry.runOnMainThread(() -> {
                         JSONObject snap = WindowCollector.collectSnapshot();
-                        byte[] png = includeShot ? ScreenCapturer.capturePng() : null;
-                        return new Object[]{snap, png};
+                        ScreenCapturer.CapturePlan plan = includeShot
+                                ? ScreenCapturer.preparePlanOnMainThread()
+                                : null;
+                        return new Object[]{snap, plan};
                     }, 5000);
                     JSONObject snap = (JSONObject) result[0];
-                    byte[] png = (byte[]) result[1];
+                    ScreenCapturer.CapturePlan plan = (ScreenCapturer.CapturePlan) result[1];
+                    byte[] png = plan != null
+                            ? ScreenCapturer.executePlanOffMainThread(plan)
+                            : null;
 
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "Snapshot");

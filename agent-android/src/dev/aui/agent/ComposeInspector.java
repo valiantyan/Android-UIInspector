@@ -51,6 +51,53 @@ public final class ComposeInspector {
         return children;
     }
 
+    /** Lightweight structural + text signature for Compose in-page change detection. */
+    public static long hashComposeTree(View composeView, long h, int[] budget) {
+        try {
+            Object rootLayoutNode = invokeZeroArg(composeView, "getRoot");
+            if (rootLayoutNode == null) {
+                rootLayoutNode = readField(composeView, "root");
+            }
+            if (rootLayoutNode != null) {
+                return hashLayoutNode(rootLayoutNode, h, 0, budget);
+            }
+        } catch (Throwable ignored) {}
+        return h;
+    }
+
+    private static long hashLayoutNode(Object layoutNode, long h, int depth, int[] budget) {
+        if (layoutNode == null || depth > 24 || budget[0] <= 0) {
+            return h;
+        }
+        budget[0]--;
+        h = mix(h, System.identityHashCode(layoutNode));
+        boolean placed = Boolean.TRUE.equals(invokeZeroArg(layoutNode, "isPlaced"));
+        h = mix(h, placed ? 1 : 0);
+        if (!placed && depth > 0) {
+            return h;
+        }
+        Object wObj = invokeZeroArg(layoutNode, "getWidth");
+        Object hObj = invokeZeroArg(layoutNode, "getHeight");
+        if (wObj instanceof Integer) h = mix(h, (Integer) wObj);
+        if (hObj instanceof Integer) h = mix(h, (Integer) hObj);
+        String text = extractSemanticsText(layoutNode);
+        if (text != null) {
+            h = mix(h, text.hashCode());
+        }
+        List<Object> children = getLayoutChildren(layoutNode);
+        h = mix(h, children.size());
+        for (Object child : children) {
+            if (budget[0] <= 0) break;
+            h = hashLayoutNode(child, h, depth + 1, budget);
+        }
+        return h;
+    }
+
+    private static long mix(long h, long v) {
+        h ^= v;
+        return h * 1099511628211L;
+    }
+
     public static JSONObject buildLayoutNodeJson(Object layoutNode, int hostLeft, int hostTop, int depth) throws JSONException {
         if (layoutNode == null || depth > 48) return null;
 
