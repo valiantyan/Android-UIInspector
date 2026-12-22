@@ -7,15 +7,27 @@ const MAX_ADB_LOGS: usize = 250;
 
 impl InspectorApp {
     pub fn push_adb_log(&mut self, level: LogLevel, source: &str, message: impl Into<String>) {
-        let msg = message.into();
-        if level == LogLevel::Error && !self.show_log_panel {
-            self.unread_error_count += 1;
-        }
-        self.adb_logs.push_back(AdbLogEntry {
+        self.push_adb_log_entry(AdbLogEntry {
             level,
             source: source.to_string(),
-            message: msg,
+            pid: None,
+            message: message.into(),
         });
+    }
+
+    pub fn push_adb_log_entry(&mut self, entry: AdbLogEntry) {
+        let target_pid = self.snapshot.as_ref().map(|s| s.pid);
+        let is_target_or_agent = entry.source != "logcat"
+            || entry.message.contains("AuiAgent")
+            || target_pid.is_none()
+            || entry.pid == target_pid;
+        if entry.level == LogLevel::Error && !self.show_log_panel && is_target_or_agent {
+            self.unread_error_count += 1;
+        }
+        if self.show_log_panel {
+            self.pending_log_scroll_bottom = true;
+        }
+        self.adb_logs.push_back(entry);
         while self.adb_logs.len() > MAX_ADB_LOGS {
             self.adb_logs.pop_front();
         }
@@ -123,16 +135,22 @@ impl InspectorApp {
                         }
                     }
                     if !incoming_logs.is_empty() {
-                        let mut saw_fatal = false;
+                        let target_pid = this.snapshot.as_ref().map(|s| s.pid);
+                        let mut saw_target_fatal = false;
                         for entry in incoming_logs {
-                            if entry.level == LogLevel::Error {
-                                saw_fatal = true;
+                            let relevant = entry.message.contains("AuiAgent")
+                                || target_pid.is_none()
+                                || entry.pid == target_pid;
+                            if entry.level == LogLevel::Error && relevant {
+                                saw_target_fatal = true;
                             }
-                            this.push_adb_log(entry.level, &entry.source, entry.message);
+                            this.push_adb_log_entry(entry);
                         }
-                        if saw_fatal && !this.show_log_panel {
-                            this.status_text =
-                                "检测到手机端错误/崩溃日志，点击右下角「ADB/崩溃日志」查看".into();
+                        if saw_target_fatal && !this.show_log_panel {
+                            this.set_status(
+                                super::StatusLevel::Warn,
+                                "检测到目标进程错误/崩溃日志，点击右下角「日志」查看",
+                            );
                         }
                         cx.notify();
                     }

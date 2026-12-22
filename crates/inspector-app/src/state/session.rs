@@ -174,6 +174,12 @@ impl InspectorApp {
         self.invalid_prop_keys.clear();
         self.dirty_edits = false;
         self.dirty_nodes.clear();
+        self.edit_diffs.clear();
+        self.show_diff_drawer = false;
+        self.canvas_hit_menu = None;
+        self.show_process_switcher = false;
+        self.show_source_menu = false;
+        self.show_ide_menu = false;
         self.pending_refresh = None;
         self.pending_scroll_to_selected = false;
         self.tree_filter_text.clear();
@@ -486,6 +492,12 @@ impl InspectorApp {
         self.busy_op = BusyOp::Connecting;
         self.dirty_edits = false;
         self.dirty_nodes.clear();
+        self.edit_diffs.clear();
+        self.show_diff_drawer = false;
+        self.canvas_hit_menu = None;
+        self.show_process_switcher = false;
+        self.show_source_menu = false;
+        self.show_ide_menu = false;
         self.status_text = if proc.debuggable {
             format!("正在为 {} 自动挂载零配置探针...", proc.package_name)
         } else {
@@ -695,6 +707,8 @@ impl InspectorApp {
 
     pub(super) fn sync_dirty_from_snapshot(&mut self, snap: &Snapshot) {
         self.dirty_nodes = snap.dirty_node_ids.iter().copied().collect();
+        self.edit_diffs
+            .retain(|(nid, _), _| self.dirty_nodes.contains(nid));
         self.dirty_edits = !self.dirty_nodes.is_empty();
     }
 
@@ -711,6 +725,7 @@ impl InspectorApp {
             return;
         }
         self.selected_node_id = Some(node_id);
+        self.canvas_hit_menu = None;
         self.invalid_prop_keys.clear();
         self.rebuild_property_editors(window, cx);
         cx.notify();

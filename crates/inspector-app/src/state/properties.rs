@@ -1,11 +1,157 @@
 use super::session::decode_screenshot_image;
-use super::{InspectorApp, PropertyEditorEntry};
+use super::{EditDiffRecord, InspectorApp, PropertyEditorEntry, StatusLevel};
 use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
 use inspector_protocol::{PropertyItem, PropertyValue};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+pub fn is_pixel_dimension_key(key: &str) -> bool {
+    matches!(
+        key,
+        "width"
+            | "height"
+            | "padding_left"
+            | "padding_top"
+            | "padding_right"
+            | "padding_bottom"
+            | "margin_left"
+            | "margin_top"
+            | "margin_right"
+            | "margin_bottom"
+            | "elevation"
+    )
+}
+
+pub fn format_diff_as_xml(diffs: &HashMap<(u64, String), EditDiffRecord>, density: f32) -> String {
+    let mut by_node: HashMap<u64, Vec<&EditDiffRecord>> = HashMap::new();
+    for rec in diffs.values() {
+        by_node.entry(rec.node_id).or_default().push(rec);
+    }
+    let d = if density > 0.0 { density } else { 3.0 };
+    let mut out = String::new();
+    let mut node_ids: Vec<u64> = by_node.keys().copied().collect();
+    node_ids.sort();
+    for nid in node_ids {
+        let mut recs = by_node.remove(&nid).unwrap_or_default();
+        recs.sort_by(|a, b| a.key.cmp(&b.key));
+        out.push_str(&format!("<!-- {} (#{nid}) -->\n", recs[0].node_label));
+        for rec in recs {
+            if let Some(line) = xml_attr_for(&rec.key, &rec.current_raw, d) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn xml_attr_for(key: &str, val: &PropertyValue, density: f32) -> Option<String> {
+    let to_dp = |px: i64| ((px as f32 / density).round() as i64).to_string() + "dp";
+    Some(match (key, val) {
+        ("width", PropertyValue::Int(v)) => format!("android:layout_width=\"{}\"", to_dp(*v)),
+        ("height", PropertyValue::Int(v)) => format!("android:layout_height=\"{}\"", to_dp(*v)),
+        ("padding_left", PropertyValue::Int(v)) => {
+            format!("android:paddingLeft=\"{}\"", to_dp(*v))
+        }
+        ("padding_top", PropertyValue::Int(v)) => format!("android:paddingTop=\"{}\"", to_dp(*v)),
+        ("padding_right", PropertyValue::Int(v)) => {
+            format!("android:paddingRight=\"{}\"", to_dp(*v))
+        }
+        ("padding_bottom", PropertyValue::Int(v)) => {
+            format!("android:paddingBottom=\"{}\"", to_dp(*v))
+        }
+        ("margin_left", PropertyValue::Int(v)) => {
+            format!("android:layout_marginLeft=\"{}\"", to_dp(*v))
+        }
+        ("margin_top", PropertyValue::Int(v)) => {
+            format!("android:layout_marginTop=\"{}\"", to_dp(*v))
+        }
+        ("margin_right", PropertyValue::Int(v)) => {
+            format!("android:layout_marginRight=\"{}\"", to_dp(*v))
+        }
+        ("margin_bottom", PropertyValue::Int(v)) => {
+            format!("android:layout_marginBottom=\"{}\"", to_dp(*v))
+        }
+        ("alpha", PropertyValue::Float(v)) => format!("android:alpha=\"{v:.2}\""),
+        ("elevation", PropertyValue::Float(v)) => {
+            format!(
+                "android:elevation=\"{:.0}dp\"",
+                (*v as f32 / density).round()
+            )
+        }
+        ("bg_color", PropertyValue::Color(c)) => format!("android:background=\"{c}\""),
+        ("text", PropertyValue::String(s)) => format!("android:text=\"{s}\""),
+        ("text_color", PropertyValue::Color(c)) => format!("android:textColor=\"{c}\""),
+        ("text_size_sp", PropertyValue::Float(v)) => format!("android:textSize=\"{v:.0}sp\""),
+        ("visibility", PropertyValue::String(s)) => {
+            format!("android:visibility=\"{}\"", s.to_ascii_lowercase())
+        }
+        ("max_lines", PropertyValue::Int(v)) => format!("android:maxLines=\"{v}\""),
+        ("include_font_padding", PropertyValue::Bool(b)) => {
+            format!("android:includeFontPadding=\"{b}\"")
+        }
+        ("scale_type", PropertyValue::String(s)) => {
+            format!("android:scaleType=\"{}\"", s.to_ascii_lowercase())
+        }
+        ("clip_children", PropertyValue::Bool(b)) => format!("android:clipChildren=\"{b}\""),
+        ("clip_to_padding", PropertyValue::Bool(b)) => format!("android:clipToPadding=\"{b}\""),
+        _ => return None,
+    })
+}
+
+pub fn format_diff_as_compose(
+    diffs: &HashMap<(u64, String), EditDiffRecord>,
+    density: f32,
+) -> String {
+    let d = if density > 0.0 { density } else { 3.0 };
+    let mut lines = Vec::new();
+    let mut recs: Vec<&EditDiffRecord> = diffs.values().collect();
+    recs.sort_by(|a, b| a.node_id.cmp(&b.node_id).then(a.key.cmp(&b.key)));
+    for rec in recs {
+        match (rec.key.as_str(), &rec.current_raw) {
+            ("width", PropertyValue::Int(v)) => lines.push(format!(
+                ".width({}.dp) // {}",
+                (*v as f32 / d).round() as i64,
+                rec.node_label
+            )),
+            ("height", PropertyValue::Int(v)) => lines.push(format!(
+                ".height({}.dp) // {}",
+                (*v as f32 / d).round() as i64,
+                rec.node_label
+            )),
+            ("padding_left", PropertyValue::Int(v)) => lines.push(format!(
+                ".padding(start = {}.dp)",
+                (*v as f32 / d).round() as i64
+            )),
+            ("padding_top", PropertyValue::Int(v)) => lines.push(format!(
+                ".padding(top = {}.dp)",
+                (*v as f32 / d).round() as i64
+            )),
+            ("padding_right", PropertyValue::Int(v)) => lines.push(format!(
+                ".padding(end = {}.dp)",
+                (*v as f32 / d).round() as i64
+            )),
+            ("padding_bottom", PropertyValue::Int(v)) => lines.push(format!(
+                ".padding(bottom = {}.dp)",
+                (*v as f32 / d).round() as i64
+            )),
+            ("alpha", PropertyValue::Float(v)) => lines.push(format!(".alpha({v:.2}f)")),
+            ("bg_color", PropertyValue::Color(c)) => {
+                lines.push(format!(
+                    ".background(Color(0x{}))",
+                    c.trim_start_matches('#')
+                ));
+            }
+            ("text_size_sp", PropertyValue::Float(v)) => {
+                lines.push(format!("fontSize = {v:.0}.sp"));
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
 
 impl InspectorApp {
     /// Updates property editors in-place when staying on the same node so auto-refresh or
@@ -24,6 +170,14 @@ impl InspectorApp {
             return;
         };
 
+        let density = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.density)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(3.0);
+        let use_dp = self.use_dp_unit;
+
         let mut active_keys = HashSet::new();
         for prop in &node.properties {
             if !prop.editable {
@@ -31,7 +185,7 @@ impl InspectorApp {
             }
             let key = prop.key.clone();
             active_keys.insert(key.clone());
-            let val_text = prop.value.display_text();
+            let val_text = format_editor_value(&key, &prop.value, density, use_dp);
             let template = prop.value.clone();
 
             if same_node && let Some(existing) = self.prop_editors.get_mut(&key) {
@@ -127,12 +281,24 @@ impl InspectorApp {
         let Some(entry) = self.prop_editors.get(key) else {
             return;
         };
+        let density = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.density)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(3.0);
         let raw_text = entry.input.read(cx).value().trim().to_string();
-        let parsed = match parse_value_like(&entry.value_template, &raw_text) {
+        let parsed = match parse_editor_value(
+            key,
+            &entry.value_template,
+            &raw_text,
+            density,
+            self.use_dp_unit,
+        ) {
             Ok(v) => clamp_property_value(key, v),
             Err(msg) => {
                 self.invalid_prop_keys.insert(key.to_string());
-                self.status_text = format!("属性 {key} 格式无效: {msg}");
+                self.set_status(StatusLevel::Error, format!("属性 {key} 格式无效: {msg}"));
                 cx.notify();
                 return;
             }
@@ -151,24 +317,45 @@ impl InspectorApp {
         let Some(node_id) = self.selected_node_id else {
             return;
         };
+        let density = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.density)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(3.0);
+        let scale_px = if self.use_dp_unit && is_pixel_dimension_key(&prop.key) {
+            density as f64
+        } else {
+            1.0
+        };
         // Read live editor text first so rapid consecutive clicks accumulate properly
         let base_val = self
             .prop_editors
             .get(&prop.key)
             .and_then(|e| {
                 let raw = e.input.read(cx).value().trim().to_string();
-                parse_value_like(&e.value_template, &raw).ok()
+                parse_editor_value(
+                    &prop.key,
+                    &e.value_template,
+                    &raw,
+                    density,
+                    self.use_dp_unit,
+                )
+                .ok()
             })
             .unwrap_or_else(|| prop.value.clone());
 
+        let px_delta = delta * scale_px;
         let raw_next = match base_val {
-            PropertyValue::Int(v) => PropertyValue::Int(v + delta.round() as i64),
-            PropertyValue::Float(v) => PropertyValue::Float(((v + delta) * 100.0).round() / 100.0),
+            PropertyValue::Int(v) => PropertyValue::Int(v + px_delta.round() as i64),
+            PropertyValue::Float(v) => {
+                PropertyValue::Float(((v + px_delta) * 100.0).round() / 100.0)
+            }
             _ => return,
         };
         let next_val = clamp_property_value(&prop.key, raw_next);
         if let Some(entry) = self.prop_editors.get(&prop.key) {
-            let txt = next_val.display_text();
+            let txt = format_editor_value(&prop.key, &next_val, density, self.use_dp_unit);
             entry
                 .input
                 .update(cx, |inp, cx| inp.set_value(txt, window, cx));
@@ -190,12 +377,33 @@ impl InspectorApp {
             cx.notify();
             return;
         };
+        // Record original value once for the live Diff Drawer / XML & Compose export
+        let orig_val = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.find_node(node_id))
+            .and_then(|n| {
+                let label = n
+                    .res_id_name
+                    .as_deref()
+                    .map(|id| format!("{} @id/{id}", n.simple_name))
+                    .unwrap_or_else(|| n.simple_name.clone());
+                n.properties
+                    .iter()
+                    .find(|p| p.key == key)
+                    .map(|p| (label, p.value.clone()))
+            });
+        let value_for_diff = value.clone();
+        let key_for_diff = key.clone();
         let epoch = self.session_gen;
         let seq = self.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let seq_counter = self.edit_seq.clone();
         let key_display = key.clone();
         let val_display = value.display_text();
-        self.status_text = format!("正在热重载 {key_display} = {val_display} ...");
+        self.set_status(
+            StatusLevel::Info,
+            format!("正在热重载 {key_display} = {val_display} ..."),
+        );
         cx.notify();
 
         let svg_renderer = cx.svg_renderer();
@@ -226,15 +434,33 @@ impl InspectorApp {
                         if this.edit_seq.load(Ordering::Acquire) != seq {
                             return;
                         }
+                        if let Some((node_label, orig)) = orig_val {
+                            let entry = this
+                                .edit_diffs
+                                .entry((node_id, key_for_diff.clone()))
+                                .or_insert(EditDiffRecord {
+                                    node_id,
+                                    node_label,
+                                    key: key_for_diff,
+                                    original_raw: orig,
+                                    current_raw: value_for_diff.clone(),
+                                });
+                            entry.current_raw = value_for_diff;
+                        }
                         this.dirty_nodes.insert(node_id);
                         this.dirty_edits = !this.dirty_nodes.is_empty();
                         this.apply_snapshot(snap, decoded, window, cx);
-                        this.status_text =
-                            format!("热重载已生效（仅内存）: {key_display} = {val_display}");
+                        this.set_status(
+                            StatusLevel::Success,
+                            format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                        );
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        this.status_text = format!("热改失败 ({key_display}): {e}");
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("热改失败 ({key_display}): {e}"),
+                        );
                     }
                 }
                 cx.notify();
@@ -276,13 +502,22 @@ impl InspectorApp {
                         match target_node {
                             Some(node_id) => {
                                 this.dirty_nodes.remove(&node_id);
+                                this.edit_diffs.retain(|(nid, _), _| *nid != node_id);
                                 this.dirty_edits = !this.dirty_nodes.is_empty();
-                                this.status_text = format!("已还原当前节点 {n} 项热修改属性");
+                                this.set_status(
+                                    StatusLevel::Success,
+                                    format!("已还原当前节点 {n} 项热修改属性"),
+                                );
                             }
                             None => {
                                 this.dirty_nodes.clear();
+                                this.edit_diffs.clear();
+                                this.show_diff_drawer = false;
                                 this.dirty_edits = false;
-                                this.status_text = format!("已还原全部 {n} 项热修改属性");
+                                this.set_status(
+                                    StatusLevel::Success,
+                                    format!("已还原全部 {n} 项热修改属性"),
+                                );
                             }
                         }
                         this.apply_snapshot(snap, decoded, window, cx);
@@ -311,12 +546,67 @@ impl InspectorApp {
         self.run_reset_task(Some(node_id), window, cx);
     }
 
+    pub fn reset_single_property(
+        &mut self,
+        node_id: u64,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rec) = self.edit_diffs.get(&(node_id, key.clone())).cloned() else {
+            return;
+        };
+        self.apply_property_edit(node_id, key.clone(), rec.original_raw, window, cx);
+        self.edit_diffs.remove(&(node_id, key));
+        cx.notify();
+    }
+
     pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dirty_edits {
+        if !self.dirty_edits && self.edit_diffs.is_empty() {
             return;
         }
         self.run_reset_task(None, window, cx);
     }
+}
+
+fn format_editor_value(key: &str, value: &PropertyValue, density: f32, use_dp: bool) -> String {
+    if use_dp && is_pixel_dimension_key(key) {
+        let d = if density > 0.0 { density } else { 3.0 };
+        match value {
+            PropertyValue::Int(v) => return format!("{}", (*v as f32 / d).round() as i64),
+            PropertyValue::Float(v) => return format!("{:.1}", (*v as f32 / d)),
+            _ => {}
+        }
+    }
+    value.display_text()
+}
+
+fn parse_editor_value(
+    key: &str,
+    template: &PropertyValue,
+    raw: &str,
+    density: f32,
+    use_dp: bool,
+) -> Result<PropertyValue, String> {
+    if use_dp && is_pixel_dimension_key(key) {
+        let d = if density > 0.0 { density } else { 3.0 } as f64;
+        return match template {
+            PropertyValue::Int(_) => raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|dp| PropertyValue::Int((dp * d).round() as i64))
+                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
+            PropertyValue::Float(_) => raw
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|dp| PropertyValue::Float(((dp * d) * 100.0).round() / 100.0))
+                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
+            _ => parse_value_like(template, raw),
+        };
+    }
+    parse_value_like(template, raw)
 }
 
 fn clamp_property_value(key: &str, val: PropertyValue) -> PropertyValue {
@@ -398,5 +688,28 @@ mod tests {
             clamp_property_value("text_size_sp", PropertyValue::Float(0.0)),
             PropertyValue::Float(1.0)
         );
+        assert!(parse_value_like(&PropertyValue::Float(1.0), "NaN").is_err());
+        assert!(parse_value_like(&PropertyValue::Float(1.0), "inf").is_err());
+        assert_eq!(
+            parse_editor_value("padding_left", &PropertyValue::Int(0), "16", 3.0, true).unwrap(),
+            PropertyValue::Int(48)
+        );
+        assert_eq!(
+            format_editor_value("padding_left", &PropertyValue::Int(48), 3.0, true),
+            "16"
+        );
+        let mut diffs = HashMap::new();
+        diffs.insert(
+            (1, "margin_top".into()),
+            EditDiffRecord {
+                node_id: 1,
+                node_label: "TextView @id/title".into(),
+                key: "margin_top".into(),
+                original_raw: PropertyValue::Int(12),
+                current_raw: PropertyValue::Int(48),
+            },
+        );
+        assert!(format_diff_as_xml(&diffs, 3.0).contains("android:layout_marginTop=\"16dp\""));
+        assert!(format_diff_as_compose(&diffs, 3.0).is_empty());
     }
 }

@@ -18,6 +18,7 @@ pub enum LogLevel {
 pub struct AdbLogEntry {
     pub level: LogLevel,
     pub source: String,
+    pub pid: Option<u32>,
     pub message: String,
 }
 
@@ -61,6 +62,7 @@ impl LogcatWatcher {
                 let _ = tx.try_send(AdbLogEntry {
                     level: LogLevel::Error,
                     source: "ADB Logcat".into(),
+                    pid: None,
                     message: format!("无法启动 logcat 监听: {e}"),
                 });
                 return (Self { stop, child: None }, rx);
@@ -80,9 +82,11 @@ impl LogcatWatcher {
                         continue;
                     }
                     let level = classify_log_line(trimmed);
+                    let pid = extract_logcat_pid(trimmed);
                     match tx.try_send(AdbLogEntry {
                         level,
                         source: "logcat".into(),
+                        pid,
                         message: trimmed.to_string(),
                     }) {
                         Ok(()) => {}
@@ -118,19 +122,52 @@ impl Drop for LogcatWatcher {
     }
 }
 
+/// Parses PID from `logcat -v threadtime` (`MM-DD HH:MM:SS.mmm PID TID L TAG: msg`)
+/// or `logcat -v time` (`MM-DD HH:MM:SS.mmm L/TAG( PID): msg`).
+pub fn extract_logcat_pid(line: &str) -> Option<u32> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() >= 5 && tokens[2].chars().all(|c| c.is_ascii_digit()) {
+        return tokens[2].parse::<u32>().ok();
+    }
+    if let Some(open) = line.find('(')
+        && let Some(close) = line[open + 1..].find(')')
+    {
+        let inner = line[open + 1..open + 1 + close].trim();
+        if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+            return inner.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 pub fn classify_log_line(line: &str) -> LogLevel {
-    if line.contains(" F/")
-        || line.contains(" F ")
-        || line.contains("FATAL EXCEPTION")
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    // Standard `logcat -v threadtime` header: tokens[4] is single-char priority (F/E/W/I/D/V)
+    if tokens.len() >= 5 && tokens[2].chars().all(|c| c.is_ascii_digit()) {
+        return match tokens[4] {
+            "F" | "E" | "A" => LogLevel::Error,
+            "W" => LogLevel::Warn,
+            _ => LogLevel::Info,
+        };
+    }
+    // `logcat -v time` header: tokens[2] starts with "F/", "E/", "W/", etc.
+    if let Some(tok) = tokens.get(2) {
+        if tok.starts_with("F/") || tok.starts_with("E/") {
+            return LogLevel::Error;
+        }
+        if tok.starts_with("W/") {
+            return LogLevel::Warn;
+        }
+        if tok.starts_with("I/") || tok.starts_with("D/") || tok.starts_with("V/") {
+            return LogLevel::Info;
+        }
+    }
+    if line.contains("FATAL EXCEPTION")
         || line.contains("Fatal signal")
         || line.contains("SIGSEGV")
         || line.contains("SIGABRT")
-        || line.contains(" E/")
-        || line.contains(" E ")
     {
         LogLevel::Error
-    } else if line.contains(" W/") || line.contains(" W ") {
-        LogLevel::Warn
     } else {
         LogLevel::Info
     }
@@ -149,6 +186,12 @@ mod tests {
             LogLevel::Error
         );
         assert_eq!(
+            extract_logcat_pid(
+                "12-22 11:04:27.559  6060  6060 F libc    : Fatal signal 11 (SIGSEGV)"
+            ),
+            Some(6060)
+        );
+        assert_eq!(
             classify_log_line(
                 "12-22 11:04:27.559  6060  6060 E AndroidRuntime: FATAL EXCEPTION: main"
             ),
@@ -156,9 +199,13 @@ mod tests {
         );
         assert_eq!(
             classify_log_line(
-                "12-22 11:04:27.559  6060  6060 I AuiAgent: Listening on localabstract:aui_6060"
+                "12-22 11:04:27.559  6060  6060 I AuiAgent: Listening on localabstract:aui_6060 E W"
             ),
             LogLevel::Info
+        );
+        assert_eq!(
+            extract_logcat_pid("12-22 11:04:27.559 E/AndroidRuntime(1234): boom"),
+            Some(1234)
         );
     }
 }

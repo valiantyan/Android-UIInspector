@@ -28,11 +28,37 @@ impl InspectorApp {
 
     pub fn current_project_root(&self) -> Option<PathBuf> {
         if let Some(pkg) = self.current_package_name()
-            && let Some(p) = self.source_config.package_roots.get(&pkg)
+            && let Some(p) = self.source_config.root_for_package(&pkg)
         {
             return Some(p.clone());
         }
         None
+    }
+
+    pub fn set_project_root_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let Some(target_pkg) = self.current_package_name() else {
+            return;
+        };
+        self.source_config
+            .package_roots
+            .insert(target_pkg.clone(), dir.clone());
+        self.source_config.push_recent_root(dir.clone());
+        self.source_index = None;
+        self.source_index_building_root = None;
+        self.save_source_config(cx);
+        self.prewarm_source_index(dir.clone(), cx);
+        self.status_text = format!("已为 {target_pkg} 关联源码目录: {}", dir.display());
+        cx.notify();
+    }
+
+    pub fn rebuild_source_index(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = self.current_project_root() {
+            self.source_index = None;
+            self.source_index_building_root = None;
+            self.prewarm_source_index(root.clone(), cx);
+            self.status_text = format!("正在重建源码索引: {}", root.display());
+            cx.notify();
+        }
     }
 
     pub fn save_source_config(&self, cx: &mut Context<Self>) {
@@ -55,7 +81,7 @@ impl InspectorApp {
     }
 
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target_pkg) = self.current_package_name() else {
+        if self.current_package_name().is_none() {
             self.status_text = "请先选择一个 Debug App 再关联源码目录".into();
             cx.notify();
             return;
@@ -71,15 +97,7 @@ impl InspectorApp {
                 && let Some(dir) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
-                    this.source_config
-                        .package_roots
-                        .insert(target_pkg.clone(), dir.clone());
-                    // Invalidate cached index so new root gets indexed in the background
-                    this.source_index = None;
-                    this.save_source_config(cx);
-                    this.prewarm_source_index(dir.clone(), cx);
-                    this.status_text = format!("已为 {target_pkg} 关联源码目录: {}", dir.display());
-                    cx.notify();
+                    this.set_project_root_dir(dir, cx);
                 });
             }
         })
