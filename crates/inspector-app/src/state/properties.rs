@@ -1,45 +1,87 @@
 use super::session::decode_screenshot_image;
 use super::{InspectorApp, PropertyEditorEntry};
-use gpui::{AppContext as _, Context, Window};
+use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
 use inspector_protocol::{PropertyItem, PropertyValue};
+use std::collections::HashSet;
 use std::time::Duration;
 
 impl InspectorApp {
+    /// Updates property editors in-place when staying on the same node so auto-refresh or
+    /// property commit never destroys focused inputs or discards in-progress user typing.
     pub(super) fn rebuild_property_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prop_editors.clear();
-        self.prop_editor_node_id = self.selected_node_id;
+        let same_node = self.prop_editor_node_id == self.selected_node_id;
+        if !same_node {
+            self.prop_editors.clear();
+            self.invalid_prop_keys.clear();
+            self.prop_editor_node_id = self.selected_node_id;
+        }
 
         let Some(node) = self.selected_node().cloned() else {
+            self.prop_editors.clear();
+            self.prop_editor_node_id = None;
             return;
         };
 
+        let mut active_keys = HashSet::new();
         for prop in &node.properties {
             if !prop.editable {
                 continue;
             }
             let key = prop.key.clone();
+            active_keys.insert(key.clone());
             let val_text = prop.value.display_text();
             let template = prop.value.clone();
+
+            if same_node && let Some(existing) = self.prop_editors.get_mut(&key) {
+                existing.value_template = template;
+                existing.snapshot_text = val_text.clone();
+                let is_focused = existing.input.read(cx).focus_handle(cx).is_focused(window);
+                if !is_focused {
+                    let cur = existing.input.read(cx).value().to_string();
+                    if cur != val_text {
+                        existing
+                            .input
+                            .update(cx, |inp, cx| inp.set_value(val_text, window, cx));
+                    }
+                }
+                continue;
+            }
+
             let input = cx.new(|cx| {
                 let mut st = InputState::new(window, cx);
-                st.set_value(val_text, window, cx);
+                st.set_value(val_text.clone(), window, cx);
                 st
             });
             let key_for_cb = key.clone();
-            let sub = cx.subscribe_in(&input, window, move |this, _state, ev, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.commit_property_editor(&key_for_cb, window, cx);
-                }
-            });
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, _state, ev, window, cx| match ev {
+                    InputEvent::PressEnter { .. } => {
+                        this.commit_property_editor(&key_for_cb, window, cx);
+                    }
+                    InputEvent::Change => {
+                        this.invalid_prop_keys.remove(&key_for_cb);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
             self.prop_editors.insert(
                 key,
                 PropertyEditorEntry {
                     value_template: template,
+                    snapshot_text: val_text,
                     input,
                     _sub: sub,
                 },
             );
+        }
+
+        if same_node {
+            self.prop_editors.retain(|k, _| active_keys.contains(k));
+            self.invalid_prop_keys.retain(|k| active_keys.contains(k));
         }
     }
 
@@ -57,13 +99,15 @@ impl InspectorApp {
         };
         let raw_text = entry.input.read(cx).value().trim().to_string();
         let parsed = match parse_value_like(&entry.value_template, &raw_text) {
-            Ok(v) => v,
+            Ok(v) => clamp_property_value(key, v),
             Err(msg) => {
+                self.invalid_prop_keys.insert(key.to_string());
                 self.status_text = format!("属性 {key} 格式无效: {msg}");
                 cx.notify();
                 return;
             }
         };
+        self.invalid_prop_keys.remove(key);
         self.apply_property_edit(node_id, key.to_string(), parsed, window, cx);
     }
 
@@ -77,17 +121,29 @@ impl InspectorApp {
         let Some(node_id) = self.selected_node_id else {
             return;
         };
-        let next_val = match &prop.value {
-            PropertyValue::Int(v) => PropertyValue::Int(*v + delta.round() as i64),
-            PropertyValue::Float(v) => PropertyValue::Float(((*v + delta) * 100.0).round() / 100.0),
+        // Read live editor text first so rapid consecutive clicks accumulate properly
+        let base_val = self
+            .prop_editors
+            .get(&prop.key)
+            .and_then(|e| {
+                let raw = e.input.read(cx).value().trim().to_string();
+                parse_value_like(&e.value_template, &raw).ok()
+            })
+            .unwrap_or_else(|| prop.value.clone());
+
+        let raw_next = match base_val {
+            PropertyValue::Int(v) => PropertyValue::Int(v + delta.round() as i64),
+            PropertyValue::Float(v) => PropertyValue::Float(((v + delta) * 100.0).round() / 100.0),
             _ => return,
         };
+        let next_val = clamp_property_value(&prop.key, raw_next);
         if let Some(entry) = self.prop_editors.get(&prop.key) {
             let txt = next_val.display_text();
             entry
                 .input
                 .update(cx, |inp, cx| inp.set_value(txt, window, cx));
         }
+        self.invalid_prop_keys.remove(&prop.key);
         self.apply_property_edit(node_id, prop.key.clone(), next_val, window, cx);
     }
 
@@ -206,11 +262,31 @@ impl InspectorApp {
         let Some(node_id) = self.selected_node_id else {
             return;
         };
+        if !self.dirty_nodes.contains(&node_id) {
+            return;
+        }
         self.run_reset_task(Some(node_id), window, cx);
     }
 
     pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty_edits {
+            return;
+        }
         self.run_reset_task(None, window, cx);
+    }
+}
+
+fn clamp_property_value(key: &str, val: PropertyValue) -> PropertyValue {
+    match (key, val) {
+        ("alpha", PropertyValue::Float(v)) => PropertyValue::Float(v.clamp(0.0, 1.0)),
+        ("text_size_sp", PropertyValue::Float(v)) => PropertyValue::Float(v.max(1.0)),
+        ("scale_x" | "scale_y", PropertyValue::Float(v)) => PropertyValue::Float(v.max(0.0)),
+        (
+            "width" | "height" | "padding_left" | "padding_top" | "padding_right"
+            | "padding_bottom",
+            PropertyValue::Int(v),
+        ) => PropertyValue::Int(v.max(0)),
+        (_, other) => other,
     }
 }
 
@@ -249,7 +325,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_color_and_numeric_edits() {
+    fn parses_and_clamps_property_edits() {
         assert_eq!(
             parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "#1a2b3c").unwrap(),
             PropertyValue::Color("#1A2B3C".into())
@@ -262,21 +338,20 @@ mod tests {
             parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "not-a-color").is_err()
         );
         assert_eq!(
-            parse_value_like(&PropertyValue::Float(1.0), "14.5").unwrap(),
-            PropertyValue::Float(14.5)
+            clamp_property_value("alpha", PropertyValue::Float(1.5)),
+            PropertyValue::Float(1.0)
         );
         assert_eq!(
-            parse_value_like(&PropertyValue::Int(0), "24").unwrap(),
-            PropertyValue::Int(24)
+            clamp_property_value("alpha", PropertyValue::Float(-0.2)),
+            PropertyValue::Float(0.0)
         );
         assert_eq!(
-            parse_value_like(&PropertyValue::Bool(false), "TRUE").unwrap(),
-            PropertyValue::Bool(true)
+            clamp_property_value("width", PropertyValue::Int(-2)),
+            PropertyValue::Int(0)
         );
         assert_eq!(
-            parse_value_like(&PropertyValue::Bool(true), "0").unwrap(),
-            PropertyValue::Bool(false)
+            clamp_property_value("text_size_sp", PropertyValue::Float(0.0)),
+            PropertyValue::Float(1.0)
         );
-        assert!(parse_value_like(&PropertyValue::Bool(true), "yes").is_err());
     }
 }

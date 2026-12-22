@@ -1,14 +1,19 @@
-use crate::discovery::run_adb;
+use crate::discovery::run_adb_timeout;
 use inspector_protocol::{
     NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
     WindowNode,
 };
 use std::io;
+use std::thread;
+use std::time::Duration;
 
 const READONLY_REASON: &str = "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
 
 pub fn capture_screencap_png(serial: &str) -> io::Result<Vec<u8>> {
-    run_adb(&["-s", serial, "exec-out", "screencap", "-p"])
+    run_adb_timeout(
+        &["-s", serial, "exec-out", "screencap", "-p"],
+        Duration::from_secs(12),
+    )
 }
 
 pub fn capture_fallback_snapshot(
@@ -16,27 +21,66 @@ pub fn capture_fallback_snapshot(
     package_name: &str,
     pid: u32,
 ) -> io::Result<(Snapshot, Vec<u8>)> {
-    let png = capture_screencap_png(serial)?;
-    let (screen_w, screen_h) = parse_png_dimensions(&png).unwrap_or((1080, 2400));
+    // Capture screenshot and uiautomator XML in parallel to halve latency and reduce skew
+    let serial_shot = serial.to_string();
+    let shot_handle = thread::spawn(move || capture_screencap_png(&serial_shot));
 
-    // Try `--compressed` first, retry plain dump once (handles transient idle-state timeouts on animated UIs)
+    let unique_tmp = format!("/data/local/tmp/_aui_u_{}_{pid}.xml", std::process::id());
     let cmds = [
-        "uiautomator dump --compressed /data/local/tmp/_aui_u.xml >/dev/null 2>&1 && cat /data/local/tmp/_aui_u.xml; rm -f /data/local/tmp/_aui_u.xml",
-        "uiautomator dump /data/local/tmp/_aui_u.xml >/dev/null 2>&1 && cat /data/local/tmp/_aui_u.xml; rm -f /data/local/tmp/_aui_u.xml",
+        format!(
+            "uiautomator dump --compressed {unique_tmp} 2>&1 && cat {unique_tmp}; rm -f {unique_tmp}"
+        ),
+        format!("uiautomator dump {unique_tmp} 2>&1 && cat {unique_tmp}; rm -f {unique_tmp}"),
     ];
-    for cmd in cmds {
-        if let Ok(raw_xml) = run_adb(&["-s", serial, "shell", cmd]) {
-            let xml_str = String::from_utf8_lossy(&raw_xml);
-            if let Some(xml_clean) = extract_xml_slice(&xml_str)
-                && let Ok(snapshot) =
-                    parse_uiautomator_xml(xml_clean, package_name, pid, screen_w, screen_h)
-            {
-                return Ok((snapshot, png));
+
+    let mut dump_xml: Option<String> = None;
+    let mut last_dump_err = String::new();
+    for cmd in &cmds {
+        match run_adb_timeout(&["-s", serial, "shell", cmd], Duration::from_secs(12)) {
+            Ok(raw_bytes) => {
+                let raw_text = String::from_utf8_lossy(&raw_bytes);
+                if let Some(xml_clean) = extract_xml_slice(&raw_text) {
+                    dump_xml = Some(xml_clean.to_string());
+                    break;
+                }
+                let trimmed = raw_text.trim();
+                if !trimmed.is_empty() {
+                    last_dump_err = trimmed.lines().next().unwrap_or(trimmed).to_string();
+                }
+            }
+            Err(e) => {
+                last_dump_err = e.to_string();
             }
         }
     }
 
-    // Screen-only graceful fallback when foreground app animates continuously and blocks uiautomator idle
+    let raw_png = shot_handle
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("screencap thread panicked")))?;
+    let valid_png = parse_png_dimensions(&raw_png);
+    let (screen_w, screen_h) = valid_png.unwrap_or((1080, 2400));
+    let png = if valid_png.is_some() {
+        raw_png
+    } else {
+        Vec::new()
+    };
+
+    if let Some(xml_clean) = dump_xml
+        && let Ok(snapshot) =
+            parse_uiautomator_xml(&xml_clean, package_name, pid, screen_w, screen_h)
+        && !snapshot.windows.is_empty()
+    {
+        return Ok((snapshot, png));
+    }
+
+    let detail = if !last_dump_err.is_empty() {
+        format!("uiautomator 获取层级失败: {last_dump_err}")
+    } else if png.is_empty() {
+        "当前页面可能开启了 FLAG_SECURE 禁止截屏，且 uiautomator 未返回有效层级".to_string()
+    } else {
+        "前台页面持续动画或无障碍服务冲突导致 uiautomator 未返回静止树，已展示实时截屏".to_string()
+    };
+
     let bounds = Rect {
         left: 0,
         top: 0,
@@ -47,19 +91,19 @@ pub fn capture_fallback_snapshot(
         node_id: 1,
         kind: NodeKind::XmlView,
         class_name: "android.view.View".into(),
-        simple_name: "ScreenRoot (uiautomator 动画繁忙降级)".into(),
+        simple_name: "ScreenRoot (只读降级)".into(),
         res_id_name: None,
         source_layout_res: None,
         fragment_name: None,
         compose_source: None,
-        text_preview: Some("前台页面持续动画导致 uiautomator 未返回静止树，已展示实时截屏".into()),
+        text_preview: Some(detail.clone()),
         bounds,
         visible: true,
         properties: vec![ro_prop(
-            "class_name",
-            "Note",
+            "fallback_note",
+            "降级说明",
             PropertyGroup::Identity,
-            PropertyValue::String("请切换到 Debug 包使用零配置探针，或在静止画面下刷新".into()),
+            PropertyValue::String(detail),
         )],
         children: Vec::new(),
     };
@@ -93,6 +137,21 @@ fn extract_xml_slice(raw: &str) -> Option<&str> {
     }
 }
 
+/// Strips illegal XML 1.0 control chars (`< 0x20` except `\t`, `\n`, `\r`) that break roxmltree.
+fn sanitize_xml_control_chars(xml: &str) -> std::borrow::Cow<'_, str> {
+    if xml
+        .bytes()
+        .all(|b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
+    {
+        return std::borrow::Cow::Borrowed(xml);
+    }
+    let cleaned: String = xml
+        .chars()
+        .filter(|&c| c >= '\u{20}' || matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    std::borrow::Cow::Owned(cleaned)
+}
+
 pub fn parse_uiautomator_xml(
     xml: &str,
     package_name: &str,
@@ -100,7 +159,8 @@ pub fn parse_uiautomator_xml(
     screen_w: i32,
     screen_h: i32,
 ) -> io::Result<Snapshot> {
-    let doc = roxmltree::Document::parse(xml)
+    let sanitized = sanitize_xml_control_chars(xml);
+    let doc = roxmltree::Document::parse(&sanitized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let mut next_id: u64 = 1;
@@ -167,20 +227,6 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
     let visible = elem.attribute("visible-to-user").unwrap_or("true") != "false";
 
     let mut properties = Vec::new();
-    if let Some(ref rid) = res_id_name {
-        properties.push(ro_prop(
-            "res_id",
-            "View ID",
-            PropertyGroup::Identity,
-            PropertyValue::String(rid.clone()),
-        ));
-    }
-    properties.push(ro_prop(
-        "class_name",
-        "Class",
-        PropertyGroup::Identity,
-        PropertyValue::String(class_name.clone()),
-    ));
     properties.push(ro_prop(
         "width",
         "Width (px)",
@@ -251,13 +297,12 @@ pub fn parse_bounds(raw: &str) -> Option<Rect> {
 }
 
 fn parse_png_dimensions(png: &[u8]) -> Option<(i32, i32)> {
-    // PNG IHDR width/height live at bytes 16..24
     if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
     let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]) as i32;
     let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]) as i32;
-    Some((w, h))
+    if w > 0 && h > 0 { Some((w, h)) } else { None }
 }
 
 #[cfg(test)]
@@ -265,13 +310,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_uiautomator_hierarchy_and_bounds() {
-        let sample = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
-<hierarchy rotation="0">
-  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.demo.app" bounds="[0,0][1080,2400]">
-    <node index="0" text="Buy Now" resource-id="com.demo.app:id/btn_buy" class="android.widget.Button" package="com.demo.app" bounds="[40,200][440,320]" />
-  </node>
-</hierarchy>UI hierchary dumped to: /dev/tty"#;
+    fn parses_uiautomator_hierarchy_and_strips_illegal_control_chars() {
+        let sample = "UI hierchary dumped to: /tmp/x.xml\n<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n<hierarchy rotation=\"0\">\n  <node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" package=\"com.demo.app\" bounds=\"[0,0][1080,2400]\">\n    <node index=\"0\" text=\"Buy\x07 Now\" resource-id=\"com.demo.app:id/btn_buy\" class=\"android.widget.Button\" package=\"com.demo.app\" bounds=\"[40,200][440,320]\" />\n  </node>\n</hierarchy>";
 
         let xml = extract_xml_slice(sample).unwrap();
         let snap = parse_uiautomator_xml(xml, "com.demo.app", 99, 1080, 2400).unwrap();
@@ -279,6 +319,7 @@ mod tests {
         assert_eq!(snap.windows.len(), 1);
         let btn = &snap.windows[0].root.children[0];
         assert_eq!(btn.res_id_name.as_deref(), Some("btn_buy"));
+        assert_eq!(btn.text_preview.as_deref(), Some("Buy Now"));
         assert_eq!(btn.bounds.width(), 400);
         assert_eq!(btn.bounds.height(), 120);
         assert!(btn.properties.iter().all(|p| !p.editable));

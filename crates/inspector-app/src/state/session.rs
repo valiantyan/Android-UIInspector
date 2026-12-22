@@ -1,3 +1,4 @@
+use super::source::collect_page_badges;
 use super::{AppScreen, BusyOp, InspectorApp, PendingRefresh};
 use gpui::{Context, Image, ImageFormat, RenderImage, SvgRenderer, Window};
 use inspector_adb::{
@@ -25,6 +26,61 @@ pub(super) fn decode_screenshot_image(
         .ok()
 }
 
+/// Picks a meaningful initial node instead of DecorView (preferring active Fragment root, then
+/// first child under `@id/android:content`, falling back to the window root).
+pub(super) fn pick_default_selected_node(
+    snap: &Snapshot,
+    top_win_root_id: Option<u64>,
+) -> Option<u64> {
+    let win = top_win_root_id
+        .and_then(|id| snap.windows.iter().find(|w| w.root.node_id == id))
+        .or_else(|| snap.windows.last())?;
+
+    if let Some(frag_id) = find_first_concrete_fragment_node(&win.root) {
+        return Some(frag_id);
+    }
+    if let Some(content) = find_android_content_node(&win.root) {
+        if let Some(first_vis) = content.children.iter().find(|c| c.visible) {
+            return Some(first_vis.node_id);
+        }
+        return Some(content.node_id);
+    }
+    Some(win.root.node_id)
+}
+
+fn find_first_concrete_fragment_node(node: &UiNode) -> Option<u64> {
+    if !node.visible {
+        return None;
+    }
+    for c in &node.children {
+        if let Some(found) = find_first_concrete_fragment_node(c) {
+            return Some(found);
+        }
+    }
+    if let Some(frag) = &node.fragment_name {
+        let short = frag.rsplit('.').next().unwrap_or(frag);
+        if !short.contains("NavHostFragment")
+            && !short.contains("SupportRequestManagerFragment")
+            && !short.contains("ReportFragment")
+        {
+            return Some(node.node_id);
+        }
+    }
+    None
+}
+
+pub fn find_android_content_node(node: &UiNode) -> Option<&UiNode> {
+    if node.res_id_name.as_deref() == Some("android:content") {
+        return Some(node);
+    }
+    for c in &node.children {
+        if let Some(found) = find_android_content_node(c) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 impl InspectorApp {
     pub(super) fn replace_screenshot_image(
         &mut self,
@@ -43,11 +99,14 @@ impl InspectorApp {
         self.session = None;
         self.event_rx = None;
         self.snapshot = None;
+        self.cached_page_badges.clear();
         self.replace_screenshot_image(None, window, cx);
         self.selected_node_id = None;
+        self.hover_node_id = None;
         self.collapsed_nodes.clear();
         self.prop_editors.clear();
         self.prop_editor_node_id = None;
+        self.invalid_prop_keys.clear();
         self.dirty_edits = false;
         self.dirty_nodes.clear();
         self.pending_refresh = None;
@@ -186,7 +245,6 @@ impl InspectorApp {
                 this.busy_op = BusyOp::Idle;
                 match res {
                     Ok(procs) => {
-                        // Only show debuggable (JDWP active) apps; exclude release & system apps
                         let debug_procs: Vec<ProcessInfo> =
                             procs.into_iter().filter(|p| p.debuggable).collect();
                         let count = debug_procs.len();
@@ -205,7 +263,7 @@ impl InspectorApp {
                                 .unwrap_or(0);
                             this.select_launch_process(next_idx, window, cx);
                             this.status_text = format!(
-                                "已发现 {count} 个可调试 Debug App，确认源码目录后点击「开始调试」"
+                                "已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"
                             );
                         }
                     }
@@ -239,6 +297,84 @@ impl InspectorApp {
         self.connect_process(idx, window, cx);
     }
 
+    /// Re-attaches to the last debugged package after an App restart / PID change without leaving Workspace.
+    pub fn reconnect_last_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dev_idx) = self.selected_device_idx else {
+            self.back_to_launcher(window, cx);
+            return;
+        };
+        let Some(device) = self.devices.get(dev_idx).cloned() else {
+            self.back_to_launcher(window, cx);
+            return;
+        };
+        let Some(target_pkg) = self.last_connected_pkg.clone() else {
+            self.back_to_launcher(window, cx);
+            return;
+        };
+
+        self.session_gen = self.session_gen.wrapping_add(1);
+        let epoch = self.session_gen;
+        self.busy_op = BusyOp::Connecting;
+        self.status_text = format!("正在重新查找并附着 {target_pkg} ...");
+        cx.notify();
+
+        let svg_renderer = cx.svg_renderer();
+        let serial = device.serial.clone();
+        let task = cx.background_executor().spawn(async move {
+            let procs = list_processes(&serial)?;
+            let proc = procs
+                .into_iter()
+                .find(|p| p.debuggable && p.package_name == target_pkg)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("未找到运行中的 {target_pkg}（请先在手机端启动该 Debug App）"),
+                    )
+                })?;
+            let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
+            let (snap, png) = session.fetch_snapshot()?;
+            let decoded = decode_screenshot_image(png, svg_renderer);
+            Ok::<_, std::io::Error>((proc, Arc::new(session), rx, snap, decoded))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session_gen != epoch {
+                    return;
+                }
+                this.busy_op = BusyOp::Idle;
+                match res {
+                    Ok((proc, session, rx, snap, decoded)) => {
+                        let mode = session.mode().clone();
+                        this.session = Some(session);
+                        this.event_rx = Some(rx);
+                        if let Some(pos) = this
+                            .processes
+                            .iter()
+                            .position(|p| p.package_name == proc.package_name)
+                        {
+                            this.processes[pos] = proc;
+                            this.selected_process_idx = Some(pos);
+                        }
+                        this.dirty_edits = false;
+                        this.dirty_nodes.clear();
+                        this.apply_snapshot(snap, decoded, window, cx);
+                        this.status_text = match mode {
+                            ConnectionMode::AgentAttached => "已重新附着探针 · 实时同步恢复".into(),
+                            ConnectionMode::ReadOnlyFallback { reason } => reason,
+                        };
+                    }
+                    Err(e) => {
+                        this.status_text = format!("重新连接失败: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn back_to_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = AppScreen::Launcher;
         self.busy_op = BusyOp::Idle;
@@ -269,6 +405,7 @@ impl InspectorApp {
         };
 
         self.selected_process_idx = Some(idx);
+        self.last_connected_pkg = Some(proc.package_name.clone());
         self.session_gen = self.session_gen.wrapping_add(1);
         let epoch = self.session_gen;
         self.busy_op = BusyOp::Connecting;
@@ -307,6 +444,9 @@ impl InspectorApp {
                             Ok((snap, decoded)) => {
                                 this.apply_snapshot(snap, decoded, window, cx);
                                 this.screen = AppScreen::Workspace;
+                                if let Some(root) = this.current_project_root() {
+                                    this.prewarm_source_index(root, cx);
+                                }
                                 this.status_text = match mode {
                                     ConnectionMode::AgentAttached => {
                                         "探针自动挂载成功 · 手机切页将自动刷新".into()
@@ -345,12 +485,11 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
-            self.status_text = "当前未连接到目标进程，请返回切换 App 或重新连接".into();
+            self.status_text = "当前未连接到目标进程，请点击「重新连接」或「切换 App」".into();
             cx.notify();
             return;
         };
         if self.is_busy() {
-            // Preserve Manual refresh priority over Auto refreshes so user clicks are never dropped
             let next = match reason {
                 None => PendingRefresh::Manual,
                 Some(r) => match self.pending_refresh {
@@ -391,7 +530,9 @@ impl InspectorApp {
                         let missing_shot = decoded.is_none();
                         this.apply_snapshot(snap, decoded, window, cx);
                         this.status_text = if missing_shot {
-                            format!("已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）")
+                            format!(
+                                "已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）"
+                            )
                         } else {
                             format!("已同步 {win_count} 个窗口快照")
                         };
@@ -443,7 +584,6 @@ impl InspectorApp {
         if let Some(img) = decoded_image {
             self.replace_screenshot_image(Some(img), window, cx);
         } else if prev_top_win != next_top_win {
-            // Clear stale previous-page screenshot if new page has no screenshot (e.g. FLAG_SECURE)
             self.replace_screenshot_image(None, window, cx);
         }
 
@@ -452,10 +592,15 @@ impl InspectorApp {
             .selected_node_id
             .is_some_and(|id| snap.find_node(id).is_some());
         if top_window_changed || !still_exists {
-            self.selected_node_id =
-                next_top_win.or_else(|| snap.windows.last().map(|w| w.root.node_id));
+            self.selected_node_id = pick_default_selected_node(&snap, next_top_win);
             self.pending_scroll_to_selected = true;
         }
+        if let Some(hid) = self.hover_node_id
+            && snap.find_node(hid).is_none()
+        {
+            self.hover_node_id = None;
+        }
+        self.cached_page_badges = collect_page_badges(&snap);
         self.snapshot = Some(snap);
         self.rebuild_property_editors(window, cx);
     }
@@ -472,8 +617,24 @@ impl InspectorApp {
             return;
         }
         self.selected_node_id = Some(node_id);
+        self.invalid_prop_keys.clear();
         self.rebuild_property_editors(window, cx);
         cx.notify();
+    }
+
+    pub fn select_node_from_canvas(
+        &mut self,
+        node_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Clear active tree search if the canvas-picked node would otherwise be hidden
+        if !self.tree_filter_text.trim().is_empty()
+            && !crate::views::hierarchy_tree::visible_node_ids(self).contains(&node_id)
+        {
+            self.clear_tree_filter(window, cx);
+        }
+        self.select_node(node_id, window, cx);
     }
 
     pub fn toggle_collapse(&mut self, node_id: u64, cx: &mut Context<Self>) {
@@ -486,5 +647,88 @@ impl InspectorApp {
     pub fn selected_node(&self) -> Option<&UiNode> {
         let id = self.selected_node_id?;
         self.snapshot.as_ref()?.find_node(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inspector_protocol::{NodeKind, Rect, WindowNode};
+
+    fn node(id: u64, res_id: Option<&str>, frag: Option<&str>, children: Vec<UiNode>) -> UiNode {
+        UiNode {
+            node_id: id,
+            kind: NodeKind::XmlView,
+            class_name: "android.widget.FrameLayout".into(),
+            simple_name: "FrameLayout".into(),
+            res_id_name: res_id.map(str::to_string),
+            source_layout_res: None,
+            fragment_name: frag.map(str::to_string),
+            compose_source: None,
+            text_preview: None,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            visible: true,
+            properties: Vec::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn default_selection_skips_decor_view_and_prefers_concrete_fragment() {
+        let frag_root = node(4, Some("frag_root"), Some("com.demo.HomeFragment"), vec![]);
+        let nav_host = node(
+            3,
+            Some("nav_host"),
+            Some("androidx.navigation.fragment.NavHostFragment"),
+            vec![frag_root],
+        );
+        let content = node(2, Some("android:content"), None, vec![nav_host]);
+        let decor = node(1, None, None, vec![content]);
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "com.demo.MainActivity".into(),
+                bounds: decor.bounds,
+                root: decor,
+            }],
+        };
+
+        assert_eq!(pick_default_selected_node(&snap, Some(1)), Some(4));
+    }
+
+    #[test]
+    fn default_selection_falls_back_to_android_content_child_when_no_fragment() {
+        let business_root = node(3, Some("main_container"), None, vec![]);
+        let content = node(2, Some("android:content"), None, vec![business_root]);
+        let decor = node(1, None, None, vec![content]);
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "com.demo.MainActivity".into(),
+                bounds: decor.bounds,
+                root: decor,
+            }],
+        };
+
+        assert_eq!(pick_default_selected_node(&snap, Some(1)), Some(3));
     }
 }

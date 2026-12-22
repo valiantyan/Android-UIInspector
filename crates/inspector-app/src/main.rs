@@ -34,7 +34,6 @@ fn main() {
 
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => {
-                eprintln!("[inspector-app] window opened and activated");
                 cx.update(|cx| cx.activate(true));
             }
             Err(err) => {
