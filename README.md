@@ -1,0 +1,28 @@
+# Android UI Inspector (Rust + GPUI)
+
+基于 **Rust + GPUI** 的桌面端 Android 页面调试器（类 CodeLocator，对目标 Debug App **零代码侵入**）。
+
+## 核心能力
+- **零配置自动挂载**：通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（`.so + .dex`），无需修改目标 App 代码或 Root，无需 `INTERNET` 权限。
+- **全窗口层级**：同步查看 `Activity`、`Fragment`、`Dialog`、`PopupWindow`、`Toast` 多窗口视图树，支持画面点击拾取（按窗口 Z-order 顶层优先）。
+- **XML / 自定义 View / Compose**：
+  - XML View & 自定义 View（反射扫描 getter/setter）：实时热修改宽高、padding/margin、背景色、文字色、字号、缩放、旋转、位移等，仅在手机内存中生效（不改源码），支持单节点与一键全部还原；控件 ID 只读。
+  - Jetpack Compose：完整反射采集 `LayoutNode` 层级、Semantics 文本与 Debug 源码行号；安全支持 `GraphicsLayer` 变换热改，不可变私有状态明确标只读。
+- **切页自动刷新**：端侧监听 Activity 生命周期与窗口变化，防抖推送事件自动刷新桌面端画面与树。
+- **零插件跳转源码**：按包名记住本地 Android 源码目录，自动索引 XML 布局（`View.getSourceLayoutResId` + `@+id/`）、Activity/Fragment/自定义 View 类及 Compose 文件行号，直连唤起 Android Studio / Zed / VS Code。
+- **纯 ADB 只读降级**：连接 Release 包或受限 ROM 时自动降级为 `screencap` + `uiautomator` 只读查看。
+
+## 构建与运行
+
+```bash
+# 1. 编译端侧零配置探针（约 2 秒，需本地 Android SDK/NDK 与 JDK/Android Studio JBR）
+./scripts/build-agent.sh
+
+# 2. 启动 Rust + GPUI 桌面应用
+cargo run -p inspector-app
+```
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
+

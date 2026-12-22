@@ -1,0 +1,5 @@
+/target
+/assets/agent/*.so
+/assets/agent/*.dex
+.DS_Store
+*.swp
