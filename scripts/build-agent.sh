@@ -5,7 +5,12 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/assets/agent"
 BUILD_DIR="$ROOT_DIR/target/agent-build"
 
-ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+DEFAULT_SDK="$HOME/Library/Android/sdk"
+if [[ ! -d "$DEFAULT_SDK" && -d "$HOME/Android/Sdk" ]]; then
+  DEFAULT_SDK="$HOME/Android/Sdk"
+fi
+ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK}}"
+
 if [[ -z "${JAVA_HOME:-}" && -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]]; then
   export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
   export PATH="$JAVA_HOME/bin:$PATH"
@@ -30,30 +35,56 @@ if [[ -z "$NDK_DIR" || -z "$BUILD_TOOLS_DIR" || -z "$ANDROID_JAR" || -z "$TOOLCH
   exit 1
 fi
 
-mkdir -p "$OUT_DIR" "$BUILD_DIR/classes"
+D8_BIN="$BUILD_TOOLS_DIR/d8"
+ARM64_CC="$TOOLCHAIN_BIN/aarch64-linux-android26-clang"
+ARM32_CC="$TOOLCHAIN_BIN/armv7a-linux-androideabi26-clang"
+X86_64_CC="$TOOLCHAIN_BIN/x86_64-linux-android26-clang"
 
-echo "[1/2] Compiling native JVMTI loaders (zero-PLT, 16KB page aligned)..."
-CFLAGS="-shared -fPIC -O2 -fno-builtin -fno-stack-protector -Wall -Wextra -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=4096"
+for bin in "$D8_BIN" "$ARM64_CC" "$ARM32_CC" "$X86_64_CC"; do
+  if [[ ! -x "$bin" ]]; then
+    echo "error: required build tool not found or not executable: $bin" >&2
+    exit 1
+  fi
+done
 
-"$TOOLCHAIN_BIN/aarch64-linux-android29-clang" $CFLAGS \
+mkdir -p "$OUT_DIR" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+
+echo "[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)..."
+CFLAGS=(
+  -shared -fPIC -O2 -fno-builtin -fno-stack-protector
+  -Wall -Wextra -Werror
+  -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=4096
+)
+
+"$ARM64_CC" "${CFLAGS[@]}" \
   "$ROOT_DIR/agent-native/jvmti_loader.c" \
   -o "$OUT_DIR/libaui_loader_arm64-v8a.so"
 
-"$TOOLCHAIN_BIN/armv7a-linux-androideabi29-clang" $CFLAGS \
+"$ARM32_CC" "${CFLAGS[@]}" \
   "$ROOT_DIR/agent-native/jvmti_loader.c" \
   -o "$OUT_DIR/libaui_loader_armeabi-v7a.so"
 
-"$TOOLCHAIN_BIN/x86_64-linux-android29-clang" $CFLAGS \
+"$X86_64_CC" "${CFLAGS[@]}" \
   "$ROOT_DIR/agent-native/jvmti_loader.c" \
   -o "$OUT_DIR/libaui_loader_x86_64.so"
 
-echo "[2/2] Compiling Java agent -> aui_agent.dex..."
-rm -rf "$BUILD_DIR/classes"/*
-JAVA_FILES=$(find "$ROOT_DIR/agent-android/src" -name '*.java')
-"$JAVAC" --release 11 -Xlint:unchecked -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" $JAVA_FILES
+echo "[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex..."
+rm -rf "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+mkdir -p "$BUILD_DIR/classes" "$BUILD_DIR/dex"
 
-CLASS_FILES=$(find "$BUILD_DIR/classes" -name '*.class')
-"$BUILD_TOOLS_DIR/d8" --min-api 26 --lib "$ANDROID_JAR" --output "$OUT_DIR" $CLASS_FILES
-mv -f "$OUT_DIR/classes.dex" "$OUT_DIR/aui_agent.dex"
+JAVA_FILES=()
+while IFS= read -r -d '' f; do
+  JAVA_FILES+=("$f")
+done < <(find "$ROOT_DIR/agent-android/src" -name '*.java' -print0)
+
+"$JAVAC" --release 11 -Xlint:unchecked -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" "${JAVA_FILES[@]}"
+
+CLASS_FILES=()
+while IFS= read -r -d '' f; do
+  CLASS_FILES+=("$f")
+done < <(find "$BUILD_DIR/classes" -name '*.class' -print0)
+
+"$D8_BIN" --min-api 26 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
+mv -f "$BUILD_DIR/dex/classes.dex" "$OUT_DIR/aui_agent.dex"
 
 ls -lh "$OUT_DIR"/libaui_loader_*.so "$OUT_DIR/aui_agent.dex"

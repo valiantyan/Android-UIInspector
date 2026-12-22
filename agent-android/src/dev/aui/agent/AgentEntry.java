@@ -3,15 +3,15 @@ package dev.aui.agent;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.util.Log;
-import android.view.View;
 
 import org.json.JSONObject;
 
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Entry point invoked via JNI from jvmti_loader.c.
@@ -59,18 +59,48 @@ public final class AgentEntry {
 
     private static void handleClient(LocalSocket client) {
         Object writeLock = new Object();
+        AtomicBoolean clientOpen = new AtomicBoolean(true);
+        AtomicReference<String> pendingPushReason = new AtomicReference<>(null);
+        Object pushSignal = new Object();
         PageChangeObserver.Listener myListener = null;
+
         try (LocalSocket sock = client;
-             InputStream in = sock.getInputStream();
+             DataInputStream in = new DataInputStream(sock.getInputStream());
              OutputStream out = sock.getOutputStream()) {
 
+            // Dedicated daemon push thread so main-thread PageChangeObserver never blocks on socket I/O or writeLock
+            Thread pushThread = new Thread(() -> {
+                while (clientOpen.get()) {
+                    String reason = pendingPushReason.getAndSet(null);
+                    if (reason == null) {
+                        synchronized (pushSignal) {
+                            if (clientOpen.get() && pendingPushReason.get() == null) {
+                                try {
+                                    pushSignal.wait(1000);
+                                } catch (InterruptedException ignored) {}
+                            }
+                        }
+                        continue;
+                    }
+                    try {
+                        JSONObject ev = new JSONObject();
+                        ev.put("msg", "PageChanged");
+                        ev.put("reason", reason);
+                        FrameIo.writeJson(out, writeLock, ev.toString());
+                    } catch (Throwable ignored) {
+                        break;
+                    }
+                }
+            }, "AuiAgentPush");
+            pushThread.setDaemon(true);
+            pushThread.start();
+
             myListener = reason -> {
-                try {
-                    JSONObject ev = new JSONObject();
-                    ev.put("msg", "PageChanged");
-                    ev.put("reason", reason);
-                    FrameIo.writeJson(out, writeLock, ev.toString());
-                } catch (Throwable ignored) {}
+                if (!clientOpen.get()) return;
+                pendingPushReason.set(reason);
+                synchronized (pushSignal) {
+                    pushSignal.notifyAll();
+                }
             };
             OBSERVER.setListener(myListener);
 
@@ -87,6 +117,10 @@ public final class AgentEntry {
         } catch (Throwable t) {
             Log.e(TAG, "Client handler error", t);
         } finally {
+            clientOpen.set(false);
+            synchronized (pushSignal) {
+                pushSignal.notifyAll();
+            }
             if (myListener != null) {
                 OBSERVER.clearListener(myListener);
             }
@@ -107,26 +141,27 @@ public final class AgentEntry {
                 case "GetSnapshot": {
                     boolean includeShot = req.optBoolean("include_screenshot", true);
                     Object[] result = NodeRegistry.runOnMainThread(() -> {
-                        JSONObject snap = WindowCollector.collectSnapshot();
+                        WindowCollector.WindowContext ctx = WindowCollector.captureWindowContext();
+                        JSONObject snap = WindowCollector.collectSnapshot(ctx);
                         ScreenCapturer.CapturePlan plan = includeShot
-                                ? ScreenCapturer.preparePlanOnMainThread()
+                                ? ScreenCapturer.preparePlanOnMainThread(ctx)
                                 : null;
                         return new Object[]{snap, plan};
                     }, 5000);
                     JSONObject snap = (JSONObject) result[0];
                     ScreenCapturer.CapturePlan plan = (ScreenCapturer.CapturePlan) result[1];
-                    byte[] png = plan != null
+                    byte[] shotBytes = plan != null
                             ? ScreenCapturer.executePlanOffMainThread(plan)
                             : null;
 
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "Snapshot");
                     resp.put("snapshot", snap);
-                    resp.put("has_screenshot_frame", png != null && png.length > 0);
+                    resp.put("has_screenshot_frame", shotBytes != null && shotBytes.length > 0);
                     synchronized (writeLock) {
-                        FrameIo.writeJson(out, writeLock, resp.toString());
-                        if (png != null && png.length > 0) {
-                            FrameIo.writeFrame(out, writeLock, FrameIo.FRAME_PNG, png);
+                        FrameIo.writeJsonLocked(out, resp.toString());
+                        if (shotBytes != null && shotBytes.length > 0) {
+                            FrameIo.writeFrameLocked(out, FrameIo.FRAME_PNG, shotBytes);
                         }
                     }
                     break;
@@ -138,17 +173,12 @@ public final class AgentEntry {
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "PropertyUpdated");
                     try {
-                        JSONObject updatedNode = NodeRegistry.runOnMainThread(() -> {
+                        NodeRegistry.runOnMainThread(() -> {
                             PropertyMutator.applyProperty(nodeId, key, val);
                             OBSERVER.syncSignatureNow();
-                            Object target = NodeRegistry.get(nodeId);
-                            if (target instanceof View) {
-                                return WindowCollector.buildViewNodeJson((View) target, null, 0);
-                            }
                             return null;
                         }, 3000);
                         resp.put("ok", true);
-                        if (updatedNode != null) resp.put("node", updatedNode);
                     } catch (Throwable err) {
                         resp.put("ok", false);
                         resp.put("error", err.getMessage() != null ? err.getMessage() : err.toString());
@@ -158,7 +188,11 @@ public final class AgentEntry {
                 }
                 case "ResetNode": {
                     long nodeId = req.getLong("node_id");
-                    int count = NodeRegistry.runOnMainThread(() -> PropertyMutator.resetNode(nodeId), 3000);
+                    int count = NodeRegistry.runOnMainThread(() -> {
+                        int n = PropertyMutator.resetNode(nodeId);
+                        OBSERVER.syncSignatureNow();
+                        return n;
+                    }, 3000);
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "ResetDone");
                     resp.put("ok", true);
@@ -167,7 +201,11 @@ public final class AgentEntry {
                     break;
                 }
                 case "ResetAll": {
-                    int count = NodeRegistry.runOnMainThread(PropertyMutator::resetAll, 3000);
+                    int count = NodeRegistry.runOnMainThread(() -> {
+                        int n = PropertyMutator.resetAll();
+                        OBSERVER.syncSignatureNow();
+                        return n;
+                    }, 3000);
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "ResetDone");
                     resp.put("ok", true);
@@ -182,13 +220,15 @@ public final class AgentEntry {
                     FrameIo.writeJson(out, writeLock, err.toString());
                 }
             }
+        } catch (IOException io) {
+            throw io;
         } catch (Throwable t) {
+            JSONObject err = new JSONObject();
             try {
-                JSONObject err = new JSONObject();
                 err.put("msg", "Error");
                 err.put("message", t.getMessage() != null ? t.getMessage() : t.toString());
-                FrameIo.writeJson(out, writeLock, err.toString());
             } catch (Throwable ignored) {}
+            FrameIo.writeJson(out, writeLock, err.toString());
         }
     }
 }

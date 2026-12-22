@@ -14,16 +14,28 @@ REQUIRED_ASSETS=(
   "assets/agent/libaui_loader_x86_64.so"
 )
 
-MISSING_ASSET=0
+NEEDS_BUILD=0
 for asset in "${REQUIRED_ASSETS[@]}"; do
   if [[ ! -f "$asset" ]]; then
-    MISSING_ASSET=1
+    NEEDS_BUILD=1
     break
   fi
 done
 
-if [[ "$MISSING_ASSET" -eq 1 ]]; then
-  echo "==> Agent probe assets missing; building via ./scripts/build-agent.sh"
+if [[ "$NEEDS_BUILD" -eq 0 ]]; then
+  if [[ -n "$(find agent-android/src -type f -name '*.java' -newer assets/agent/aui_agent.dex -print -quit)" ]]; then
+    echo "==> Java agent sources newer than aui_agent.dex; rebuilding..."
+    NEEDS_BUILD=1
+  elif [[ agent-native/jvmti_loader.c -nt assets/agent/libaui_loader_arm64-v8a.so \
+       || agent-native/jvmti_loader.c -nt assets/agent/libaui_loader_armeabi-v7a.so \
+       || agent-native/jvmti_loader.c -nt assets/agent/libaui_loader_x86_64.so ]]; then
+    echo "==> Native loader source newer than .so assets; rebuilding..."
+    NEEDS_BUILD=1
+  fi
+fi
+
+if [[ "$NEEDS_BUILD" -eq 1 ]]; then
+  echo "==> Building agent probe assets via ./scripts/build-agent.sh"
   ./scripts/build-agent.sh
 fi
 

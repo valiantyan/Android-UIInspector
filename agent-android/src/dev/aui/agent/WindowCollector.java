@@ -13,7 +13,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.view.inspector.WindowInspector;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -23,7 +22,9 @@ import org.json.JSONObject;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,11 +32,54 @@ import java.util.Map;
 public final class WindowCollector {
     private WindowCollector() {}
 
+    /** Shared per-snapshot window state collected once on the main thread for both tree and screenshot. */
+    public static final class WindowContext {
+        final Application app;
+        final List<View> roots;
+        final int[] realSize;
+        final Map<View, Activity> decorToActivity;
+        final Map<View, String> fragmentMap;
+        final Map<View, String> dialogDecorToClass;
+        final Map<View, Window> dialogDecorToWindow;
+
+        WindowContext(
+                Application app,
+                List<View> roots,
+                int[] realSize,
+                Map<View, Activity> decorToActivity,
+                Map<View, String> fragmentMap,
+                Map<View, String> dialogDecorToClass,
+                Map<View, Window> dialogDecorToWindow
+        ) {
+            this.app = app;
+            this.roots = roots;
+            this.realSize = realSize;
+            this.decorToActivity = decorToActivity;
+            this.fragmentMap = fragmentMap;
+            this.dialogDecorToClass = dialogDecorToClass;
+            this.dialogDecorToWindow = dialogDecorToWindow;
+        }
+    }
+
+    /** Isolated API 29+ helper so Android 8.x (API 26-27) ART never resolves WindowInspector eagerly. */
+    private static final class Api29Helper {
+        static List<View> getGlobalWindowViews() {
+            return android.view.inspector.WindowInspector.getGlobalWindowViews();
+        }
+    }
+
+    /** Isolated API 30+ helper so Android 8-10 (API 26-29) ART never resolves WindowMetrics eagerly. */
+    private static final class Api30Helper {
+        static Rect getMaxWindowBounds(WindowManager wm) {
+            return wm.getMaximumWindowMetrics().getBounds();
+        }
+    }
+
     @SuppressWarnings("unchecked")
     public static List<View> getGlobalWindowViews() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= 29) {
             try {
-                List<View> views = WindowInspector.getGlobalWindowViews();
+                List<View> views = Api29Helper.getGlobalWindowViews();
                 if (views != null && !views.isEmpty()) {
                     return new ArrayList<>(views);
                 }
@@ -56,9 +100,31 @@ public final class WindowCollector {
         return Collections.emptyList();
     }
 
+    /** Filters out stopped/background/detached windows so snapshots & screenshots only inspect live visible windows. */
+    public static List<View> getVisibleWindowViews() {
+        List<View> all = getGlobalWindowViews();
+        List<View> visible = new ArrayList<>(all.size());
+        for (View root : all) {
+            if (isVisibleWindowRoot(root)) {
+                visible.add(root);
+            }
+        }
+        return visible;
+    }
+
+    public static boolean isVisibleWindowRoot(View root) {
+        return root != null
+                && root.isAttachedToWindow()
+                && root.getVisibility() == View.VISIBLE
+                && root.getWindowVisibility() == View.VISIBLE
+                && root.getWidth() > 0
+                && root.getHeight() > 0;
+    }
+
     /**
      * Resolves physical full-screen dimensions matching View.getLocationOnScreen() coordinates.
      */
+    @SuppressWarnings("deprecation")
     public static int[] getRealScreenSize(Application app, List<View> roots) {
         int w = 0;
         int h = 0;
@@ -66,8 +132,8 @@ public final class WindowCollector {
             try {
                 WindowManager wm = (WindowManager) app.getSystemService(Context.WINDOW_SERVICE);
                 if (wm != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        Rect b = wm.getMaximumWindowMetrics().getBounds();
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        Rect b = Api30Helper.getMaxWindowBounds(wm);
                         w = b.width();
                         h = b.height();
                     } else {
@@ -87,20 +153,22 @@ public final class WindowCollector {
                 h = dm.heightPixels;
             }
         }
-        // Ensure dimensions cover every window root
-        int[] loc = new int[2];
-        for (View root : roots) {
-            if (root == null) continue;
-            root.getLocationOnScreen(loc);
-            w = Math.max(w, loc[0] + root.getWidth());
-            h = Math.max(h, loc[1] + root.getHeight());
+        // Only fall back to window roots if WindowManager metrics were unavailable
+        if (w <= 0 || h <= 0) {
+            int[] loc = new int[2];
+            for (View root : roots) {
+                if (root == null) continue;
+                root.getLocationOnScreen(loc);
+                w = Math.max(w, loc[0] + root.getWidth());
+                h = Math.max(h, loc[1] + root.getHeight());
+            }
         }
         return new int[]{w > 0 ? w : 1080, h > 0 ? h : 2400};
     }
 
     /**
      * Reads all live Activity instances from ActivityThread.mActivities so DecorView -> Activity
-     * matching works accurately on Android 10-16 even when DecorContext obscures Activity context.
+     * matching works accurately on Android 8-16 even when DecorContext obscures Activity context.
      */
     public static Map<View, Activity> buildDecorToActivityMap() {
         Map<View, Activity> map = new IdentityHashMap<>();
@@ -134,31 +202,43 @@ public final class WindowCollector {
         return map;
     }
 
-    public static JSONObject collectSnapshot() throws JSONException {
+    public static WindowContext captureWindowContext() {
         Application app = NodeRegistry.currentApplication();
+        List<View> roots = getVisibleWindowViews();
+        int[] realSize = getRealScreenSize(app, roots);
+        Map<View, Activity> decorToActivity = buildDecorToActivityMap();
+        Map<View, String> fragmentMap = new IdentityHashMap<>();
+        Map<View, String> dialogDecorToClass = new IdentityHashMap<>();
+        Map<View, Window> dialogDecorToWindow = new IdentityHashMap<>();
+        buildFragmentAndDialogMaps(roots, decorToActivity, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
+        return new WindowContext(
+                app,
+                roots,
+                realSize,
+                decorToActivity,
+                fragmentMap,
+                dialogDecorToClass,
+                dialogDecorToWindow
+        );
+    }
+
+    public static JSONObject collectSnapshot(WindowContext ctx) throws JSONException {
+        Application app = ctx.app;
         String pkg = app != null ? app.getPackageName() : "unknown";
         DisplayMetrics dm = app != null
                 ? app.getResources().getDisplayMetrics()
                 : new DisplayMetrics();
 
-        List<View> roots = getGlobalWindowViews();
-        int[] realSize = getRealScreenSize(app, roots);
-        Map<View, Activity> decorToActivity = buildDecorToActivityMap();
-        Map<View, String> fragmentMap = new IdentityHashMap<>();
-        Map<View, String> dialogDecorToClass = new IdentityHashMap<>();
-        buildFragmentAndDialogMaps(roots, decorToActivity, fragmentMap, dialogDecorToClass);
-
         JSONArray windowsArr = new JSONArray();
-        for (View root : roots) {
-            if (root == null) continue;
-            windowsArr.put(buildWindowJson(root, decorToActivity, dialogDecorToClass, fragmentMap));
+        for (View root : ctx.roots) {
+            windowsArr.put(buildWindowJson(root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap));
         }
 
         JSONObject snap = new JSONObject();
         snap.put("package_name", pkg);
         snap.put("pid", Process.myPid());
-        snap.put("screen_width", realSize[0]);
-        snap.put("screen_height", realSize[1]);
+        snap.put("screen_width", ctx.realSize[0]);
+        snap.put("screen_height", ctx.realSize[1]);
         snap.put("density", dm.density > 0 ? dm.density : 3.0f);
         snap.put("read_only_mode", false);
         snap.put("windows", windowsArr);
@@ -219,11 +299,16 @@ public final class WindowCollector {
             }
         }
 
+        // Reflect scale transforms in bounds when View is scaled around pivot
+        float sx = view.getScaleX();
+        float sy = view.getScaleY();
+        int bw = Math.round(view.getWidth() * Math.abs(sx));
+        int bh = Math.round(view.getHeight() * Math.abs(sy));
         JSONObject rect = new JSONObject();
         rect.put("left", loc[0]);
         rect.put("top", loc[1]);
-        rect.put("right", loc[0] + view.getWidth());
-        rect.put("bottom", loc[1] + view.getHeight());
+        rect.put("right", loc[0] + Math.max(0, bw));
+        rect.put("bottom", loc[1] + Math.max(0, bh));
         obj.put("bounds", rect);
         obj.put("visible", isViewActuallyVisible(view));
         obj.put("properties", ViewInspector.collectProperties(view));
@@ -238,10 +323,38 @@ public final class WindowCollector {
             }
             if (view instanceof ViewGroup) {
                 ViewGroup vg = (ViewGroup) view;
-                for (int i = 0; i < vg.getChildCount(); i++) {
-                    View child = vg.getChildAt(i);
-                    if (child != null) {
-                        children.put(buildViewNodeJson(child, fragmentMap, depth + 1));
+                int count = vg.getChildCount();
+                if (count > 0) {
+                    boolean needsZSort = false;
+                    float prevZ = Float.NEGATIVE_INFINITY;
+                    for (int i = 0; i < count; i++) {
+                        View child = vg.getChildAt(i);
+                        if (child == null) continue;
+                        float z = child.getZ();
+                        if (z < prevZ) {
+                            needsZSort = true;
+                            break;
+                        }
+                        prevZ = z;
+                    }
+                    if (needsZSort) {
+                        View[] sorted = new View[count];
+                        int n = 0;
+                        for (int i = 0; i < count; i++) {
+                            View child = vg.getChildAt(i);
+                            if (child != null) sorted[n++] = child;
+                        }
+                        Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
+                        for (int i = 0; i < n; i++) {
+                            children.put(buildViewNodeJson(sorted[i], fragmentMap, depth + 1));
+                        }
+                    } else {
+                        for (int i = 0; i < count; i++) {
+                            View child = vg.getChildAt(i);
+                            if (child != null) {
+                                children.put(buildViewNodeJson(child, fragmentMap, depth + 1));
+                            }
+                        }
                     }
                 }
             }
@@ -276,8 +389,6 @@ public final class WindowCollector {
                 Object cb = extractWindowCallback(root);
                 if (cb instanceof android.app.Dialog) return "Dialog";
                 if (cb instanceof Activity) return "Activity";
-                // Activity DecorViews are already matched above via ActivityThread.mActivities;
-                // secondary TYPE_APPLICATION windows sharing an Activity context are Dialogs/BottomSheets.
                 return "Dialog";
             }
         }
@@ -294,7 +405,6 @@ public final class WindowCollector {
         if (matchedDialogClass != null) {
             return matchedDialogClass;
         }
-        // Check PopupWindow outer enclosing instance (`this$0`) on PopupDecorView
         if (root.getClass().getName().contains("PopupDecorView")) {
             Object outer = ComposeInspector.readField(root, "this$0");
             if (outer != null) {
@@ -339,15 +449,17 @@ public final class WindowCollector {
             List<View> roots,
             Map<View, Activity> decorToActivity,
             Map<View, String> fragmentMap,
-            Map<View, String> dialogDecorToClass
+            Map<View, String> dialogDecorToClass,
+            Map<View, Window> dialogDecorToWindow
     ) {
         for (Activity act : decorToActivity.values()) {
-            collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass);
+            collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
         }
         for (View root : roots) {
+            if (root == null) continue;
             Activity act = unwrapActivity(root.getContext());
             if (act != null && !decorToActivity.containsValue(act)) {
-                collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass);
+                collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
             }
         }
     }
@@ -355,11 +467,12 @@ public final class WindowCollector {
     private static void collectFragmentsForActivity(
             Activity act,
             Map<View, String> map,
-            Map<View, String> dialogDecorToClass
+            Map<View, String> dialogDecorToClass,
+            Map<View, Window> dialogDecorToWindow
     ) {
         Object sfm = ComposeInspector.invokeZeroArg(act, "getSupportFragmentManager");
         if (sfm != null) {
-            collectFragmentsRecursive(sfm, map, dialogDecorToClass, 0);
+            collectFragmentsRecursive(sfm, map, dialogDecorToClass, dialogDecorToWindow, 0);
         }
     }
 
@@ -384,6 +497,7 @@ public final class WindowCollector {
             Object fragmentManager,
             Map<View, String> map,
             Map<View, String> dialogDecorToClass,
+            Map<View, Window> dialogDecorToWindow,
             int depth
     ) {
         if (fragmentManager == null || depth > 8) return;
@@ -397,7 +511,7 @@ public final class WindowCollector {
             if (onScreen) {
                 map.put((View) v, fragClass);
             }
-            // Match active DialogFragment / BottomSheetDialogFragment to its Dialog DecorView
+            // Match active DialogFragment / BottomSheetDialogFragment to its Dialog DecorView & Window
             Object dialogObj = ComposeInspector.invokeZeroArg(frag, "getDialog");
             if (dialogObj instanceof android.app.Dialog && ((android.app.Dialog) dialogObj).isShowing()) {
                 Window dWin = ((android.app.Dialog) dialogObj).getWindow();
@@ -405,15 +519,14 @@ public final class WindowCollector {
                     View decor = dWin.peekDecorView();
                     if (decor != null) {
                         dialogDecorToClass.put(decor, fragClass);
+                        dialogDecorToWindow.put(decor, dWin);
                     }
                 }
             }
-            // Only recurse into visible/active parent fragments (or DialogFragments) so hidden tabs'
-            // child ViewPager fragments don't pollute the current page list.
             if (onScreen || dialogObj != null) {
                 Object childFm = ComposeInspector.invokeZeroArg(frag, "getChildFragmentManager");
                 if (childFm != null && childFm != fragmentManager) {
-                    collectFragmentsRecursive(childFm, map, dialogDecorToClass, depth + 1);
+                    collectFragmentsRecursive(childFm, map, dialogDecorToClass, dialogDecorToWindow, depth + 1);
                 }
             }
         }

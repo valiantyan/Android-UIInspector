@@ -1,5 +1,6 @@
 package dev.aui.agent;
 
+import android.content.res.ColorStateList;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.View;
@@ -34,10 +35,21 @@ public final class PropertyMutator {
 
     private PropertyMutator() {}
 
+    /** Removes baseline entries whose target View/ComposeNode was already GC'd to avoid retaining Drawables/Activities. */
+    private static void purgeDeadBaselines() {
+        Iterator<Map.Entry<String, SavedProp>> it = ORIGINALS.entrySet().iterator();
+        while (it.hasNext()) {
+            if (NodeRegistry.get(it.next().getValue().nodeId) == null) {
+                it.remove();
+            }
+        }
+    }
+
     public static void applyProperty(long nodeId, String key, JSONObject valueObj) throws Exception {
         if ("res_id".equals(key) || "class_name".equals(key)) {
             throw new IllegalArgumentException("Property '" + key + "' is read-only");
         }
+        purgeDeadBaselines();
         Object target = NodeRegistry.get(nodeId);
         if (target == null) {
             throw new IllegalStateException("Node " + nodeId + " is no longer attached (refresh snapshot)");
@@ -50,6 +62,7 @@ public final class PropertyMutator {
     }
 
     public static int resetNode(long nodeId) {
+        purgeDeadBaselines();
         int restored = 0;
         Iterator<Map.Entry<String, SavedProp>> it = ORIGINALS.entrySet().iterator();
         while (it.hasNext()) {
@@ -63,6 +76,7 @@ public final class PropertyMutator {
     }
 
     public static int resetAll() {
+        purgeDeadBaselines();
         int restored = 0;
         for (SavedProp saved : ORIGINALS.values()) {
             if (restoreSaved(saved)) restored++;
@@ -79,6 +93,17 @@ public final class PropertyMutator {
                 View v = (View) target;
                 if ("bg_color".equals(saved.key)) {
                     v.setBackground((Drawable) saved.originalValue);
+                    v.invalidate();
+                    return true;
+                }
+                if ("text".equals(saved.key) && v instanceof TextView) {
+                    ((TextView) v).setText((CharSequence) saved.originalValue);
+                    v.requestLayout();
+                    v.invalidate();
+                    return true;
+                }
+                if ("text_color".equals(saved.key) && v instanceof TextView && saved.originalValue instanceof ColorStateList) {
+                    ((TextView) v).setTextColor((ColorStateList) saved.originalValue);
                     v.invalidate();
                     return true;
                 }
@@ -185,12 +210,12 @@ public final class PropertyMutator {
             }
             case "alpha":
                 if (recordUndo) saveOnce(nodeId, key, view.getAlpha());
-                view.setAlpha(((Number) raw).floatValue());
+                view.setAlpha(Math.max(0f, Math.min(1f, ((Number) raw).floatValue())));
                 break;
             case "text": {
                 if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
                 TextView tv = (TextView) view;
-                if (recordUndo) saveOnce(nodeId, key, tv.getText() != null ? tv.getText().toString() : "");
+                if (recordUndo) saveOnce(nodeId, key, tv.getText());
                 tv.setText(String.valueOf(raw));
                 break;
             }
@@ -199,16 +224,18 @@ public final class PropertyMutator {
                 TextView tv = (TextView) view;
                 Integer color = ViewInspector.parseColor(String.valueOf(raw));
                 if (color == null) throw new IllegalArgumentException("Invalid color: " + raw);
-                if (recordUndo) saveOnce(nodeId, key, ViewInspector.formatColor(tv.getCurrentTextColor()));
+                if (recordUndo) {
+                    ColorStateList csl = tv.getTextColors();
+                    saveOnce(nodeId, key, csl != null ? csl : ViewInspector.formatColor(tv.getCurrentTextColor()));
+                }
                 tv.setTextColor(color);
                 break;
             }
             case "text_size_sp": {
                 if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
                 TextView tv = (TextView) view;
-                float sd = view.getResources().getDisplayMetrics().scaledDensity;
-                if (recordUndo) saveOnce(nodeId, key, sd > 0 ? tv.getTextSize() / sd : tv.getTextSize());
-                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, ((Number) raw).floatValue());
+                if (recordUndo) saveOnce(nodeId, key, ViewInspector.pxToSp(view, tv.getTextSize()));
+                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, Math.max(1f, ((Number) raw).floatValue()));
                 break;
             }
             case "scale_x":
@@ -270,7 +297,7 @@ public final class PropertyMutator {
     private static void invokeCustomSetter(View view, String propName, Object val) throws Exception {
         String setterName = "set" + propName;
         Class<?> cls = view.getClass();
-        while (cls != null && !cls.getName().startsWith("android.")) {
+        while (cls != null && !ViewInspector.isFrameworkClass(cls)) {
             for (Method m : cls.getDeclaredMethods()) {
                 if (!setterName.equals(m.getName()) || m.getParameterTypes().length != 1) continue;
                 Class<?> p = m.getParameterTypes()[0];
@@ -294,16 +321,35 @@ public final class PropertyMutator {
         throw new NoSuchMethodException("Setter not found: " + setterName);
     }
 
+    private static Method findFloatSetter(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Method m = c.getDeclaredMethod(name, float.class);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
     private static void applyToComposeNode(long nodeId, Object layoutNode, String key, JSONObject valueObj, boolean recordUndo) throws Exception {
-        Object layer = ComposeInspector.findOwnedLayer(layoutNode);
-        if (layer == null) {
+        Object ownedLayer = ComposeInspector.findOwnedLayer(layoutNode);
+        Object layerTarget = ComposeInspector.unwrapLayerTarget(ownedLayer);
+        if (layerTarget == null) {
             throw new IllegalStateException("该 Compose 节点没有可热改的 GraphicsLayer");
         }
         float v = ((Number) valueObj.get("val")).floatValue();
         String getter;
         String setter;
         switch (key) {
-            case "alpha": getter = "getAlpha"; setter = "setAlpha"; break;
+            case "alpha":
+                getter = "getAlpha";
+                setter = "setAlpha";
+                v = Math.max(0f, Math.min(1f, v));
+                break;
             case "scale_x": getter = "getScaleX"; setter = "setScaleX"; break;
             case "scale_y": getter = "getScaleY"; setter = "setScaleY"; break;
             case "rotation": getter = "getRotationZ"; setter = "setRotationZ"; break;
@@ -313,13 +359,20 @@ public final class PropertyMutator {
                 throw new IllegalArgumentException("Compose property '" + key + "' is read-only in zero-intrusion mode");
         }
         if (recordUndo) {
-            Object cur = ComposeInspector.invokeZeroArg(layer, getter);
+            Object cur = ComposeInspector.invokeZeroArg(layerTarget, getter);
             if (cur instanceof Number) saveOnce(nodeId, key, ((Number) cur).floatValue());
         }
-        Method m = layer.getClass().getMethod(setter, float.class);
-        m.setAccessible(true);
-        m.invoke(layer, v);
-        ComposeInspector.invokeZeroArg(layer, "invalidate");
+        Method m = findFloatSetter(layerTarget.getClass(), setter);
+        if (m == null) {
+            throw new NoSuchMethodException("Compose layer setter not found: " + setter);
+        }
+        m.invoke(layerTarget, v);
+        ComposeInspector.invokeZeroArg(ownedLayer, "invalidate");
+        ComposeInspector.invokeZeroArg(layoutNode, "invalidateLayer$ui_release");
+        Object owner = ComposeInspector.invokeZeroArg(layoutNode, "getOwner$ui_release");
+        if (owner instanceof View) {
+            ((View) owner).invalidate();
+        }
     }
 
     private static JSONObject wrapPrimitive(Object v) {

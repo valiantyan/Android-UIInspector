@@ -4,11 +4,14 @@ import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -16,6 +19,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -23,12 +27,37 @@ import java.util.Map;
 public final class ViewInspector {
     private ViewInspector() {}
 
+    /** Isolated API 29+ helper so Android 8.x ART never eagerly verifies getSourceLayoutResId(). */
+    private static final class Api29Helper {
+        static int getSourceLayoutResId(View view) {
+            return view.getSourceLayoutResId();
+        }
+    }
+
+    /** Isolated API 34+ helper for non-linear font scaling sp conversion. */
+    private static final class Api34Helper {
+        static float pxToSp(float px, DisplayMetrics dm) {
+            return TypedValue.deriveDimension(TypedValue.COMPLEX_UNIT_SP, px, dm);
+        }
+    }
+
+    public static boolean isFrameworkClass(Class<?> cls) {
+        if (cls == null) return true;
+        String name = cls.getName();
+        return name.startsWith("android.")
+                || name.startsWith("androidx.")
+                || name.startsWith("com.android.")
+                || name.startsWith("com.google.android.material.")
+                || name.startsWith("java.");
+    }
+
     public static boolean isCustomView(View view) {
-        String name = view.getClass().getName();
-        return !name.startsWith("android.")
-                && !name.startsWith("androidx.")
-                && !name.startsWith("com.android.")
-                && !name.startsWith("com.google.android.material.");
+        return !isFrameworkClass(view.getClass());
+    }
+
+    public static long mix(long h, long v) {
+        h ^= v;
+        return h * 1099511628211L;
     }
 
     public static String getResourceEntryName(View view) {
@@ -44,10 +73,10 @@ public final class ViewInspector {
     }
 
     public static String getSourceLayoutResName(View view) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null;
+        if (Build.VERSION.SDK_INT < 29) return null;
         try {
-            int resId = view.getSourceLayoutResId();
-            if (resId == Resources.ID_NULL || resId == 0) return null;
+            int resId = Api29Helper.getSourceLayoutResId(view);
+            if (resId == 0) return null;
             return view.getResources().getResourceEntryName(resId);
         } catch (Throwable ignored) {
             return null;
@@ -76,26 +105,52 @@ public final class ViewInspector {
 
     public static Integer extractBackgroundColor(View view) {
         Drawable bg = view.getBackground();
-        if (bg == null) return null;
-        if (bg instanceof ColorDrawable) {
-            return ((ColorDrawable) bg).getColor();
-        }
-        if (bg instanceof GradientDrawable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            ColorStateList csl = ((GradientDrawable) bg).getColor();
-            if (csl != null) return csl.getDefaultColor();
-        }
-        // Handle MaterialShapeDrawable / custom drawables exposing getFillColor() or getColor()
-        try {
-            Method m = bg.getClass().getMethod("getFillColor");
-            Object res = m.invoke(bg);
-            if (res instanceof ColorStateList) {
-                return ((ColorStateList) res).getDefaultColor();
+        int guard = 0;
+        while (bg != null && guard++ < 4) {
+            Drawable current = bg.getCurrent();
+            if (current != null && current != bg) {
+                bg = current;
+                continue;
             }
-            if (res instanceof Integer) {
-                return (Integer) res;
+            if (bg instanceof ColorDrawable) {
+                return ((ColorDrawable) bg).getColor();
             }
-        } catch (Throwable ignored) {}
+            if (bg instanceof GradientDrawable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                ColorStateList csl = ((GradientDrawable) bg).getColor();
+                if (csl != null) return csl.getDefaultColor();
+            }
+            if (bg instanceof DrawableWrapper) {
+                Drawable inner = ((DrawableWrapper) bg).getDrawable();
+                if (inner != null && inner != bg) {
+                    bg = inner;
+                    continue;
+                }
+            }
+            // Handle MaterialShapeDrawable / custom drawables exposing getFillColor()
+            try {
+                Method m = bg.getClass().getMethod("getFillColor");
+                Object res = m.invoke(bg);
+                if (res instanceof ColorStateList) {
+                    return ((ColorStateList) res).getDefaultColor();
+                }
+                if (res instanceof Integer) {
+                    return (Integer) res;
+                }
+            } catch (Throwable ignored) {}
+            break;
+        }
         return null;
+    }
+
+    @SuppressWarnings("deprecation")
+    public static float pxToSp(View view, float px) {
+        DisplayMetrics dm = view.getResources().getDisplayMetrics();
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                return Api34Helper.pxToSp(px, dm);
+            } catch (Throwable ignored) {}
+        }
+        return dm.scaledDensity > 0 ? px / dm.scaledDensity : px;
     }
 
     public static JSONObject prop(String key, String label, String group, String valType, Object val,
@@ -115,20 +170,27 @@ public final class ViewInspector {
         return item;
     }
 
+    private static String layoutModeName(int lpDim) {
+        if (lpDim == ViewGroup.LayoutParams.MATCH_PARENT) return "MATCH_PARENT";
+        if (lpDim == ViewGroup.LayoutParams.WRAP_CONTENT) return "WRAP_CONTENT";
+        return lpDim + " px";
+    }
+
     public static JSONArray collectProperties(View view) throws JSONException {
         JSONArray props = new JSONArray();
-        String resId = getResourceEntryName(view);
-        if (resId != null) {
-            props.put(prop("res_id", "View ID", "Identity", "String", resId, false, "控件 ID 不可修改"));
-        }
-        props.put(prop("class_name", "Class", "Identity", "String", view.getClass().getName(), false, "只读类名"));
 
         // Layout
         ViewGroup.LayoutParams lp = view.getLayoutParams();
+        boolean canEditSize = lp != null && !(lp instanceof WindowManager.LayoutParams);
+        String sizeRoReason = canEditSize ? null : "顶层窗口根视图尺寸不可直接修改";
         int widthVal = (lp != null && lp.width >= 0) ? lp.width : view.getWidth();
         int heightVal = (lp != null && lp.height >= 0) ? lp.height : view.getHeight();
-        props.put(prop("width", "Width (px)", "Layout", "Int", widthVal, true, null));
-        props.put(prop("height", "Height (px)", "Layout", "Int", heightVal, true, null));
+        props.put(prop("width", "Width (px)", "Layout", "Int", widthVal, canEditSize, sizeRoReason));
+        props.put(prop("height", "Height (px)", "Layout", "Int", heightVal, canEditSize, sizeRoReason));
+        if (canEditSize) {
+            props.put(prop("layout_mode", "LayoutParams", "Layout", "String",
+                    layoutModeName(lp.width) + " × " + layoutModeName(lp.height), false, "布局约束模式"));
+        }
         props.put(prop("visibility", "Visibility", "Layout", "String", visibilityName(view.getVisibility()), true, null));
 
         // Spacing: Padding & Margin
@@ -157,8 +219,7 @@ public final class ViewInspector {
             CharSequence text = tv.getText();
             props.put(prop("text", "Text", "Typography", "String", text != null ? text.toString() : "", true, null));
             props.put(prop("text_color", "Text Color", "Typography", "Color", formatColor(tv.getCurrentTextColor()), true, null));
-            float scaledDensity = view.getResources().getDisplayMetrics().scaledDensity;
-            float sp = scaledDensity > 0 ? tv.getTextSize() / scaledDensity : tv.getTextSize();
+            float sp = pxToSp(view, tv.getTextSize());
             props.put(prop("text_size_sp", "Text Size (sp)", "Typography", "Float", round2(sp), true, null));
         }
 
@@ -182,8 +243,10 @@ public final class ViewInspector {
     private static void collectCustomProperties(View view, JSONArray props) {
         Map<String, Method> setters = new HashMap<>();
         Class<?> cls = view.getClass();
-        while (cls != null && !cls.getName().startsWith("android.") && !cls.getName().startsWith("androidx.")) {
+        while (cls != null && !isFrameworkClass(cls)) {
             for (Method m : cls.getDeclaredMethods()) {
+                int mods = m.getModifiers();
+                if (!Modifier.isPublic(mods) || Modifier.isStatic(mods)) continue;
                 if (m.getName().startsWith("set") && m.getName().length() > 3 && m.getParameterTypes().length == 1) {
                     String propName = m.getName().substring(3);
                     if (!setters.containsKey(propName)) {
@@ -196,8 +259,11 @@ public final class ViewInspector {
 
         cls = view.getClass();
         int count = 0;
-        while (cls != null && !cls.getName().startsWith("android.") && !cls.getName().startsWith("androidx.") && count < 16) {
+        while (cls != null && !isFrameworkClass(cls) && count < 16) {
             for (Method m : cls.getDeclaredMethods()) {
+                if (count >= 16) break;
+                int mods = m.getModifiers();
+                if (!Modifier.isPublic(mods) || Modifier.isStatic(mods)) continue;
                 if (m.getParameterTypes().length != 0) continue;
                 String name = m.getName();
                 String propName = null;
@@ -257,9 +323,5 @@ public final class ViewInspector {
 
     public static double round2(float v) {
         return Math.round(v * 100.0) / 100.0;
-    }
-
-    public static float spToPx(View view, float sp) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, view.getResources().getDisplayMetrics());
     }
 }

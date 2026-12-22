@@ -1,14 +1,71 @@
-use super::{AppScreen, InspectorApp};
-use gpui::{Context, Image, ImageFormat, Window};
+use super::{AppScreen, BusyOp, InspectorApp, PendingRefresh};
+use gpui::{Context, Image, ImageFormat, RenderImage, SvgRenderer, Window};
 use inspector_adb::{
     ConnectionMode, InspectorSession, LogLevel, ProcessInfo, list_devices, list_processes,
 };
-use inspector_protocol::{Snapshot, UiNode};
-use std::sync::{Arc, Mutex};
+use inspector_protocol::{Snapshot, UiNode, WindowKind};
+use std::sync::Arc;
+
+pub(super) fn decode_screenshot_image(
+    bytes: Vec<u8>,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let format = if bytes.starts_with(b"\xFF\xD8\xFF") {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        ImageFormat::Webp
+    } else {
+        ImageFormat::Png
+    };
+    Image::from_bytes(format, bytes)
+        .to_image_data(svg_renderer)
+        .ok()
+}
 
 impl InspectorApp {
+    pub(super) fn replace_screenshot_image(
+        &mut self,
+        next: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = self.screenshot_image.take() {
+            cx.drop_image(old, Some(window));
+        }
+        self.screenshot_image = next;
+    }
+
+    pub(super) fn clear_workspace_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_gen = self.session_gen.wrapping_add(1);
+        self.session = None;
+        self.event_rx = None;
+        self.snapshot = None;
+        self.replace_screenshot_image(None, window, cx);
+        self.selected_node_id = None;
+        self.collapsed_nodes.clear();
+        self.prop_editors.clear();
+        self.prop_editor_node_id = None;
+        self.dirty_edits = false;
+        self.dirty_nodes.clear();
+        self.pending_refresh = None;
+        self.pending_scroll_to_selected = false;
+        self.tree_filter_text.clear();
+        self.tree_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
     pub fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.busy = true;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let epoch = self.scan_gen;
+        let prev_serial = self
+            .selected_device_idx
+            .and_then(|i| self.devices.get(i))
+            .map(|d| d.serial.clone());
+
+        self.busy_op = BusyOp::ScanningDevices;
         self.status_text = "正在扫描 ADB 设备...".to_string();
         cx.notify();
 
@@ -18,28 +75,53 @@ impl InspectorApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
+                if this.scan_gen != epoch {
+                    return;
+                }
+                this.busy_op = BusyOp::Idle;
                 match res {
                     Ok(devs) => {
                         this.devices = devs;
                         if this.devices.is_empty() {
                             this.selected_device_idx = None;
+                            this.selected_process_idx = None;
                             this.processes.clear();
+                            this.stop_logcat();
                             this.status_text =
                                 "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）".into();
                         } else {
-                            let idx = this
-                                .selected_device_idx
-                                .filter(|&i| i < this.devices.len())
-                                .unwrap_or(0);
-                            this.selected_device_idx = Some(idx);
-                            let serial = this.devices[idx].serial.clone();
-                            this.start_logcat_for(&serial);
-                            this.status_text = format!(
-                                "已发现 {} 台设备，正在扫描可调试进程...",
-                                this.devices.len()
-                            );
-                            this.refresh_processes_for(serial, window, cx);
+                            let idx = prev_serial
+                                .as_deref()
+                                .and_then(|s| {
+                                    this.devices
+                                        .iter()
+                                        .position(|d| d.serial == s && d.is_online())
+                                })
+                                .or_else(|| this.devices.iter().position(|d| d.is_online()));
+                            if let Some(online_idx) = idx {
+                                this.selected_device_idx = Some(online_idx);
+                                let serial = this.devices[online_idx].serial.clone();
+                                this.start_logcat_for(&serial, cx);
+                                this.status_text = format!(
+                                    "已发现 {} 台设备，正在扫描可调试进程...",
+                                    this.devices.len()
+                                );
+                                this.refresh_processes_for(serial, window, cx);
+                            } else {
+                                this.selected_device_idx = Some(0);
+                                this.selected_process_idx = None;
+                                this.processes.clear();
+                                this.stop_logcat();
+                                let state = &this.devices[0].state;
+                                this.status_text = if state == "unauthorized" {
+                                    "检测到未授权设备：请在手机屏幕上点击「允许 USB 调试」后重新扫描"
+                                        .into()
+                                } else {
+                                    format!(
+                                        "设备处于 {state} 状态，请重新插拔数据线或执行 adb reconnect"
+                                    )
+                                };
+                            }
                         }
                     }
                     Err(e) => {
@@ -59,11 +141,20 @@ impl InspectorApp {
         }
         self.selected_device_idx = Some(idx);
         self.selected_process_idx = None;
-        self.session = None;
-        self.connection_mode = None;
-        self.event_rx = None;
+        self.clear_workspace_session(window, cx);
+        if !self.devices[idx].is_online() {
+            self.processes.clear();
+            self.stop_logcat();
+            self.status_text = if self.devices[idx].state == "unauthorized" {
+                "该设备尚未授权：请在手机端点击「允许 USB 调试」后重新扫描".into()
+            } else {
+                format!("设备当前不可用 ({})", self.devices[idx].state)
+            };
+            cx.notify();
+            return;
+        }
         let serial = self.devices[idx].serial.clone();
-        self.start_logcat_for(&serial);
+        self.start_logcat_for(&serial, cx);
         self.refresh_processes_for(serial, window, cx);
     }
 
@@ -73,7 +164,14 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy = true;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let epoch = self.scan_gen;
+        let prev_pkg = self
+            .selected_process_idx
+            .and_then(|i| self.processes.get(i))
+            .map(|p| p.package_name.clone());
+
+        self.busy_op = BusyOp::ScanningProcesses;
         cx.notify();
 
         let task = cx
@@ -82,7 +180,10 @@ impl InspectorApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
+                if this.scan_gen != epoch {
+                    return;
+                }
+                this.busy_op = BusyOp::Idle;
                 match res {
                     Ok(procs) => {
                         // Only show debuggable (JDWP active) apps; exclude release & system apps
@@ -96,9 +197,11 @@ impl InspectorApp {
                                 "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）"
                                     .into();
                         } else {
-                            let next_idx = this
-                                .selected_process_idx
-                                .filter(|&i| i < count)
+                            let next_idx = prev_pkg
+                                .as_deref()
+                                .and_then(|pkg| {
+                                    this.processes.iter().position(|p| p.package_name == pkg)
+                                })
                                 .unwrap_or(0);
                             this.select_launch_process(next_idx, window, cx);
                             this.status_text = format!(
@@ -138,16 +241,11 @@ impl InspectorApp {
 
     pub fn back_to_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.screen = AppScreen::Launcher;
-        self.session = None;
-        self.connection_mode = None;
-        self.event_rx = None;
-        self.snapshot = None;
-        self.screenshot_image = None;
-        self.selected_node_id = None;
-        self.dirty_edits = false;
-        self.pending_refresh_reason = None;
+        self.busy_op = BusyOp::Idle;
+        self.clear_workspace_session(window, cx);
         if let Some(dev_idx) = self.selected_device_idx
             && let Some(dev) = self.devices.get(dev_idx)
+            && dev.is_online()
         {
             let serial = dev.serial.clone();
             self.refresh_processes_for(serial, window, cx);
@@ -163,13 +261,19 @@ impl InspectorApp {
         let Some(device) = self.devices.get(dev_idx).cloned() else {
             return;
         };
+        if !device.is_online() {
+            return;
+        }
         let Some(proc) = self.processes.get(idx).cloned() else {
             return;
         };
 
         self.selected_process_idx = Some(idx);
-        self.busy = true;
+        self.session_gen = self.session_gen.wrapping_add(1);
+        let epoch = self.session_gen;
+        self.busy_op = BusyOp::Connecting;
         self.dirty_edits = false;
+        self.dirty_nodes.clear();
         self.status_text = if proc.debuggable {
             format!("正在为 {} 自动挂载零配置探针...", proc.package_name)
         } else {
@@ -177,35 +281,40 @@ impl InspectorApp {
         };
         cx.notify();
 
+        let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
             let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
-            let snap_res = session.fetch_snapshot();
+            let snap_res = session.fetch_snapshot().map(|(snap, png)| {
+                let decoded = decode_screenshot_image(png, svg_renderer);
+                (snap, decoded)
+            });
             Ok::<_, std::io::Error>((Arc::new(session), rx, snap_res))
         });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
+                if this.session_gen != epoch {
+                    return;
+                }
+                this.busy_op = BusyOp::Idle;
                 match res {
                     Ok((session, rx, snap_res)) => {
-                        this.connection_mode = Some(session.mode().clone());
+                        let mode = session.mode().clone();
                         this.session = Some(session);
-                        this.event_rx = Some(Arc::new(Mutex::new(rx)));
+                        this.event_rx = Some(rx);
                         match snap_res {
-                            Ok((snap, png)) => {
-                                this.apply_snapshot(snap, png, window, cx);
+                            Ok((snap, decoded)) => {
+                                this.apply_snapshot(snap, decoded, window, cx);
                                 this.screen = AppScreen::Workspace;
-                                let mode = this.connection_mode.clone();
                                 this.status_text = match mode {
-                                    Some(ConnectionMode::AgentAttached) => {
+                                    ConnectionMode::AgentAttached => {
                                         "探针自动挂载成功 · 手机切页将自动刷新".into()
                                     }
-                                    Some(ConnectionMode::ReadOnlyFallback { reason }) => {
+                                    ConnectionMode::ReadOnlyFallback { reason } => {
                                         this.push_adb_log(LogLevel::Warn, "Attach", reason.clone());
                                         reason
                                     }
-                                    None => "已连接".into(),
                                 };
                             }
                             Err(e) => {
@@ -236,15 +345,25 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
+            self.status_text = "当前未连接到目标进程，请返回切换 App 或重新连接".into();
+            cx.notify();
             return;
         };
-        if self.busy {
-            // Queue latest page-change reason instead of dropping it while a fetch is in flight
-            self.pending_refresh_reason = Some(reason.unwrap_or_else(|| "pending_sync".into()));
+        if self.is_busy() {
+            // Preserve Manual refresh priority over Auto refreshes so user clicks are never dropped
+            let next = match reason {
+                None => PendingRefresh::Manual,
+                Some(r) => match self.pending_refresh {
+                    Some(PendingRefresh::Manual) => PendingRefresh::Manual,
+                    _ => PendingRefresh::Auto(r),
+                },
+            };
+            self.pending_refresh = Some(next);
             return;
         }
-        self.busy = true;
-        self.pending_refresh_reason = None;
+        let epoch = self.session_gen;
+        self.busy_op = BusyOp::RefreshingSnapshot;
+        self.pending_refresh = None;
         if let Some(r) = reason {
             self.status_text = format!("自动刷新中 ({r})...");
         } else {
@@ -252,29 +371,47 @@ impl InspectorApp {
         }
         cx.notify();
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { session.fetch_snapshot() });
+        let svg_renderer = cx.svg_renderer();
+        let task = cx.background_executor().spawn(async move {
+            let (snap, png) = session.fetch_snapshot()?;
+            let decoded = decode_screenshot_image(png, svg_renderer);
+            Ok::<_, std::io::Error>((snap, decoded))
+        });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
+                if this.session_gen != epoch {
+                    return;
+                }
+                this.busy_op = BusyOp::Idle;
                 match res {
-                    Ok((snap, png)) => {
+                    Ok((snap, decoded)) => {
                         let win_count = snap.windows.len();
-                        this.apply_snapshot(snap, png, window, cx);
-                        this.status_text = format!("已同步 {win_count} 个窗口快照");
+                        let missing_shot = decoded.is_none();
+                        this.apply_snapshot(snap, decoded, window, cx);
+                        this.status_text = if missing_shot {
+                            format!("已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）")
+                        } else {
+                            format!("已同步 {win_count} 个窗口快照")
+                        };
                     }
                     Err(e) => {
                         this.status_text = format!("刷新快照失败: {e}");
                     }
                 }
-                if let Some(next_reason) = this.pending_refresh_reason.take()
-                    && this.auto_refresh
-                {
-                    this.refresh_snapshot(Some(next_reason), window, cx);
-                    return;
+                if let Some(pending) = this.pending_refresh.take() {
+                    match pending {
+                        PendingRefresh::Manual => {
+                            this.refresh_snapshot(None, window, cx);
+                            return;
+                        }
+                        PendingRefresh::Auto(next_reason) if this.auto_refresh => {
+                            this.refresh_snapshot(Some(next_reason), window, cx);
+                            return;
+                        }
+                        PendingRefresh::Auto(_) => {}
+                    }
                 }
                 cx.notify();
             });
@@ -285,20 +422,38 @@ impl InspectorApp {
     pub(super) fn apply_snapshot(
         &mut self,
         snap: Snapshot,
-        png: Vec<u8>,
+        decoded_image: Option<Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let prev_windows = self.snapshot.as_ref().map(|s| s.windows.len()).unwrap_or(0);
-        if !png.is_empty() {
-            self.screenshot_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
+        let prev_top_win = self.snapshot.as_ref().and_then(|s| {
+            s.windows
+                .iter()
+                .rev()
+                .find(|w| w.kind != WindowKind::Toast)
+                .map(|w| w.root.node_id)
+        });
+        let next_top_win = snap
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.kind != WindowKind::Toast)
+            .map(|w| w.root.node_id);
+
+        if let Some(img) = decoded_image {
+            self.replace_screenshot_image(Some(img), window, cx);
+        } else if prev_top_win != next_top_win {
+            // Clear stale previous-page screenshot if new page has no screenshot (e.g. FLAG_SECURE)
+            self.replace_screenshot_image(None, window, cx);
         }
-        let new_top_window_opened = snap.windows.len() > prev_windows && prev_windows > 0;
+
+        let top_window_changed = prev_top_win.is_some() && next_top_win != prev_top_win;
         let still_exists = self
             .selected_node_id
             .is_some_and(|id| snap.find_node(id).is_some());
-        if new_top_window_opened || !still_exists {
-            self.selected_node_id = snap.windows.last().map(|w| w.root.node_id);
+        if top_window_changed || !still_exists {
+            self.selected_node_id =
+                next_top_win.or_else(|| snap.windows.last().map(|w| w.root.node_id));
             self.pending_scroll_to_selected = true;
         }
         self.snapshot = Some(snap);
@@ -306,7 +461,6 @@ impl InspectorApp {
     }
 
     pub fn select_node(&mut self, node_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        // Always expand ancestors and scroll selected node into view (even if clicked again on canvas)
         if let Some(snap) = &self.snapshot {
             for ancestor_id in snap.ancestor_ids(node_id) {
                 self.collapsed_nodes.remove(&ancestor_id);
