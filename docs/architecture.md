@@ -21,12 +21,12 @@
 ## 2. `crates/inspector-app` 内部目录边界
 
 - `src/main.rs`：GPUI 应用初始化、主题配置与主窗口打开。
-- `src/state/`（状态与异步编排层）：按职责拆分，避免单文件膨胀：
-  - 顶层状态结构、初始化与根壳 `Render`
-  - 设备/进程发现、探针连接与会话快照同步
-  - 属性编辑、热重载、单节点/全量还原与值解析
-  - 页面徽标归属计算、源码目录关联与 IDE 跳转
-  - 后台事件泵（`PageChanged` / `Disconnected`）与 logcat 日志聚合
+- `src/state/`（状态与异步编排层）：按职责拆分为 5 个子模块：
+  - `mod.rs`：顶层状态结构（`InspectorApp` / `AppScreen` / `PageBadge`）、初始化与根壳 `Render`
+  - `session.rs`：设备/进程发现、探针连接、会话快照同步与节点选中/折叠
+  - `properties.rs`：属性编辑器构建、热重载、单节点/全量还原与值解析
+  - `source.rs`：源码目录/IDE 配置持久化、页面徽标归属计算与 IDE 跳转
+  - `events.rs`：后台事件泵（`PageChanged` / `Disconnected`）与实时 logcat 日志聚合
 - `src/views/`（界面渲染层）：
   - `launcher.rs`：设备列表、可调试进程选择与源码目录配置启动页
   - `toolbar.rs`：顶部工具栏（刷新、自动刷新、边框叠加、页面跳转徽标、一键还原等）
