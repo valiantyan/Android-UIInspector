@@ -102,7 +102,7 @@ public final class AgentEntry {
                     pushSignal.notifyAll();
                 }
             };
-            OBSERVER.setListener(myListener);
+            boolean listenerRegistered = false;
 
             while (true) {
                 FrameIo.Frame frame = FrameIo.readFrame(in);
@@ -111,6 +111,11 @@ public final class AgentEntry {
 
                 String body = new String(frame.payload, StandardCharsets.UTF_8);
                 dispatchRequest(body, out, writeLock);
+                // Register observer only after replying to the initial handshake frame so PageChanged never races Pong
+                if (!listenerRegistered) {
+                    listenerRegistered = true;
+                    OBSERVER.setListener(myListener);
+                }
             }
         } catch (IOException ignored) {
             // Client disconnected normally
@@ -211,6 +216,16 @@ public final class AgentEntry {
                     resp.put("ok", true);
                     resp.put("restored_count", count);
                     FrameIo.writeJson(out, writeLock, resp.toString());
+                    break;
+                }
+                case "SetAutoSync": {
+                    boolean enabled = req.optBoolean("enabled", true);
+                    OBSERVER.setAutoSyncEnabled(enabled);
+                    JSONObject ok = new JSONObject();
+                    ok.put("msg", "ResetDone");
+                    ok.put("ok", true);
+                    ok.put("restored_count", 0);
+                    FrameIo.writeJson(out, writeLock, ok.toString());
                     break;
                 }
                 default: {

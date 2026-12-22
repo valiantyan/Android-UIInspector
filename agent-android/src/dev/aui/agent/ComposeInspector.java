@@ -93,10 +93,7 @@ public final class ComposeInspector {
         Object hObj = invokeZeroArg(layoutNode, "getHeight");
         if (wObj instanceof Integer) h = ViewInspector.mix(h, (Integer) wObj);
         if (hObj instanceof Integer) h = ViewInspector.mix(h, (Integer) hObj);
-        SemanticsInfo sem = extractSemanticsInfo(layoutNode);
-        if (sem.text != null) {
-            h = ViewInspector.mix(h, sem.text.hashCode());
-        }
+        // Skip heavy Semantics string allocations during periodic polling
         List<Object> children = getLayoutChildren(layoutNode);
         h = ViewInspector.mix(h, children.size());
         for (Object child : children) {

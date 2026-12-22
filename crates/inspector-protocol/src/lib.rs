@@ -115,15 +115,13 @@ pub struct UiNode {
 }
 
 impl UiNode {
-    /// Returns the best matching visible node containing `(x, y)`:
-    /// - Respects parent bounds clipping (prevents scrolled-off list items from blocking Toolbar clicks)
-    /// - Checks top-most drawn children first (reverse order)
-    /// - Penetrates transparent full-screen overlay containers when an underlying sibling has a concrete hit
-    pub fn hit_test(&self, x: i32, y: i32) -> Option<u64> {
-        self.hit_test_ranked(x, y, 0).map(|(id, _)| id)
-    }
-
-    fn hit_test_ranked(&self, x: i32, y: i32, depth: usize) -> Option<(u64, usize)> {
+    fn hit_test_ranked(
+        &self,
+        x: i32,
+        y: i32,
+        depth: usize,
+        root_area: i64,
+    ) -> Option<(u64, usize)> {
         if !self.visible {
             return None;
         }
@@ -134,9 +132,20 @@ impl UiNode {
 
         let mut fallback_container: Option<(u64, usize)> = None;
         for child in self.children.iter().rev() {
-            if let Some(hit @ (hit_id, hit_depth)) = child.hit_test_ranked(x, y, depth + 1) {
-                let is_empty_overlay_container =
-                    hit_id == child.node_id && !child.children.is_empty();
+            if let Some(hit @ (hit_id, hit_depth)) =
+                child.hit_test_ranked(x, y, depth + 1, root_area)
+            {
+                let child_area = child.bounds.width() as i64 * child.bounds.height() as i64;
+                let is_transparent_full_leaf = child.children.is_empty()
+                    && root_area > 0
+                    && child_area * 10 >= root_area * 9
+                    && child.text_preview.is_none()
+                    && child.properties.iter().any(|p| {
+                        p.key == "bg_color"
+                            && matches!(&p.value, PropertyValue::Color(c) if c.eq_ignore_ascii_case("#00000000") || c.starts_with("#00"))
+                    });
+                let is_empty_overlay_container = hit_id == child.node_id
+                    && (!child.children.is_empty() || is_transparent_full_leaf);
                 if !is_empty_overlay_container {
                     return Some(hit);
                 }
@@ -152,6 +161,34 @@ impl UiNode {
             Some((self.node_id, depth))
         } else {
             None
+        }
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<u64> {
+        let root_area = self.bounds.width() as i64 * self.bounds.height() as i64;
+        self.hit_test_ranked(x, y, 0, root_area).map(|(id, _)| id)
+    }
+
+    /// Collects all visible nodes containing `(x, y)` in top-to-bottom drawing order (deepest/last drawn first).
+    pub fn hit_test_stack(&self, x: i32, y: i32) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.collect_hit_stack(x, y, &mut out);
+        out
+    }
+
+    pub fn collect_hit_stack(&self, x: i32, y: i32, out: &mut Vec<u64>) {
+        if !self.visible {
+            return;
+        }
+        let has_bounds = self.bounds.width() > 0 && self.bounds.height() > 0;
+        if has_bounds && !self.bounds.contains(x, y) {
+            return;
+        }
+        for child in self.children.iter().rev() {
+            child.collect_hit_stack(x, y, out);
+        }
+        if has_bounds {
+            out.push(self.node_id);
         }
     }
 
@@ -213,6 +250,8 @@ pub struct Snapshot {
     pub density: f32,
     #[serde(default)]
     pub read_only_mode: bool,
+    #[serde(default)]
+    pub dirty_node_ids: Vec<u64>,
     pub windows: Vec<WindowNode>,
 }
 
@@ -225,6 +264,15 @@ impl Snapshot {
             }
         }
         None
+    }
+
+    /// Returns all visible nodes overlapping `(x, y)` across windows from top-most to bottom-most.
+    pub fn hit_test_stack(&self, x: i32, y: i32) -> Vec<u64> {
+        let mut out = Vec::new();
+        for window in self.windows.iter().rev() {
+            window.root.collect_hit_stack(x, y, &mut out);
+        }
+        out
     }
 
     pub fn find_node(&self, target_id: u64) -> Option<&UiNode> {
@@ -275,6 +323,9 @@ pub enum AgentRequest {
         node_id: u64,
     },
     ResetAll,
+    SetAutoSync {
+        enabled: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -533,6 +584,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            dirty_node_ids: vec![],
             windows: vec![
                 WindowNode {
                     window_id: 1,
@@ -554,6 +606,62 @@ mod tests {
         assert_eq!(snapshot.hit_test(100, 100), Some(3));
         assert_eq!(snapshot.hit_test(20, 20), Some(2));
         assert_eq!(snapshot.hit_test(500, 500), Some(1));
+        assert_eq!(snapshot.hit_test_stack(100, 100), vec![3, 2, 1]);
         assert_eq!(snapshot.ancestor_ids(2), vec![1]);
+    }
+
+    #[test]
+    fn hit_test_penetrates_transparent_full_screen_leaf_and_decodes_defaults() {
+        let btn = sample_node(
+            10,
+            Rect {
+                left: 100,
+                top: 100,
+                right: 300,
+                bottom: 200,
+            },
+            vec![],
+        );
+        let mut glass_leaf = sample_node(
+            99,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![],
+        );
+        glass_leaf.text_preview = None;
+        glass_leaf.properties = vec![PropertyItem {
+            key: "bg_color".into(),
+            label: "Background".into(),
+            group: PropertyGroup::Appearance,
+            value: PropertyValue::Color("#00000000".into()),
+            editable: true,
+            readonly_reason: None,
+        }];
+        let root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![btn, glass_leaf],
+        );
+        assert_eq!(root.hit_test(150, 150), Some(10));
+        assert_eq!(root.hit_test_stack(150, 150), vec![99, 10, 1]);
+
+        let raw = r#"{"package_name":"p","pid":1,"screen_width":10,"screen_height":20,"density":2.0,"windows":[]}"#;
+        let snap: Snapshot = serde_json::from_str(raw).unwrap();
+        assert!(snap.dirty_node_ids.is_empty());
+
+        let req = AgentRequest::SetAutoSync { enabled: false };
+        let mut buf = Vec::new();
+        write_json_frame(&mut buf, &req).unwrap();
+        let decoded: AgentRequest = read_json_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded, req);
     }
 }

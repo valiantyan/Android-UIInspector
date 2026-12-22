@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -103,6 +104,7 @@ public final class ScreenCapturer {
         Bitmap composite = Bitmap.createBitmap(plan.outW, plan.outH, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(composite);
         canvas.drawColor(Color.BLACK);
+        boolean anyDrawTimedOut = false;
 
         for (WindowTarget target : plan.targets) {
             int dstW = Math.max(1, Math.round(target.width * plan.scale));
@@ -114,11 +116,16 @@ public final class ScreenCapturer {
             if (winBmp != null) {
                 canvas.drawBitmap(winBmp, dstLeft, dstTop, null);
                 winBmp.recycle();
-            } else {
-                drawRootSoftwareFallback(canvas, target, plan.scale);
+            } else if (!drawRootSoftwareFallback(composite, canvas, target, plan.scale)) {
+                anyDrawTimedOut = true;
+                break;
             }
         }
 
+        // Never compress or recycle composite while a timed-out main-thread draw may still touch it
+        if (anyDrawTimedOut) {
+            return null;
+        }
         ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
         // JPEG 88 is ~5-10x faster and ~10x smaller than PNG on 1080x2400 screens across Android 8-16
         composite.compress(Bitmap.CompressFormat.JPEG, 88, baos);
@@ -162,21 +169,36 @@ public final class ScreenCapturer {
         return null;
     }
 
-    private static void drawRootSoftwareFallback(Canvas canvas, WindowTarget target, float scale) {
+    /** Returns false if the main-thread draw timed out and the caller must abandon `composite`. */
+    private static boolean drawRootSoftwareFallback(
+            Bitmap composite,
+            Canvas canvas,
+            WindowTarget target,
+            float scale
+    ) {
+        AtomicBoolean timedOut = new AtomicBoolean(false);
         try {
             NodeRegistry.runOnMainThread(() -> {
-                int save = canvas.save();
-                if (scale != 1f) {
-                    canvas.scale(scale, scale);
+                if (timedOut.get()) return null;
+                synchronized (composite) {
+                    if (timedOut.get()) return null;
+                    int save = canvas.save();
+                    if (scale != 1f) {
+                        canvas.scale(scale, scale);
+                    }
+                    canvas.translate(target.left, target.top);
+                    try {
+                        target.root.draw(canvas);
+                    } catch (Throwable ignored) {}
+                    canvas.restoreToCount(save);
                 }
-                canvas.translate(target.left, target.top);
-                try {
-                    target.root.draw(canvas);
-                } catch (Throwable ignored) {}
-                canvas.restoreToCount(save);
                 return null;
             }, 1500);
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable ignored) {
+            timedOut.set(true);
+            return false;
+        }
     }
 
     private static Window resolveWindow(

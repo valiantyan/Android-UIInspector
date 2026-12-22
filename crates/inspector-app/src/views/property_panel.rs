@@ -13,16 +13,12 @@ pub fn render(
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
     let Some(node) = app.selected_node() else {
-        return panel_frame()
-            .w(px(430.0))
-            .min_w(px(340.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x64748b))
-                    .child("在左侧手机画面或控件树中选择任意控件，查看并热改其属性。"),
-            );
+        return panel_frame().size_full().child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x64748b))
+                .child("在左侧手机画面或控件树中选择任意控件，查看并热改其属性。"),
+        );
     };
 
     let density = app
@@ -346,9 +342,7 @@ pub fn render(
     }
 
     panel_frame()
-        .w(px(430.0))
-        .min_w(px(340.0))
-        .flex_shrink_0()
+        .size_full()
         .child(
             div()
                 .pb_1()

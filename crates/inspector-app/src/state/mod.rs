@@ -10,9 +10,10 @@ use gpui::{
     Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
     AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher, ProcessInfo,
-    SessionEvent,
+    SessionEvent, set_custom_adb_path, watch_device_changes,
 };
 use inspector_protocol::{PropertyValue, Snapshot};
 use inspector_source::{SourceConfig, SourceIndex};
@@ -20,6 +21,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +63,14 @@ pub struct InspectorApp {
     pub screen: AppScreen,
     pub devices: Vec<DeviceInfo>,
     pub selected_device_idx: Option<usize>,
+    pub all_processes: Vec<ProcessInfo>,
     pub processes: Vec<ProcessInfo>,
+    pub show_release_apps: bool,
     pub selected_process_idx: Option<usize>,
     pub last_connected_pkg: Option<String>,
+    pub last_scan_error: Option<String>,
+    pub(crate) device_watch_stop: Arc<AtomicBool>,
+    pub(crate) device_watch_rx: Option<mpsc::Receiver<()>>,
 
     pub session: Option<Arc<InspectorSession>>,
     pub(crate) event_rx: Option<mpsc::Receiver<SessionEvent>>,
@@ -93,6 +100,7 @@ pub struct InspectorApp {
     pub(crate) pending_refresh: Option<PendingRefresh>,
     pub(crate) scan_gen: u64,
     pub(crate) session_gen: u64,
+    pub(crate) edit_seq: Arc<AtomicU64>,
     pub status_text: String,
 
     pub screen_render_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -105,6 +113,7 @@ pub struct InspectorApp {
 
     pub source_config: SourceConfig,
     pub(crate) source_index: Option<Arc<SourceIndex>>,
+    pub(crate) source_index_building_root: Option<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
 
     pub prop_editors: HashMap<String, PropertyEditorEntry>,
@@ -128,12 +137,13 @@ impl InspectorApp {
     }
 
     pub fn clear_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tree_filter_text.is_empty() {
-            return;
-        }
+        let was_non_empty = !self.tree_filter_text.is_empty();
         self.tree_filter_text.clear();
-        self.tree_search_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        if was_non_empty {
+            self.tree_search_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
+        self.root_focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -181,6 +191,21 @@ impl InspectorApp {
                 cx.stop_propagation();
                 return;
             }
+            if self
+                .tree_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            {
+                self.root_focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.revert_focused_property_editor(window, cx) {
+                self.root_focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.show_log_panel {
                 self.show_log_panel = false;
                 cx.notify();
@@ -189,18 +214,51 @@ impl InspectorApp {
             }
         }
 
+        // Pressing Enter / Down in the tree search box returns focus to the first hit for arrow nav
+        if self.screen == AppScreen::Workspace
+            && (key == "enter" || key == "down")
+            && self
+                .tree_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            let ids = views::hierarchy_tree::visible_node_ids(self);
+            if let Some(&first_id) = ids.first() {
+                self.select_node(first_id, window, cx);
+            } else {
+                self.root_focus_handle.focus(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // Do not hijack arrow/Enter keys while typing in an input box
         if self.is_any_text_input_focused(window, cx) {
             return;
         }
 
-        if self.screen == AppScreen::Launcher && key == "enter" {
-            if !self.is_busy()
-                && self.selected_device_idx.is_some()
-                && self.selected_process_idx.is_some()
-            {
-                self.start_debugging(window, cx);
-                cx.stop_propagation();
+        if self.screen == AppScreen::Launcher {
+            match key {
+                "enter" => {
+                    if !self.is_busy()
+                        && self.selected_device_idx.is_some()
+                        && self.selected_process_idx.is_some()
+                    {
+                        self.start_debugging(window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                "up" | "down" if !self.processes.is_empty() => {
+                    let next = match self.selected_process_idx {
+                        Some(i) if key == "up" => i.saturating_sub(1),
+                        Some(i) => (i + 1).min(self.processes.len() - 1),
+                        None => 0,
+                    };
+                    self.select_launch_process(next, window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
             }
             return;
         }
@@ -209,6 +267,7 @@ impl InspectorApp {
             return;
         }
 
+        let searching = !self.tree_filter_text.trim().is_empty();
         match key {
             "up" | "down" => {
                 let ids = views::hierarchy_tree::visible_node_ids(self);
@@ -226,32 +285,30 @@ impl InspectorApp {
                 self.select_node(next_id, window, cx);
                 cx.stop_propagation();
             }
-            "left" => {
+            "left" if !searching => {
                 if let Some(id) = self.selected_node_id {
-                    let has_children = self.selected_node().is_some_and(|n| !n.children.is_empty());
-                    if has_children && !self.collapsed_nodes.contains(&id) {
+                    let has_vis_children = self.selected_node().is_some_and(|n| {
+                        views::hierarchy_tree::has_visible_children(n, self.hide_invisible_nodes)
+                    });
+                    if has_vis_children && !self.collapsed_nodes.contains(&id) {
                         self.collapsed_nodes.insert(id);
                         cx.notify();
-                    } else if let Some(parent_id) = self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.ancestor_ids(id).first().copied())
+                    } else if let Some(parent_id) =
+                        views::hierarchy_tree::visible_parent_id(self, id)
                     {
                         self.select_node(parent_id, window, cx);
                     }
                     cx.stop_propagation();
                 }
             }
-            "right" => {
+            "right" if !searching => {
                 if let Some(id) = self.selected_node_id {
                     if self.collapsed_nodes.remove(&id) {
                         cx.notify();
                         cx.stop_propagation();
-                    } else if let Some(first_child) = self
-                        .selected_node()
-                        .and_then(|n| n.children.first())
-                        .map(|c| c.node_id)
-                    {
+                    } else if let Some(first_child) = self.selected_node().and_then(|n| {
+                        views::hierarchy_tree::first_visible_child_id(n, self.hide_invisible_nodes)
+                    }) {
                         self.select_node(first_child, window, cx);
                         cx.stop_propagation();
                     }
@@ -267,6 +324,11 @@ impl InspectorApp {
             .as_deref()
             .map(SourceConfig::load_from)
             .unwrap_or_default();
+        if let Some(adb) = &source_config.custom_adb_path {
+            set_custom_adb_path(Some(adb.clone()));
+        }
+        let device_watch_stop = Arc::new(AtomicBool::new(false));
+        let device_watch_rx = Some(watch_device_changes(device_watch_stop.clone()));
 
         let tree_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案 (⌘F)"));
@@ -283,9 +345,14 @@ impl InspectorApp {
             screen: AppScreen::Launcher,
             devices: Vec::new(),
             selected_device_idx: None,
+            all_processes: Vec::new(),
             processes: Vec::new(),
+            show_release_apps: false,
             selected_process_idx: None,
-            last_connected_pkg: None,
+            last_connected_pkg: source_config.last_package_name.clone(),
+            last_scan_error: None,
+            device_watch_stop,
+            device_watch_rx,
             session: None,
             event_rx: None,
             logcat_watcher: None,
@@ -300,18 +367,19 @@ impl InspectorApp {
             selected_node_id: None,
             hover_node_id: None,
             collapsed_nodes: HashSet::new(),
-            compact_system_tree: true,
-            hide_invisible_nodes: false,
+            compact_system_tree: source_config.compact_system_tree,
+            hide_invisible_nodes: source_config.hide_invisible_nodes,
             tree_scroll_handle: ScrollHandle::new(),
             pending_scroll_to_selected: false,
-            show_all_bounds: false,
-            auto_refresh: true,
+            show_all_bounds: source_config.show_all_bounds,
+            auto_refresh: source_config.auto_refresh,
             dirty_edits: false,
             dirty_nodes: HashSet::new(),
             busy_op: BusyOp::Idle,
             pending_refresh: None,
             scan_gen: 0,
             session_gen: 0,
+            edit_seq: Arc::new(AtomicU64::new(0)),
             status_text: "正在扫描已连接的 Android 设备...".to_string(),
             screen_render_bounds: Rc::new(Cell::new(None)),
             canvas_container_bounds: Rc::new(Cell::new(None)),
@@ -321,6 +389,7 @@ impl InspectorApp {
             tree_filter_text: String::new(),
             source_config,
             source_index: None,
+            source_index_building_root: None,
             config_path,
             prop_editors: HashMap::new(),
             prop_editor_node_id: None,
@@ -334,6 +403,12 @@ impl InspectorApp {
     }
 }
 
+impl Drop for InspectorApp {
+    fn drop(&mut self) {
+        self.device_watch_stop.store(true, Ordering::Release);
+    }
+}
+
 impl Render for InspectorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let log_btn_bg = if self.unread_error_count > 0 {
@@ -344,34 +419,54 @@ impl Render for InspectorApp {
             rgb(0x1e293b)
         };
         let log_btn_text = if self.unread_error_count > 0 {
-            format!("● ADB/崩溃日志 ({} 错误)", self.unread_error_count)
+            format!("● 日志 ({} 错误)", self.unread_error_count)
         } else {
-            format!("ADB/崩溃日志 ({})", self.adb_logs.len())
+            "日志".to_string()
         };
 
-        let body = match self.screen {
-            AppScreen::Launcher => views::launcher::render(self, window, cx).into_any_element(),
-            AppScreen::Workspace => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .child(views::toolbar::render(self, window, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .p_2()
-                        .child(views::screen_canvas::render(self, cx))
-                        .child(views::hierarchy_tree::render(self, cx))
-                        .child(views::property_panel::render(self, window, cx)),
-                )
-                .into_any_element(),
-        };
+        let body =
+            match self.screen {
+                AppScreen::Launcher => views::launcher::render(self, window, cx).into_any_element(),
+                AppScreen::Workspace => div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(views::toolbar::render(self, window, cx))
+                    .child(
+                        div().flex_1().min_h(px(0.0)).min_w(px(0.0)).p_2().child(
+                            h_resizable("workspace-split")
+                                .child(
+                                    resizable_panel()
+                                        .size(px(340.0))
+                                        .size_range(px(220.0)..px(680.0))
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .pr_1()
+                                                .child(views::screen_canvas::render(self, cx)),
+                                        ),
+                                )
+                                .child(
+                                    resizable_panel().size_range(px(220.0)..px(960.0)).child(
+                                        div()
+                                            .size_full()
+                                            .px_1()
+                                            .child(views::hierarchy_tree::render(self, cx)),
+                                    ),
+                                )
+                                .child(
+                                    resizable_panel()
+                                        .size(px(400.0))
+                                        .size_range(px(280.0)..px(760.0))
+                                        .child(div().size_full().pl_1().child(
+                                            views::property_panel::render(self, window, cx),
+                                        )),
+                                ),
+                        ),
+                    )
+                    .into_any_element(),
+            };
 
         div()
             .id("inspector-root")
@@ -422,6 +517,8 @@ impl Render for InspectorApp {
                             .child({
                                 let hint_text = if self.dirty_edits {
                                     "● 存在内存热修改"
+                                } else if self.screen == AppScreen::Launcher {
+                                    "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
                                 } else {
                                     "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
                                 };

@@ -9,9 +9,12 @@ use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -79,18 +82,22 @@ impl Drop for ForwardGuard {
     }
 }
 
+fn remove_adb_forward_sync(serial: &str, local_port: u16, timeout: Duration) {
+    let _ = run_adb_timeout(
+        &[
+            "-s",
+            serial,
+            "forward",
+            "--remove",
+            &format!("tcp:{local_port}"),
+        ],
+        timeout,
+    );
+}
+
 fn remove_adb_forward_async(serial: String, local_port: u16) {
     thread::spawn(move || {
-        let _ = run_adb_timeout(
-            &[
-                "-s",
-                &serial,
-                "forward",
-                "--remove",
-                &format!("tcp:{local_port}"),
-            ],
-            Duration::from_secs(3),
-        );
+        remove_adb_forward_sync(&serial, local_port, Duration::from_secs(3));
     });
 }
 
@@ -114,7 +121,8 @@ fn write_staged_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         return Ok(());
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -154,16 +162,29 @@ impl AgentClient {
             return Self::from_connected_stream(&device.serial, forward, stream);
         }
 
-        // Primary ABI + automatic 32-bit fallback on 64-bit devices running 32-bit apps
-        let mut candidate_abis: Vec<&str> = vec![device.abi.as_str()];
+        // Probe target process bitness on 64-bit devices to pick the exact ABI first
+        let mut candidate_abis: Vec<&str> = Vec::new();
         if device.abi == "arm64-v8a" {
-            candidate_abis.push("armeabi-v7a");
+            let detected = detect_process_abi(&device.serial, proc.pid);
+            if detected == Some("armeabi-v7a") {
+                candidate_abis.push("armeabi-v7a");
+                candidate_abis.push("arm64-v8a");
+            } else {
+                candidate_abis.push("arm64-v8a");
+                if detected.is_none() {
+                    candidate_abis.push("armeabi-v7a");
+                }
+            }
+        } else {
+            candidate_abis.push(device.abi.as_str());
         }
 
-        let mut last_err = None;
+        let mut first_err: Option<io::Error> = None;
         for abi in candidate_abis {
             let Some((abi_name, loader_bytes)) = loader_for_abi(abi) else {
-                last_err = Some(io::Error::other(format!("Unsupported device ABI: '{abi}'")));
+                first_err.get_or_insert_with(|| {
+                    io::Error::other(format!("Unsupported device ABI: '{abi}'"))
+                });
                 continue;
             };
             match Self::deploy_and_attach(
@@ -183,14 +204,18 @@ impl AgentClient {
                         Ok(stream) => {
                             return Self::from_connected_stream(&device.serial, forward, stream);
                         }
-                        Err(e) => last_err = Some(e),
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
                     }
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
 
-        Err(last_err.unwrap_or_else(|| io::Error::other("Failed to attach JVMTI agent")))
+        Err(first_err.unwrap_or_else(|| io::Error::other("Failed to attach JVMTI agent")))
     }
 
     fn deploy_and_attach(
@@ -259,10 +284,15 @@ impl AgentClient {
             let copy_and_pwd = format!(
                 "{run_as_prefix} sh -c 'mkdir -p code_cache && ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'"
             );
-            let out = run_adb_text_timeout(
+            let copy_res = run_adb_text_timeout(
                 &["-s", &device.serial, "shell", &copy_and_pwd],
                 Duration::from_secs(12),
-            )?;
+            );
+            let _ = run_adb_timeout(
+                &["-s", &device.serial, "shell", "rm", "-f", &tmp_so, &tmp_dex],
+                Duration::from_secs(4),
+            );
+            let out = copy_res?;
             extract_abs_dir(&out).unwrap_or_else(|| format!("/data/data/{base_pkg}"))
         };
 
@@ -380,8 +410,12 @@ impl AgentClient {
                                 });
                             }
                             Err(e) => {
-                                let _ =
-                                    resp_tx.send(ResponseItem::Error(format!("Decode error: {e}")));
+                                let reason = format!("Decode error: {e}");
+                                let _ = event_tx.send(SessionEvent::Disconnected {
+                                    reason: reason.clone(),
+                                });
+                                let _ = resp_tx.send(ResponseItem::Error(reason));
+                                break;
                             }
                         }
                     }
@@ -415,7 +449,10 @@ impl AgentClient {
             .rpc
             .lock()
             .map_err(|_| io::Error::other("rpc channel poisoned"))?;
-        write_json_frame(&mut ch.writer, req)?;
+        if let Err(e) = write_json_frame(&mut ch.writer, req) {
+            let _ = ch.writer.shutdown(Shutdown::Both);
+            return Err(e);
+        }
         match ch.resp_rx.recv_timeout(Duration::from_secs(8)) {
             Ok(ResponseItem::Message { msg, png }) => Ok((*msg, png)),
             Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
@@ -429,6 +466,10 @@ impl AgentClient {
             }
         }
     }
+    fn close_sync(&self) {
+        let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+        remove_adb_forward_sync(&self.serial, self.local_port, Duration::from_millis(600));
+    }
 }
 
 impl Drop for AgentClient {
@@ -436,6 +477,19 @@ impl Drop for AgentClient {
         // Wake the blocked reader thread immediately and remove adb forward asynchronously off main thread
         let _ = self.shutdown_handle.shutdown(Shutdown::Both);
         remove_adb_forward_async(self.serial.clone(), self.local_port);
+    }
+}
+
+fn detect_process_abi(serial: &str, pid: u32) -> Option<&'static str> {
+    let cmd = format!("readlink /proc/{pid}/exe 2>/dev/null || true");
+    let out = run_adb_text_timeout(&["-s", serial, "shell", &cmd], Duration::from_secs(2)).ok()?;
+    let trimmed = out.trim();
+    if trimmed.contains("app_process64") {
+        Some("arm64-v8a")
+    } else if trimmed.contains("app_process32") {
+        Some("armeabi-v7a")
+    } else {
+        None
     }
 }
 
@@ -454,16 +508,25 @@ fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
     write_json_frame(&mut stream, &AgentRequest::Ping)?;
-    match read_json_frame::<_, AgentMessage>(&mut stream)? {
-        AgentMessage::Pong => {
-            let _ = stream.set_read_timeout(None);
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            Ok(stream)
+    // Skip any interleaved PageChanged notifications before Pong arrives
+    for _ in 0..8 {
+        match read_json_frame::<_, AgentMessage>(&mut stream)? {
+            AgentMessage::Pong => {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                return Ok(stream);
+            }
+            AgentMessage::PageChanged { .. } => continue,
+            other => {
+                return Err(io::Error::other(format!(
+                    "Unexpected ping reply: {other:?}"
+                )));
+            }
         }
-        other => Err(io::Error::other(format!(
-            "Unexpected ping reply: {other:?}"
-        ))),
     }
+    Err(io::Error::other(
+        "Timed out waiting for Pong past PageChanged events",
+    ))
 }
 
 enum SessionInner {
@@ -506,6 +569,16 @@ impl InspectorSession {
         device: &DeviceInfo,
         proc: &ProcessInfo,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        if device.sdk_int > 0 && device.sdk_int < 26 {
+            return Ok(Self::fallback_session(
+                device,
+                proc,
+                format!(
+                    "Android API {} 低于 8.0 (API 26)，不支持 JVMTI 探针，已自动降级为只读模式",
+                    device.sdk_int
+                ),
+            ));
+        }
         if proc.debuggable {
             match AgentClient::attach(device, proc) {
                 Ok((client, rx)) => {
@@ -616,6 +689,23 @@ impl InspectorSession {
                 }
             }
             SessionInner::Fallback { .. } => Ok(0),
+        }
+    }
+
+    pub fn set_auto_sync(&self, enabled: bool) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let _ = client.request(&AgentRequest::SetAutoSync { enabled })?;
+                Ok(())
+            }
+            SessionInner::Fallback { .. } => Ok(()),
+        }
+    }
+
+    /// Synchronously shuts down socket and removes `adb forward` with a short timeout (for app quit).
+    pub fn close_sync(&self) {
+        if let SessionInner::Agent(client) = &self.inner {
+            client.close_sync();
         }
     }
 }

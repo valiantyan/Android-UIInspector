@@ -41,17 +41,20 @@ public final class FrameIo {
         return new Frame(kind, payload);
     }
 
-    /** Caller must hold writeLock. Combines 5-byte header + payload into a single write. */
+    /** Caller must hold writeLock. Writes 5-byte header + payload without duplicating large buffers. */
     public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload) throws IOException {
         int len = payload.length;
-        byte[] packet = new byte[5 + len];
-        packet[0] = kind;
-        packet[1] = (byte) ((len >>> 24) & 0xFF);
-        packet[2] = (byte) ((len >>> 16) & 0xFF);
-        packet[3] = (byte) ((len >>> 8) & 0xFF);
-        packet[4] = (byte) (len & 0xFF);
-        System.arraycopy(payload, 0, packet, 5, len);
-        out.write(packet);
+        byte[] header = new byte[]{
+                kind,
+                (byte) ((len >>> 24) & 0xFF),
+                (byte) ((len >>> 16) & 0xFF),
+                (byte) ((len >>> 8) & 0xFF),
+                (byte) (len & 0xFF)
+        };
+        out.write(header);
+        if (len > 0) {
+            out.write(payload);
+        }
         out.flush();
     }
 
