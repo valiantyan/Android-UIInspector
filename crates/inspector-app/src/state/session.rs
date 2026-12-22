@@ -379,6 +379,7 @@ impl InspectorApp {
         self.screen = AppScreen::Launcher;
         self.busy_op = BusyOp::Idle;
         self.clear_workspace_session(window, cx);
+        self.root_focus_handle.focus(window, cx);
         if let Some(dev_idx) = self.selected_device_idx
             && let Some(dev) = self.devices.get(dev_idx)
             && dev.is_online()
@@ -444,6 +445,7 @@ impl InspectorApp {
                             Ok((snap, decoded)) => {
                                 this.apply_snapshot(snap, decoded, window, cx);
                                 this.screen = AppScreen::Workspace;
+                                this.root_focus_handle.focus(window, cx);
                                 if let Some(root) = this.current_project_root() {
                                     this.prewarm_source_index(root, cx);
                                 }

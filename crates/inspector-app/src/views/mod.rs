@@ -6,7 +6,7 @@ pub mod screen_canvas;
 pub mod toolbar;
 
 use gpui::{
-    App, ClickEvent, Div, InteractiveElement, ParentElement, Rgba, SharedString, Stateful,
+    App, ClickEvent, Div, InteractiveElement, ParentElement, Rgba, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use inspector_protocol::WindowKind;
@@ -42,8 +42,13 @@ pub fn action_btn(
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let id = id.into();
+    let label = label.into();
     let base = div()
-        .id(id.into())
+        .id(id.clone())
+        .role(Role::Button)
+        .accessibility_id(id)
+        .aria_label(label.clone())
         .px_2p5()
         .py_1()
         .rounded_md()
@@ -65,8 +70,8 @@ pub fn action_btn(
         base.hover(|s| s.border_color(rgb(0x38bdf8)))
             .cursor_pointer()
             .on_click(on_click)
-            .child(label.into())
+            .child(label)
     } else {
-        base.child(label.into())
+        base.child(label)
     }
 }

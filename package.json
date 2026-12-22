@@ -1,6 +1,10 @@
 {
   "name": "android-ui-inspector",
   "private": true,
+  "scripts": {
+    "build:desktop-app": "./scripts/build-desktop-app.sh",
+    "test:e2e": "./scripts/build-desktop-app.sh && e2e run"
+  },
   "devDependencies": {
     "@e2e-dev/desktop": "0.1.1",
     "@e2e-dev/mobile": "^0.13.1",

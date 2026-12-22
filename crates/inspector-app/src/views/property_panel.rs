@@ -1,7 +1,7 @@
 use crate::state::InspectorApp;
 use crate::views::panel_frame;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_component::input::Input;
@@ -67,6 +67,9 @@ pub fn render(
         let copy_id = format!("@id/{raw_id}");
         div()
             .id("copy-node-id")
+            .role(Role::Button)
+            .accessibility_id("copy-node-id")
+            .aria_label(id_display.clone())
             .min_w_0()
             .truncate()
             .cursor_pointer()
@@ -90,6 +93,9 @@ pub fn render(
     let reset_node_btn = {
         let base = div()
             .id("btn-reset-node")
+            .role(Role::Button)
+            .accessibility_id("btn-reset-node")
+            .aria_label("还原节点")
             .px_2()
             .py_1()
             .rounded_sm()
@@ -188,6 +194,9 @@ pub fn render(
                 .child(
                     div()
                         .id("copy-node-bounds")
+                        .role(Role::Button)
+                        .accessibility_id("copy-node-bounds")
+                        .aria_label(bounds_display.clone())
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
@@ -209,6 +218,9 @@ pub fn render(
                 .child(
                     div()
                         .id("copy-node-class")
+                        .role(Role::Button)
+                        .accessibility_id("copy-node-class")
+                        .aria_label(class_name_full.clone())
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
@@ -223,6 +235,9 @@ pub fn render(
                     let hint_copy = hint.clone();
                     div()
                         .id("copy-source-hint")
+                        .role(Role::Button)
+                        .accessibility_id("copy-source-hint")
+                        .aria_label(hint.clone())
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
@@ -242,6 +257,9 @@ pub fn render(
                         .child(
                             div()
                                 .id("btn-jump-code")
+                                .role(Role::Button)
+                                .accessibility_id("btn-jump-code")
+                                .aria_label("跳转源码")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -257,6 +275,9 @@ pub fn render(
                         .child(
                             div()
                                 .id("btn-jump-class")
+                                .role(Role::Button)
+                                .accessibility_id("btn-jump-class")
+                                .aria_label("跳转类")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -526,6 +547,7 @@ fn render_property_row(
     // One-click toggle for Bool properties
     if let PropertyValue::Bool(cur_bool) = item.value {
         let key_owned = item.key.clone();
+        let toggle_id = SharedString::from(format!("bool-toggle-{}", item.key));
         return div()
             .flex()
             .items_center()
@@ -535,7 +557,14 @@ fn render_property_row(
             .child(label_el)
             .child(
                 div()
-                    .id(SharedString::from(format!("bool-toggle-{}", item.key)))
+                    .id(toggle_id.clone())
+                    .role(Role::Button)
+                    .accessibility_id(toggle_id)
+                    .aria_label(format!(
+                        "{}: {}",
+                        item.key,
+                        if cur_bool { "true" } else { "false" }
+                    ))
                     .px_3()
                     .py_0p5()
                     .rounded_sm()
@@ -609,8 +638,12 @@ fn render_property_row(
                 .gap_1()
                 .children(color_preview)
                 .children(is_numeric.then(|| {
+                    let dec_id = SharedString::from(format!("dec-{key}"));
                     div()
-                        .id(SharedString::from(format!("dec-{key}")))
+                        .id(dec_id.clone())
+                        .role(Role::Button)
+                        .accessibility_id(dec_id)
+                        .aria_label(format!("减少 {key}"))
                         .w(px(22.0))
                         .py_0p5()
                         .rounded_sm()
@@ -627,8 +660,12 @@ fn render_property_row(
                 }))
                 .children(editor_widget)
                 .children(is_numeric.then(|| {
+                    let inc_id = SharedString::from(format!("inc-{key}"));
                     div()
-                        .id(SharedString::from(format!("inc-{key}")))
+                        .id(inc_id.clone())
+                        .role(Role::Button)
+                        .accessibility_id(inc_id)
+                        .aria_label(format!("增加 {key}"))
                         .w(px(22.0))
                         .py_0p5()
                         .rounded_sm()
@@ -643,10 +680,14 @@ fn render_property_row(
                         }))
                         .child("+")
                 }))
-                .child(
+                .child({
                     // Highlight Apply in teal only when user modified the input; otherwise stay calm
+                    let apply_id = SharedString::from(format!("apply-{key}"));
                     div()
-                        .id(SharedString::from(format!("apply-{key}")))
+                        .id(apply_id.clone())
+                        .role(Role::Button)
+                        .accessibility_id(apply_id)
+                        .aria_label(format!("应用 {key}"))
                         .w(px(36.0))
                         .py_0p5()
                         .rounded_sm()
@@ -674,8 +715,8 @@ fn render_property_row(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.commit_property_editor(&key_apply, window, cx);
                         }))
-                        .child(if is_dirty { "应用" } else { "↵" }),
-                ),
+                        .child(if is_dirty { "应用" } else { "↵" })
+                }),
         )
 }
 

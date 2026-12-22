@@ -2,8 +2,8 @@ use crate::state::InspectorApp;
 use crate::views::panel_frame;
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img,
-    px, rgb, rgba,
+    ObjectFit, ParentElement, Role, StatefulInteractiveElement, Styled, StyledImage, canvas, div,
+    img, px, rgb, rgba,
 };
 use inspector_protocol::{Rect, UiNode};
 
@@ -65,6 +65,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
 
     let stage = div()
         .id("phone-screen-stage")
+        .role(Role::Image)
+        .accessibility_id("phone-screen-stage")
+        .aria_label(format!("手机画面 {}x{}", screen_w as i32, screen_h as i32))
         .relative()
         .w(px(disp_w))
         .h(px(disp_h))
@@ -260,6 +263,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .child(
                     div()
                         .id("toggle-all-bounds")
+                        .role(Role::Button)
+                        .accessibility_id("toggle-all-bounds")
+                        .aria_label(if app.show_all_bounds {
+                            "全部边框: 开"
+                        } else {
+                            "全部边框: 关"
+                        })
                         .px_2()
                         .py_0p5()
                         .rounded_sm()
