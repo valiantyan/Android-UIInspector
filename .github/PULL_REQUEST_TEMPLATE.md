@@ -10,4 +10,4 @@
 
 ## 验证记录
 - [ ] 已运行 `./scripts/check.sh`（shell 语法 / rustfmt / clippy -D warnings / workspace unit tests 全绿）
-- [ ] 如涉及端侧探针或 UI/交互改动，已对照 `docs/acceptance-checklist.md` 或自动化 E2E 完成实机回归验证
+- [ ] 如涉及端侧探针或 UI/交互改动，已按 `docs/e2e-testing.md` 执行自动化 E2E 或对照 `docs/acceptance-checklist.md` 完成实机回归验证

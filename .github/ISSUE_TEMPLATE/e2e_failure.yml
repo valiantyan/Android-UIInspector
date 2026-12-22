@@ -1,12 +1,12 @@
 name: 自动化 E2E 缺陷
-description: 记录自动化 E2E 回归（live_e2e / full_e2e / 桌面 UI E2E）发现的失败项
+description: 按 docs/e2e-testing.md 记录自动化 E2E 回归（npx e2e / 端侧实机冒烟）发现的业务代码缺陷
 labels: ["bug", "e2e"]
 body:
   - type: input
     id: suite
     attributes:
       label: 失败的 E2E 用例或步骤
-      placeholder: "例如：full_e2e [11/14] MultiWindow&AutoPush 或桌面 UI 点击拾取"
+      placeholder: "例如：tests/desktop.e2e.ts 节点拾取，或 cargo example e2e [11/14]"
     validations:
       required: true
   - type: textarea
@@ -14,15 +14,15 @@ body:
     attributes:
       label: 复现命令与目标环境
       placeholder: |
-        - 命令：cargo run -p inspector-app --example ...
-        - 设备型号 / Android 版本 / ABI：
+        - 命令：npx e2e run <文件路径>（或 cargo run -p inspector-app --example e2e ...）
+        - 设备型号 / Android 版本 / ABI / macOS 版本：
     validations:
       required: true
   - type: textarea
     id: evidence
     attributes:
       label: 实际输出与错误证据
-      description: 粘贴失败断言、logcat 堆栈或截图观察结果
+      description: 按 docs/e2e-testing.md 第 5 节粘贴 failure traces、错误码、失败断言、logcat 堆栈或截图观察结果
     validations:
       required: true
   - type: textarea

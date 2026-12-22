@@ -1,0 +1,10 @@
+{
+  "name": "android-ui-inspector",
+  "private": true,
+  "devDependencies": {
+    "@e2e-dev/desktop": "0.1.1",
+    "@e2e-dev/mobile": "^0.13.1",
+    "@e2e-dev/web": "^0.17.2",
+    "e2e": "^0.26.1"
+  }
+}

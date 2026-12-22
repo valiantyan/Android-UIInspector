@@ -22,6 +22,6 @@ body:
       label: 验收标准
       placeholder: |
         - [ ] 单元测试覆盖核心逻辑
-        - [ ] 实机 E2E 或验收清单回归通过
+        - [ ] 按 docs/e2e-testing.md 执行的 E2E 或验收清单回归通过
     validations:
       required: true

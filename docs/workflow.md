@@ -1,6 +1,6 @@
 # Android UI Inspector 开发、测试与协作标准工作流
 
-本文件规定 `Android-UIInspector` 的 Issue 先行机制、分支与 PR 闭环、自动化 E2E 回归、GitHub Actions CI 门禁与本地收尾清理规范。所有后续迭代（Bug 修复、自动化 E2E 缺陷、新需求、架构重构）均须按此流程执行。
+本文件规定 `Android-UIInspector` 的 Issue 先行机制、分支与 PR 闭环、自动化 E2E 回归流程（E2E 用例编写、等待、断言、失败处理与红线见 `docs/e2e-testing.md`）、GitHub Actions CI 门禁与本地收尾清理规范。所有后续迭代（Bug 修复、自动化 E2E 缺陷、新需求、架构重构）均须按此流程执行。
 
 ---
 
@@ -8,7 +8,7 @@
 
 除仓库初始化外，以下所有工作在动手改代码前都必须先在 GitHub 创建对应 Issue（通过 Web 模板或 `gh issue create`）：
 - **Bug 修复**：使用 Bug 模板或 `gh issue create --label bug`，写明复现步骤、预期行为、实际现象与日志证据；
-- **自动化 E2E 发现的缺陷**：使用 E2E 模板或 `gh issue create --label bug,e2e`，记录失败用例、命令与设备环境；
+- **自动化 E2E 发现的缺陷**：按 `docs/e2e-testing.md` 第 5 节确认属于业务代码 Bug 后，使用 E2E 模板或 `gh issue create --label bug,e2e`，记录失败用例、命令、failure traces / 错误码与设备环境；
 - **新增功能 / 需求迭代**：使用 Feature 模板或 `gh issue create --label enhancement`，写明需求目标、变更范围与验收标准；
 - **工程规范 / 架构重构**：写明重构动机、拆分边界与验收标准。
 
@@ -35,17 +35,21 @@
 - 若修改了 `agent-native/` 或 `agent-android/`，必须显式重新运行 `./scripts/build-agent.sh` 验证三架构 `.so` 与 `aui_agent.dex` 均编译无误。
 - 新增非平凡逻辑（协议解析、ADB 输出解析、属性解析、源码匹配、状态机边界）必须附带可脱离设备与窗口运行的单元测试。
 
-### Step 3：实机自动化 E2E 验证（缺陷自动提 Issue）
-- 涉及端侧探针、ADB 会话、热重载、源码跳转或桌面 UI 交互的改动，连接实机 Debug App 执行 E2E 验证：
+### Step 3：实机自动化 E2E 验证（遵循 `docs/e2e-testing.md`，缺陷自动提 Issue）
+- 涉及端侧探针、ADB 会话、热重载、源码跳转或桌面 UI 交互的改动，所有 E2E 测试的编写、执行、等待、断言、失败处理与红线均须严格遵循 [`docs/e2e-testing.md`](./e2e-testing.md)：
   ```bash
-  # 参数化端到端验证（支持 --quick 快速冒烟与可选 --tap-id 切页验证）
+  # 按 docs/e2e-testing.md 执行 e2e 测试（先单跑当前文件，通过后再跑相关套件）
+  npx e2e run <文件路径>
+
+  # 端侧探针参数化实机冒烟（支持 --quick 与可选 --tap-id 切页验证）
   cargo run -p inspector-app --example e2e -- --pkg <package_name> --repo <android_repo_root>
   ```
-  涉及桌面窗口交互时，启动 `cargo run -p inspector-app` 对照 `docs/acceptance-checklist.md`（或配合 `cua-driver`）完成实机验证。
+  涉及桌面窗口交互时，结合 `docs/e2e-testing.md` 与 `docs/acceptance-checklist.md` 完成实机回归验证。
 - **发现缺陷处理规程**：
-  1. E2E 发现任何新缺陷时，立即通过 `gh issue create` 在 GitHub 建单（写明复现步骤、预期行为、实际现象与排查证据）；
-  2. 在分支中完成根因修复，补充对应单元测试并重新跑通 `./scripts/check.sh` 与完整 E2E 回归，确认零缺陷；
-  3. 在 PR 描述中通过 `Closes #<issue_number>` 关联全部已解决 Issue。
+  1. 先按 `docs/e2e-testing.md` 第 5 节读取 failure traces 与错误码并分类（测试脚本问题 / 业务代码 Bug / 环境、模型或造数问题），严禁触犯第 6 节红线（删用例、`skip`、放宽断言、改预期值、盲目加大超时/重试、引入固定 `sleep`）；
+  2. 确认为业务代码 Bug 时，保留失败用例并立即通过 `gh issue create` 在 GitHub 建单（写明复现命令、failure traces / 错误码、预期行为与实际现象）；
+  3. 获准修复后在分支中完成根因修复，补充对应单元测试并重新跑通 `./scripts/check.sh` 与完整 E2E 回归，确认稳定通过（重试才通过不算修复完成）；
+  4. 在 PR 描述中通过 `Closes #<issue_number>` 关联全部已解决 Issue。
 
 ### Step 4：创建 PR、等待 CI 绿灯并合入 `main`
 - 推送特性分支至远端并通过 `gh pr create` 创建 Pull Request，正文填写：

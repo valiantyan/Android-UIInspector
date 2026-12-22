@@ -34,7 +34,7 @@
   - `hierarchy_tree.rs`：多窗口视图树、搜索过滤、折叠展开与定位滚动
   - `property_panel.rs`：属性分组展示、可编辑输入框、数值微调与只读原因标注
   - `log_panel.rs`：底部可折叠实时 ADB / 崩溃日志抽屉
-- `examples/`：实机端到端验证脚本（`e2e.rs`）。
+- `examples/`：实机端到端验证脚本（`e2e.rs`）；自动化 E2E 测试执行规范见 `docs/e2e-testing.md`。
 
 ## 3. 端侧构建与运行时布局
 
