@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/inspector-protocol",
+    "crates/inspector-source",
+    "crates/inspector-adb",
+    "crates/inspector-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/valiantyan/Android-UIInspector"
