@@ -68,13 +68,27 @@ pub fn render(
                         .text_color(rgb(0xfecaca))
                         .child(format!("ADB 扫描失败：{err}")),
                 )
-                .child(action_btn(
-                    "launcher-pick-adb",
-                    "选择 adb…",
-                    rgb(0x7f1d1d),
-                    true,
-                    cx.listener(|this, _, window, cx| this.pick_adb_binary(window, cx)),
-                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(action_btn(
+                            "launcher-open-health-err",
+                            "配置指引",
+                            rgb(0x7f1d1d),
+                            true,
+                            cx.listener(|this, _, window, cx| this.open_setup_guide(window, cx)),
+                        ))
+                        .child(action_btn(
+                            "launcher-pick-adb",
+                            "选择 adb…",
+                            rgb(0x7f1d1d),
+                            true,
+                            cx.listener(|this, _, window, cx| this.pick_adb_binary(window, cx)),
+                        )),
+                )
                 .into_any_element()
         } else if app.devices.is_empty() {
             div()
@@ -538,24 +552,35 @@ pub fn render(
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
                         .pb_3()
                         .border_b_1()
                         .border_color(rgb(0x1e293b))
                         .child(
                             div()
-                                .text_xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x38bdf8))
-                                .child("Android UI Inspector"),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0x38bdf8))
+                                        .child("Android UI Inspector"),
+                                )
+                                .child(div().text_xs().text_color(rgb(0x94a3b8)).child(
+                                    "零配置 Android 8+ 页面层级检查、内存属性热重载与源码直跳",
+                                )),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x94a3b8))
-                                .child("零配置 Android 8+ 页面层级检查、内存属性热重载与源码直跳"),
-                        ),
+                        .child(action_btn(
+                            "launcher-open-health",
+                            "环境体检",
+                            rgb(0x1e293b),
+                            true,
+                            cx.listener(|this, _, window, cx| this.open_setup_guide(window, cx)),
+                        )),
                 )
                 .child(device_section)
                 .child(app_section)
