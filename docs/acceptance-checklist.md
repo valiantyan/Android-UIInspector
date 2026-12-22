@@ -1,6 +1,6 @@
 # Android UI Inspector 实机回归验收清单
 
-用于端侧探针、ADB 会话或桌面 UI 重大改动后的实机端到端回归检查。
+用于端侧探针、ADB 会话或桌面 UI 重大改动后的实机端到端回归检查；自动化 E2E 测试的编写、执行、断言与失败处理统一遵循 [`docs/e2e-testing.md`](./e2e-testing.md)。
 
 ```bash
 ./scripts/build-agent.sh

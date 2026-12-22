@@ -1,4 +1,6 @@
 /target
+/node_modules
+/.e2e
 /assets/agent/*.so
 /assets/agent/*.dex
 .DS_Store

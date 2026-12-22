@@ -11,7 +11,7 @@
 1. **门禁必过**：提交前通过 `./scripts/check.sh`；改动端侧探针须同步验证 `./scripts/build-agent.sh`。
 2. **主线程零阻塞 I/O**：所有 ADB、Socket RPC、文件遍历与长耗时任务必须在后台执行（详见 `docs/invariants.md`）。
 3. **零侵入与目标进程安全**：严禁修改目标 App 源码/APK，探针部署与复用须严格遵守 `docs/invariants.md`。
-4. **Issue 先行与 PR 闭环**：所有缺陷、E2E 问题、新需求与重构一律先建 GitHub Issue，走特性分支 → 门禁/E2E → PR（`Closes #<id>`）→ CI 全绿合入，严禁直推 `main`（详见 `docs/workflow.md`）。
+4. **Issue 先行与 PR 闭环**：所有缺陷、E2E 问题、新需求与重构一律先建 GitHub Issue，走特性分支 → 门禁/E2E → PR（`Closes #<id>`）→ CI 全绿合入，严禁直推 `main`（详见 `docs/workflow.md`，E2E 执行规范详见 `docs/e2e-testing.md`）。
 5. **收尾清理**：任务与合入全部完成后执行 `rm -rf target`。
 
 ## 按需加载专题规范（Progressive Disclosure）
@@ -22,5 +22,6 @@
 | --- | --- |
 | 新增/拆分 crate 或模块、调整 `inspector-app` 状态与视图边界或端侧探针分层 | `docs/architecture.md` |
 | 修改 JVMTI 挂载、属性热改/还原、纯 ADB 降级、源码跳转配置或主线程并发模型 | `docs/invariants.md` |
-| 建 Issue、拉分支、写提交信息、跑自动化 E2E、提 PR、等 CI 合入或清理收尾 | `docs/workflow.md` |
+| 建 Issue、拉分支、写提交信息、提 PR、等 CI 合入或清理收尾 | `docs/workflow.md` |
+| 编写、运行或排查自动化 E2E 测试 | `docs/e2e-testing.md` |
 | 修改桌面 UI 交互/端侧采集能力，或执行实机回归验收 | `docs/acceptance-checklist.md` |
