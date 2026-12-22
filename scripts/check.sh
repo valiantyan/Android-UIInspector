@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==> Checking shell scripts syntax"
-bash -n scripts/build-agent.sh scripts/check.sh
+bash -n scripts/build-agent.sh scripts/build-desktop-app.sh scripts/check.sh
 
 REQUIRED_ASSETS=(
   "assets/agent/aui_agent.dex"

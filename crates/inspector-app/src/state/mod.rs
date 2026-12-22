@@ -7,7 +7,7 @@ use crate::views;
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
+    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
 use inspector_adb::{
@@ -327,6 +327,7 @@ impl InspectorApp {
             invalid_prop_keys: HashSet::new(),
         };
 
+        app.root_focus_handle.focus(window, cx);
         app.refresh_devices(window, cx);
         app.start_event_pump(window, cx);
         app
@@ -402,21 +403,42 @@ impl Render for InspectorApp {
                     .border_color(rgb(0x1e293b))
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child(div().min_w_0().truncate().child(self.status_text.clone()))
+                    .child(
+                        div()
+                            .id("status-bar-text")
+                            .role(Role::Status)
+                            .accessibility_id("status-bar-text")
+                            .aria_label(self.status_text.clone())
+                            .min_w_0()
+                            .truncate()
+                            .child(self.status_text.clone()),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(if self.dirty_edits {
-                                "● 存在内存热修改"
-                            } else {
-                                "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
+                            .child({
+                                let hint_text = if self.dirty_edits {
+                                    "● 存在内存热修改"
+                                } else {
+                                    "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
+                                };
+                                div()
+                                    .id("status-dirty-indicator")
+                                    .role(Role::Status)
+                                    .accessibility_id("status-dirty-indicator")
+                                    .aria_label(hint_text)
+                                    .child(hint_text)
                             })
                             .child(
                                 div()
                                     .id("btn-toggle-adb-logs")
+                                    .role(Role::Button)
+                                    .accessibility_id("btn-toggle-adb-logs")
+                                    .aria_label(log_btn_text.clone())
+                                    .aria_expanded(self.show_log_panel)
                                     .px_2()
                                     .py_0p5()
                                     .rounded_sm()

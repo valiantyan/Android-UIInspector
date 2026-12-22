@@ -1,8 +1,8 @@
 use crate::state::{BusyOp, InspectorApp};
 use crate::views::action_btn;
 use gpui::{
-    ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 pub fn render(
@@ -83,8 +83,14 @@ pub fn render(
                     } else {
                         rgb(0x334155)
                     };
+                    let dev_label = dev.display_label();
+                    let dev_id = SharedString::from(format!("launcher-dev-{idx}"));
                     div()
-                        .id(SharedString::from(format!("launcher-dev-{idx}")))
+                        .id(dev_id.clone())
+                        .role(Role::Button)
+                        .accessibility_id(dev_id)
+                        .aria_label(dev_label.clone())
+                        .aria_selected(active)
                         .px_3()
                         .py_1p5()
                         .rounded_md()
@@ -103,7 +109,7 @@ pub fn render(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_device(idx, window, cx);
                         }))
-                        .child(dev.display_label())
+                        .child(dev_label)
                 }))
                 .into_any_element()
         });
@@ -124,12 +130,17 @@ pub fn render(
                         .text_color(rgb(0x94a3b8))
                         .child("2. 选择运行中的 Debug 应用（双击直连）"),
                 )
-                .child(
+                .child({
+                    let proc_count_text = format!("{} 个可调试应用", app.processes.len());
                     div()
+                        .id("launcher-proc-count")
+                        .role(Role::Label)
+                        .accessibility_id("launcher-proc-count")
+                        .aria_label(proc_count_text.clone())
                         .text_xs()
                         .text_color(rgb(0x64748b))
-                        .child(format!("{} 个可调试应用", app.processes.len())),
-                ),
+                        .child(proc_count_text)
+                }),
         )
         .child(if app.processes.is_empty() {
             div()
@@ -152,8 +163,19 @@ pub fn render(
                 .gap_1p5()
                 .children(app.processes.iter().enumerate().map(|(idx, p)| {
                     let active = app.selected_process_idx == Some(idx);
+                    let pid_text = if p.user_id > 0 {
+                        format!("PID {} · u{}", p.pid, p.user_id)
+                    } else {
+                        format!("PID {}", p.pid)
+                    };
+                    let proc_id = SharedString::from(format!("launcher-proc-{idx}"));
+                    let proc_aria = format!("{} ({pid_text})", p.package_name);
                     div()
-                        .id(SharedString::from(format!("launcher-proc-{idx}")))
+                        .id(proc_id.clone())
+                        .role(Role::Button)
+                        .accessibility_id(proc_id)
+                        .aria_label(proc_aria)
+                        .aria_selected(active)
                         .px_3()
                         .py_2()
                         .rounded_md()
@@ -206,11 +228,7 @@ pub fn render(
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(rgb(0x94a3b8))
-                                .child(if p.user_id > 0 {
-                                    format!("PID {} · u{}", p.pid, p.user_id)
-                                } else {
-                                    format!("PID {}", p.pid)
-                                }),
+                                .child(pid_text),
                         )
                 }))
                 .into_any_element()
@@ -347,6 +365,9 @@ pub fn render(
 
     let start_btn_base = div()
         .id("launcher-start-btn")
+        .role(Role::Button)
+        .accessibility_id("launcher-start-btn")
+        .aria_label(start_label)
         .w_full()
         .py_2p5()
         .rounded_lg()

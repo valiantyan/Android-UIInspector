@@ -105,6 +105,51 @@ fn resolve_adb_binary() -> PathBuf {
     PathBuf::from("adb")
 }
 
+struct PipeCollector {
+    buf: Arc<Mutex<Vec<u8>>>,
+    last_rx: Arc<Mutex<Option<Instant>>>,
+    done: Arc<AtomicBool>,
+}
+
+impl PipeCollector {
+    fn spawn<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let last_rx = Arc::new(Mutex::new(None));
+        let done = Arc::new(AtomicBool::new(pipe.is_none()));
+        if let Some(mut reader) = pipe {
+            let buf_bg = buf.clone();
+            let last_rx_bg = last_rx.clone();
+            let done_bg = done.clone();
+            thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut b) = buf_bg.lock() {
+                        b.extend_from_slice(&chunk[..n]);
+                    }
+                    if let Ok(mut ts) = last_rx_bg.lock() {
+                        *ts = Some(Instant::now());
+                    }
+                }
+                done_bg.store(true, Ordering::Release);
+            });
+        }
+        Self { buf, last_rx, done }
+    }
+
+    /// Waits briefly for EOF then returns collected bytes without deadlocking if an inherited FD
+    /// in a concurrent child process (e.g. `adb logcat` / `adb fork-server`) keeps the pipe open.
+    fn take_bounded(&self, drain_wait: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + drain_wait;
+        while !self.done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.buf.lock().map(|b| b.clone()).unwrap_or_default()
+    }
+}
+
 pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
     let mut child = Command::new(adb_binary())
         .args(args)
@@ -121,22 +166,8 @@ pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> 
             )
         })?;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_pipe = PipeCollector::spawn(child.stdout.take());
+    let stderr_pipe = PipeCollector::spawn(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -146,8 +177,6 @@ pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> 
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
@@ -162,8 +191,8 @@ pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> 
         }
     };
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = stdout_pipe.take_bounded(Duration::from_millis(150));
+    let stderr = stderr_pipe.take_bounded(Duration::from_millis(150));
     if status.success() {
         Ok(stdout)
     } else {
@@ -298,45 +327,26 @@ fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
         return pids;
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
         return pids;
     };
 
-    let last_rx = Arc::new(Mutex::new(None::<Instant>));
-    let done = Arc::new(AtomicBool::new(false));
-    let last_rx_reader = last_rx.clone();
-    let done_reader = done.clone();
-
-    let reader_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        while let Ok(n) = stdout.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Ok(mut guard) = last_rx_reader.lock() {
-                *guard = Some(Instant::now());
-            }
-        }
-        done_reader.store(true, Ordering::Relaxed);
-        buf
-    });
+    let collector = PipeCollector::spawn(Some(stdout));
 
     let start = Instant::now();
     let idle_cutoff = Duration::from_millis(80);
     let min_no_data_wait = Duration::from_millis(450);
-    while start.elapsed() < max_timeout && !done.load(Ordering::Relaxed) {
-        if let Ok(guard) = last_rx.lock()
+    while start.elapsed() < max_timeout && !collector.done.load(Ordering::Acquire) {
+        if let Ok(guard) = collector.last_rx.lock()
             && let Some(ts) = *guard
             && ts.elapsed() >= idle_cutoff
         {
             break;
         }
         if start.elapsed() >= min_no_data_wait
-            && last_rx.lock().ok().and_then(|g| *g).is_none()
+            && collector.last_rx.lock().ok().and_then(|g| *g).is_none()
             && child.try_wait().ok().flatten().is_some()
         {
             break;
@@ -346,12 +356,11 @@ fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
     let _ = child.kill();
     let _ = child.wait();
 
-    if let Ok(bytes) = reader_handle.join() {
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                pids.insert(pid);
-            }
+    let bytes = collector.take_bounded(Duration::from_millis(50));
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        if let Ok(pid) = line.trim().parse::<u32>() {
+            pids.insert(pid);
         }
     }
     pids
@@ -458,5 +467,27 @@ mod tests {
         assert_eq!(procs[1].package_name, "com.ss.android.lark");
         assert!(!procs[1].debuggable);
         assert_eq!(procs[1].user_id, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_collector_returns_without_deadlock_when_grandchild_holds_stdout() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo 12345; (sleep 3) &"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let collector = PipeCollector::spawn(child.stdout.take());
+        let status = child.wait().expect("wait sh");
+        assert!(status.success());
+
+        let start = Instant::now();
+        let bytes = collector.take_bounded(Duration::from_millis(80));
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "take_bounded blocked on inherited pipe FD for {:?}",
+            start.elapsed()
+        );
+        assert_eq!(String::from_utf8_lossy(&bytes).trim(), "12345");
     }
 }

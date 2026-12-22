@@ -1,7 +1,7 @@
 use crate::state::InspectorApp;
 use crate::views::action_btn;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use inspector_adb::ConnectionMode;
@@ -52,8 +52,13 @@ pub fn render(
             true,
             cx.listener(|this, _, window, cx| this.back_to_launcher(window, cx)),
         ))
-        .child(
+        .child({
+            let full_target = format!("{device_label} · {target_label}");
             div()
+                .id("workspace-target-label")
+                .role(Role::Label)
+                .accessibility_id("workspace-target-label")
+                .aria_label(full_target.clone())
                 .px_2p5()
                 .py_1()
                 .rounded_md()
@@ -63,10 +68,14 @@ pub fn render(
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(0x93c5fd))
-                .child(format!("{device_label} · {target_label}")),
-        )
+                .child(full_target)
+        })
         .child(
             div()
+                .id("workspace-mode-badge")
+                .role(Role::Status)
+                .accessibility_id("workspace-mode-badge")
+                .aria_label(mode_badge.0)
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -179,8 +188,13 @@ pub fn render(
                             };
                             let fqcn = badge.fqcn.clone();
                             let kind = badge.kind;
+                            let badge_id = SharedString::from(format!("page-badge-{idx}"));
+                            let badge_aria = format!("{} {}", badge.kind, badge.short_name);
                             div()
-                                .id(SharedString::from(format!("page-badge-{idx}")))
+                                .id(badge_id.clone())
+                                .role(Role::Button)
+                                .accessibility_id(badge_id)
+                                .aria_label(badge_aria)
                                 .px_2()
                                 .py_0p5()
                                 .rounded_md()
