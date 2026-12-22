@@ -5,8 +5,8 @@ mod logcat;
 mod session;
 
 pub use discovery::{
-    DeviceInfo, ProcessInfo, adb_binary, list_devices, list_processes, run_adb,
-    set_custom_adb_path, watch_device_changes,
+    AdbHealthReport, DeviceInfo, ProcessInfo, adb_binary, check_adb_health, list_devices,
+    list_processes, run_adb, set_custom_adb_path, watch_device_changes,
 };
 pub use logcat::{AdbLogEntry, LogLevel, LogcatWatcher};
 pub use session::{ConnectionMode, InspectorSession, SessionEvent};

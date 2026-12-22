@@ -1,9 +1,9 @@
 use super::source::collect_page_badges;
-use super::{AppScreen, BusyOp, InspectorApp, PendingRefresh};
+use super::{AppScreen, BusyOp, InspectorApp, PendingRefresh, StatusLevel};
 use gpui::{Context, Image, ImageFormat, PathPromptOptions, RenderImage, SvgRenderer, Window};
 use inspector_adb::{
-    ConnectionMode, InspectorSession, LogLevel, ProcessInfo, list_devices, list_processes,
-    set_custom_adb_path,
+    AdbHealthReport, ConnectionMode, InspectorSession, LogLevel, ProcessInfo, check_adb_health,
+    list_devices, list_processes, set_custom_adb_path,
 };
 use inspector_protocol::{Snapshot, UiNode, WindowKind};
 use std::sync::Arc;
@@ -151,11 +151,106 @@ impl InspectorApp {
                     set_custom_adb_path(Some(adb_path.clone()));
                     this.source_config.custom_adb_path = Some(adb_path);
                     this.save_source_config(cx);
-                    this.refresh_devices(window, cx);
+                    this.run_adb_health_check(window, cx, true);
                 });
             }
         })
         .detach();
+    }
+
+    pub fn clear_custom_adb_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        set_custom_adb_path(None);
+        self.source_config.custom_adb_path = None;
+        self.save_source_config(cx);
+        self.run_adb_health_check(window, cx, self.adb_gate_blocked);
+    }
+
+    pub fn run_adb_health_check(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        auto_enter_launcher: bool,
+    ) {
+        self.adb_health_checking = true;
+        self.set_status(StatusLevel::Info, "正在检查 ADB 运行环境...");
+        cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { check_adb_health() });
+        cx.spawn_in(window, async move |this, cx| {
+            let report = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.adb_health_checking = false;
+                let ready = report.is_ready();
+                if ready {
+                    let was_blocked = this.adb_gate_blocked;
+                    this.adb_gate_blocked = false;
+                    this.last_scan_error = None;
+                    let ver = report
+                        .version_text
+                        .clone()
+                        .unwrap_or_else(|| "已就绪".into());
+                    this.adb_health = Some(report);
+                    if auto_enter_launcher || was_blocked {
+                        this.screen = AppScreen::Launcher;
+                        this.refresh_devices(window, cx);
+                    } else {
+                        this.set_status(StatusLevel::Success, format!("ADB 健康检查通过：{ver}"));
+                    }
+                } else {
+                    let err_msg = report
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "未检测到可用的 adb 或服务未响应".into());
+                    this.adb_gate_blocked = true;
+                    this.screen = AppScreen::SetupGuide;
+                    this.adb_health = Some(report);
+                    this.set_status(StatusLevel::Error, format!("ADB 环境检查未通过：{err_msg}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_setup_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = AppScreen::SetupGuide;
+        self.run_adb_health_check(window, cx, false);
+    }
+
+    pub fn close_setup_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adb_gate_blocked
+            || !self
+                .adb_health
+                .as_ref()
+                .is_some_and(AdbHealthReport::is_ready)
+        {
+            return;
+        }
+        self.screen = AppScreen::Launcher;
+        if self.devices.is_empty() && !self.is_busy() {
+            self.refresh_devices(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url_owned = url.to_string();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url_owned).status();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url_owned)
+                .status();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url_owned])
+                .status();
+        });
+        self.set_status(StatusLevel::Info, format!("已在浏览器打开: {url}"));
+        cx.notify();
     }
 
     pub(super) fn clear_workspace_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
