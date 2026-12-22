@@ -649,3 +649,86 @@ impl InspectorApp {
         self.snapshot.as_ref()?.find_node(id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inspector_protocol::{NodeKind, Rect, WindowNode};
+
+    fn node(id: u64, res_id: Option<&str>, frag: Option<&str>, children: Vec<UiNode>) -> UiNode {
+        UiNode {
+            node_id: id,
+            kind: NodeKind::XmlView,
+            class_name: "android.widget.FrameLayout".into(),
+            simple_name: "FrameLayout".into(),
+            res_id_name: res_id.map(str::to_string),
+            source_layout_res: None,
+            fragment_name: frag.map(str::to_string),
+            compose_source: None,
+            text_preview: None,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            visible: true,
+            properties: Vec::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn default_selection_skips_decor_view_and_prefers_concrete_fragment() {
+        let frag_root = node(4, Some("frag_root"), Some("com.demo.HomeFragment"), vec![]);
+        let nav_host = node(
+            3,
+            Some("nav_host"),
+            Some("androidx.navigation.fragment.NavHostFragment"),
+            vec![frag_root],
+        );
+        let content = node(2, Some("android:content"), None, vec![nav_host]);
+        let decor = node(1, None, None, vec![content]);
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "com.demo.MainActivity".into(),
+                bounds: decor.bounds,
+                root: decor,
+            }],
+        };
+
+        assert_eq!(pick_default_selected_node(&snap, Some(1)), Some(4));
+    }
+
+    #[test]
+    fn default_selection_falls_back_to_android_content_child_when_no_fragment() {
+        let business_root = node(3, Some("main_container"), None, vec![]);
+        let content = node(2, Some("android:content"), None, vec![business_root]);
+        let decor = node(1, None, None, vec![content]);
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "com.demo.MainActivity".into(),
+                bounds: decor.bounds,
+                root: decor,
+            }],
+        };
+
+        assert_eq!(pick_default_selected_node(&snap, Some(1)), Some(3));
+    }
+}

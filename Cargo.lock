@@ -2574,7 +2574,6 @@ version = "0.1.0"
 dependencies = [
  "inspector-protocol",
  "roxmltree 0.20.0",
- "serde",
  "serde_json",
 ]
 
@@ -2588,7 +2587,6 @@ dependencies = [
  "inspector-adb",
  "inspector-protocol",
  "inspector-source",
- "serde_json",
 ]
 
 [[package]]

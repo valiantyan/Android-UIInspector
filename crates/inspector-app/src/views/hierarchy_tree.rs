@@ -534,3 +534,47 @@ fn node_matches(node: &UiNode, q: &str) -> bool {
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains(q))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inspector_protocol::Rect;
+
+    fn mk(id: u64, simple: &str, res_id: Option<&str>, children: Vec<UiNode>) -> UiNode {
+        UiNode {
+            node_id: id,
+            kind: NodeKind::XmlView,
+            class_name: format!("android.widget.{simple}"),
+            simple_name: simple.into(),
+            res_id_name: res_id.map(str::to_string),
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: None,
+            bounds: Rect::default(),
+            visible: true,
+            properties: Vec::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn search_preserves_ancestors_and_compact_skips_decor_boilerplate() {
+        let target = mk(4, "TextView", Some("tv_price"), vec![]);
+        let unrelated = mk(5, "ImageView", Some("iv_bg"), vec![]);
+        let card = mk(3, "LinearLayout", Some("card"), vec![target, unrelated]);
+        let content = mk(2, "ContentFrameLayout", Some("android:content"), vec![card]);
+        let decor = mk(1, "DecorView", None, vec![content]);
+
+        let compact = effective_window_root(&decor, true, Some(4));
+        assert_eq!(compact.node_id, 2);
+
+        let mut rows = Vec::new();
+        collect_window_rows(compact, &HashSet::new(), "tv_price", false, &mut rows);
+        let ids: Vec<(u64, bool)> = rows
+            .iter()
+            .map(|r| (r.node.node_id, r.is_direct_match))
+            .collect();
+        assert_eq!(ids, vec![(2, false), (3, false), (4, true)]);
+    }
+}

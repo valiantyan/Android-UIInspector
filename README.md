@@ -3,7 +3,7 @@
 基于 **Rust + GPUI** 的桌面端 Android 页面调试器（类 CodeLocator，对目标 Debug App **零代码侵入**）。
 
 ## 核心能力
-- **零配置自动挂载**：通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（`.so + .dex`），无需修改目标 App 代码或 Root，无需 `INTERNET` 权限。
+- **零配置自动挂载（Android 8.0+ / API 26–36）**：通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（API 26+ 零 PLT / 16KB 页对齐 `.so` + 只读 `.dex`），兼容 Android 8–16、32/64 位进程与工作资料，无需修改目标 App 代码或 Root，无需 `INTERNET` 权限。
 - **全窗口层级**：同步查看 `Activity`、`Fragment`、`Dialog`、`PopupWindow`、`Toast` 多窗口视图树，支持画面点击拾取（按窗口 Z-order 顶层优先）。
 - **XML / 自定义 View / Compose**：
   - XML View & 自定义 View（反射扫描 getter/setter）：实时热修改宽高、padding/margin、背景色、文字色、字号、缩放、旋转、位移等，仅在手机内存中生效（不改源码），支持单节点与一键全部还原；控件 ID 只读。
