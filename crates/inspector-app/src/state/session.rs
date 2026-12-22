@@ -444,6 +444,9 @@ impl InspectorApp {
                             Ok((snap, decoded)) => {
                                 this.apply_snapshot(snap, decoded, window, cx);
                                 this.screen = AppScreen::Workspace;
+                                if let Some(root) = this.current_project_root() {
+                                    this.prewarm_source_index(root, cx);
+                                }
                                 this.status_text = match mode {
                                     ConnectionMode::AgentAttached => {
                                         "探针自动挂载成功 · 手机切页将自动刷新".into()

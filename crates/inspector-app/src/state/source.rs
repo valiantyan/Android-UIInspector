@@ -1,9 +1,14 @@
 use super::{InspectorApp, PageBadge};
+use crate::views::window_kind_style;
 use gpui::{Context, PathPromptOptions, Window};
-use inspector_protocol::{Snapshot, UiNode, WindowKind};
-use inspector_source::{SourceLocation, open_in_ide, resolve_class_fqcn, resolve_node_source};
+use inspector_adb::LogLevel;
+use inspector_protocol::{Snapshot, UiNode};
+use inspector_source::{
+    SourceIndex, SourceLocation, is_framework_class, normalize_fqcn, open_in_ide,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl InspectorApp {
     pub fn current_package_name(&self) -> Option<String> {
@@ -30,10 +35,23 @@ impl InspectorApp {
         None
     }
 
-    pub fn save_source_config(&self) {
-        if let Some(path) = &self.config_path {
-            let _ = self.source_config.save_to(path);
-        }
+    pub fn save_source_config(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let cfg = self.source_config.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { cfg.save_to(&path) });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.push_adb_log(LogLevel::Warn, "Config", format!("保存配置失败: {e}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -56,7 +74,10 @@ impl InspectorApp {
                     this.source_config
                         .package_roots
                         .insert(target_pkg.clone(), dir.clone());
-                    this.save_source_config();
+                    // Invalidate cached index so new root gets indexed in the background
+                    this.source_index = None;
+                    this.save_source_config(cx);
+                    this.prewarm_source_index(dir.clone(), cx);
                     this.status_text = format!("已为 {target_pkg} 关联源码目录: {}", dir.display());
                     cx.notify();
                 });
@@ -68,7 +89,8 @@ impl InspectorApp {
     pub fn clear_project_root(&mut self, cx: &mut Context<Self>) {
         if let Some(pkg) = self.current_package_name() {
             self.source_config.package_roots.remove(&pkg);
-            self.save_source_config();
+            self.source_index = None;
+            self.save_source_config(cx);
             self.status_text = format!("已清除 {pkg} 的源码目录关联");
             cx.notify();
         }
@@ -87,7 +109,7 @@ impl InspectorApp {
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     this.source_config.ide_path = Some(ide_path);
-                    this.save_source_config();
+                    this.save_source_config(cx);
                     this.status_text = format!(
                         "代码跳转 IDE 已设为 {}",
                         this.source_config.ide_display_name()
@@ -99,25 +121,53 @@ impl InspectorApp {
         .detach();
     }
 
+    pub fn prewarm_source_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self
+            .source_index
+            .as_ref()
+            .is_some_and(|idx| idx.root == root)
+        {
+            return;
+        }
+        let target_root = root.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { Arc::new(SourceIndex::build(&target_root)) });
+        cx.spawn(async move |this, cx| {
+            let built = task.await;
+            let _ = this.update(cx, |this, _| {
+                if this.current_project_root().as_deref() == Some(root.as_path()) {
+                    this.source_index = Some(built);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Single-pass O(N) owner page lookup (nearest concrete Fragment, falling back to enclosing Window).
     pub fn selected_owner_page(&self) -> Option<(String, String)> {
         let id = self.selected_node_id?;
         let snap = self.snapshot.as_ref()?;
-        // Prefer nearest enclosing Fragment; fall back to enclosing Window (Activity/Dialog/PopupWindow)
-        for anc_id in std::iter::once(id).chain(snap.ancestor_ids(id)) {
-            if let Some(n) = snap.find_node(anc_id)
-                && let Some(frag) = &n.fragment_name
+        let (win, chain) = snap.node_path_with_window(id)?;
+        for node in chain {
+            if let Some(frag) = &node.fragment_name
+                && !is_placeholder_fragment(frag)
             {
                 return Some(("Fragment".into(), frag.clone()));
             }
         }
+        let (kind, _) = window_kind_style(win.kind);
+        let fqcn = normalize_fqcn(&win.title);
+        Some((kind.into(), fqcn))
+    }
+
+    fn selected_window_fqcn(&self) -> Option<String> {
+        let id = self.selected_node_id?;
+        let snap = self.snapshot.as_ref()?;
         snap.windows
             .iter()
             .find(|w| w.root.find_node(id).is_some())
-            .map(|w| {
-                let kind = window_kind_label(w.kind);
-                let fqcn = w.title.rsplit('/').next().unwrap_or(&w.title).to_string();
-                (kind.into(), fqcn)
-            })
+            .map(|w| normalize_fqcn(&w.title))
     }
 
     pub fn jump_to_fqcn(
@@ -132,22 +182,39 @@ impl InspectorApp {
             self.pick_project_root(window, cx);
             return;
         };
-        let clean = fqcn.rsplit('/').next().unwrap_or(fqcn);
-        let Some(loc) = resolve_class_fqcn(&root, clean, label) else {
-            self.status_text = format!("未在 {} 下找到 {label} 类 {clean}", root.display());
-            cx.notify();
-            return;
-        };
-        self.launch_ide_at(&loc, cx);
-    }
+        let clean = normalize_fqcn(fqcn);
+        let label_owned = label.to_string();
+        let cached = self.source_index.clone().filter(|idx| idx.root == root);
+        let ide_path = self.source_config.ide_path.clone();
+        let ide_name = self.source_config.ide_display_name();
 
-    pub fn selected_window_title(&self) -> Option<String> {
-        let id = self.selected_node_id?;
-        let snap = self.snapshot.as_ref()?;
-        snap.windows
-            .iter()
-            .find(|w| w.root.find_node(id).is_some())
-            .map(|w| w.title.clone())
+        self.status_text = format!("正在定位 {label_owned} {clean} ...");
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
+            let loc = idx.resolve_class_fqcn(&clean, &label_owned);
+            let launch_res = match (&loc, &ide_path) {
+                (Some(l), Some(ide)) => Some(open_in_ide(ide, l)),
+                _ => None,
+            };
+            (idx, loc, launch_res, clean, label_owned, ide_name)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let (idx, loc, launch_res, clean, label_owned, ide_name) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.source_index = Some(idx);
+                this.apply_jump_result(
+                    loc,
+                    launch_res,
+                    &ide_name,
+                    format!("未找到 {label_owned} 类 {clean}"),
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     pub fn jump_to_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -160,22 +227,49 @@ impl InspectorApp {
             return;
         };
 
-        let loc = resolve_node_source(&root, &node).or_else(|| {
-            self.selected_window_title()
-                .and_then(|title| resolve_class_fqcn(&root, &title, "Window"))
+        let owner_fqcn = self.selected_owner_page().map(|(_, f)| f);
+        let win_fqcn = self.selected_window_fqcn();
+        let cached = self.source_index.clone().filter(|idx| idx.root == root);
+        let ide_path = self.source_config.ide_path.clone();
+        let ide_name = self.source_config.ide_display_name();
+        let hint_name = node
+            .res_id_name
+            .clone()
+            .unwrap_or_else(|| node.simple_name.clone());
+
+        self.status_text = format!("正在定位 {hint_name} 源码...");
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
+            let loc = idx
+                .resolve_node_source(&node, owner_fqcn.as_deref())
+                .or_else(|| {
+                    win_fqcn
+                        .as_deref()
+                        .and_then(|title| idx.resolve_class_fqcn(title, "Window"))
+                });
+            let launch_res = match (&loc, &ide_path) {
+                (Some(l), Some(ide)) => Some(open_in_ide(ide, l)),
+                _ => None,
+            };
+            (idx, loc, launch_res, hint_name, ide_name)
         });
 
-        let Some(loc) = loc else {
-            self.status_text = format!(
-                "未在 {} 下定位到 {} 的源码（请确认关联目录正确）",
-                root.display(),
-                node.res_id_name.as_deref().unwrap_or(&node.simple_name)
-            );
-            cx.notify();
-            return;
-        };
-
-        self.launch_ide_at(&loc, cx);
+        cx.spawn(async move |this, cx| {
+            let (idx, loc, launch_res, hint_name, ide_name) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.source_index = Some(idx);
+                this.apply_jump_result(
+                    loc,
+                    launch_res,
+                    &ide_name,
+                    format!("未定位到 {hint_name} 的源码（请确认关联目录正确）"),
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     pub fn jump_to_class_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -188,60 +282,54 @@ impl InspectorApp {
             return;
         };
 
-        let target_fqcn = node
-            .fragment_name
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let c = &node.class_name;
-                if !c.starts_with("android.")
-                    && !c.starts_with("androidx.")
-                    && !c.starts_with("com.android.")
-                    && !c.starts_with("com.google.android.material.")
-                {
-                    Some(c.clone())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| self.selected_window_title());
+        // Prefer non-framework custom class -> enclosing Fragment -> enclosing Window
+        let target_fqcn = if !is_framework_class(&node.class_name) {
+            Some(node.class_name.clone())
+        } else {
+            self.selected_owner_page()
+                .map(|(_, fqcn)| fqcn)
+                .or_else(|| self.selected_window_fqcn())
+        };
 
         let Some(fqcn) = target_fqcn else {
             self.status_text = "当前选中节点为系统控件，无对应项目类定义".into();
             cx.notify();
             return;
         };
-
-        let Some(loc) = resolve_class_fqcn(&root, &fqcn, "Class") else {
-            self.status_text = format!("未在 {} 下找到类 {fqcn}", root.display());
-            cx.notify();
-            return;
-        };
-
-        self.launch_ide_at(&loc, cx);
+        let _ = root;
+        self.jump_to_fqcn(&fqcn, "Class", window, cx);
     }
 
-    fn launch_ide_at(&mut self, loc: &SourceLocation, cx: &mut Context<Self>) {
-        let Some(ide_path) = self.source_config.ide_path.clone() else {
-            self.status_text = format!(
-                "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择应用（定位路径: {}:{}）",
-                loc.path.display(),
-                loc.line
-            );
+    fn apply_jump_result(
+        &mut self,
+        loc: Option<SourceLocation>,
+        launch_res: Option<std::io::Result<()>>,
+        ide_name: &str,
+        not_found_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(loc) = loc else {
+            self.status_text = not_found_msg;
             cx.notify();
             return;
         };
-        match open_in_ide(&ide_path, loc) {
-            Ok(()) => {
+        match launch_res {
+            None => {
                 self.status_text = format!(
-                    "已唤起 {} 定位 → {}:{} ({})",
-                    self.source_config.ide_display_name(),
+                    "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择（定位路径: {}:{}）",
+                    loc.path.display(),
+                    loc.line
+                );
+            }
+            Some(Ok(())) => {
+                self.status_text = format!(
+                    "已唤起 {ide_name} → {}:{} ({})",
                     loc.path.file_name().unwrap_or_default().to_string_lossy(),
                     loc.line,
                     loc.reason
                 );
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 self.status_text = format!(
                     "唤起 IDE 失败: {e}（定位路径: {}:{}）",
                     loc.path.display(),
@@ -253,14 +341,11 @@ impl InspectorApp {
     }
 }
 
-fn window_kind_label(kind: WindowKind) -> &'static str {
-    match kind {
-        WindowKind::Activity => "Activity",
-        WindowKind::Dialog => "Dialog",
-        WindowKind::PopupWindow => "PopupWindow",
-        WindowKind::Toast => "Toast",
-        WindowKind::Other => "Window",
-    }
+fn is_placeholder_fragment(fqcn: &str) -> bool {
+    let short = fqcn.rsplit('.').next().unwrap_or(fqcn);
+    short.contains("NavHostFragment")
+        || short.contains("SupportRequestManagerFragment")
+        || short.contains("ReportFragment")
 }
 
 pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
@@ -272,13 +357,13 @@ pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
         if !win.root.visible {
             continue;
         }
-        let kind = window_kind_label(win.kind);
-        let fqcn = win
-            .title
-            .rsplit('/')
-            .next()
-            .unwrap_or(&win.title)
-            .to_string();
+        let (kind, _) = window_kind_style(win.kind);
+        let fqcn = normalize_fqcn(&win.title);
+        // Skip synthetic system window labels like `PopupWindow:abcd123` with no class dot
+        if !fqcn.contains('.') || fqcn.contains(':') {
+            collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
+            continue;
+        }
         let short_name = fqcn.rsplit('.').next().unwrap_or(&fqcn).to_string();
         if seen.insert((kind, fqcn.clone())) {
             badges.push(PageBadge {
@@ -290,12 +375,12 @@ pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
         collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
     }
 
-    // Hide pure NavHostFragment plumbing wrapper when concrete visible page Fragments exist
+    // Hide pure plumbing Fragments (NavHostFragment / Glide / Lifecycle) when concrete pages exist
     let has_concrete_frag = frag_badges
         .iter()
-        .any(|b| !b.short_name.contains("NavHostFragment"));
+        .any(|b| !is_placeholder_fragment(&b.fqcn));
     for b in frag_badges {
-        if has_concrete_frag && b.short_name.contains("NavHostFragment") {
+        if has_concrete_frag && is_placeholder_fragment(&b.fqcn) {
             continue;
         }
         badges.push(b);
@@ -312,6 +397,7 @@ fn collect_fragment_badges(
         return;
     }
     if let Some(frag) = &node.fragment_name
+        && !is_placeholder_fragment(frag)
         && seen.insert(("Fragment", frag.clone()))
     {
         let short_name = frag.rsplit('.').next().unwrap_or(frag).to_string();
@@ -329,7 +415,7 @@ fn collect_fragment_badges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::{NodeKind, Rect, WindowNode};
+    use inspector_protocol::{NodeKind, Rect, WindowKind, WindowNode};
 
     fn make_node(id: u64, visible: bool, frag: Option<&str>, children: Vec<UiNode>) -> UiNode {
         UiNode {
@@ -350,14 +436,20 @@ mod tests {
     }
 
     #[test]
-    fn hides_nav_host_fragment_when_concrete_fragment_visible() {
+    fn hides_plumbing_fragments_and_normalizes_relative_activity_names() {
         let home_frag = make_node(3, true, Some("com.example.ui.HomeFragment"), vec![]);
+        let glide_frag = make_node(
+            5,
+            true,
+            Some("com.bumptech.glide.manager.SupportRequestManagerFragment"),
+            vec![],
+        );
         let hidden_frag = make_node(4, false, Some("com.example.ui.HiddenFragment"), vec![]);
         let nav_host = make_node(
             2,
             true,
             Some("androidx.navigation.fragment.NavHostFragment"),
-            vec![home_frag, hidden_frag],
+            vec![home_frag, glide_frag, hidden_frag],
         );
         let root = make_node(1, true, None, vec![nav_host]);
 
@@ -370,7 +462,7 @@ mod tests {
             read_only_mode: false,
             windows: vec![WindowNode {
                 window_id: 1,
-                title: "com.example/com.example.MainActivity".into(),
+                title: "com.example/.MainActivity".into(),
                 kind: WindowKind::Activity,
                 bounds: Rect::default(),
                 root,

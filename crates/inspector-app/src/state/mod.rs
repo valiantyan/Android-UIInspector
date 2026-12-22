@@ -15,7 +15,7 @@ use inspector_adb::{
     SessionEvent,
 };
 use inspector_protocol::{PropertyValue, Snapshot};
-use inspector_source::SourceConfig;
+use inspector_source::{SourceConfig, SourceIndex};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -104,6 +104,7 @@ pub struct InspectorApp {
     pub tree_filter_text: String,
 
     pub source_config: SourceConfig,
+    pub(crate) source_index: Option<Arc<SourceIndex>>,
     pub(crate) config_path: Option<PathBuf>,
 
     pub prop_editors: HashMap<String, PropertyEditorEntry>,
@@ -319,6 +320,7 @@ impl InspectorApp {
             _tree_search_sub: tree_search_sub,
             tree_filter_text: String::new(),
             source_config,
+            source_index: None,
             config_path,
             prop_editors: HashMap::new(),
             prop_editor_node_id: None,

@@ -1,9 +1,11 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 pub const FRAME_JSON: u8 = 1;
 pub const FRAME_PNG: u8 = 2;
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+const INITIAL_FRAME_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Rect {
@@ -113,18 +115,41 @@ pub struct UiNode {
 }
 
 impl UiNode {
-    /// Returns the deepest visible node containing `(x, y)`, checking top-most drawn children first.
+    /// Returns the best matching visible node containing `(x, y)`:
+    /// - Respects parent bounds clipping (prevents scrolled-off list items from blocking Toolbar clicks)
+    /// - Checks top-most drawn children first (reverse order)
+    /// - Penetrates transparent full-screen overlay containers when an underlying sibling has a concrete hit
     pub fn hit_test(&self, x: i32, y: i32) -> Option<u64> {
+        self.hit_test_ranked(x, y, 0).map(|(id, _)| id)
+    }
+
+    fn hit_test_ranked(&self, x: i32, y: i32, depth: usize) -> Option<(u64, usize)> {
         if !self.visible {
             return None;
         }
+        let has_bounds = self.bounds.width() > 0 && self.bounds.height() > 0;
+        if has_bounds && !self.bounds.contains(x, y) {
+            return None;
+        }
+
+        let mut fallback_container: Option<(u64, usize)> = None;
         for child in self.children.iter().rev() {
-            if let Some(hit) = child.hit_test(x, y) {
-                return Some(hit);
+            if let Some(hit @ (hit_id, hit_depth)) = child.hit_test_ranked(x, y, depth + 1) {
+                let is_empty_overlay_container =
+                    hit_id == child.node_id && !child.children.is_empty();
+                if !is_empty_overlay_container {
+                    return Some(hit);
+                }
+                if fallback_container.is_none_or(|(_, d)| hit_depth > d) {
+                    fallback_container = Some(hit);
+                }
             }
         }
-        if self.bounds.contains(x, y) {
-            Some(self.node_id)
+        if let Some(hit) = fallback_container {
+            return Some(hit);
+        }
+        if has_bounds {
+            Some((self.node_id, depth))
         } else {
             None
         }
@@ -142,18 +167,6 @@ impl UiNode {
         None
     }
 
-    pub fn find_node_mut(&mut self, target_id: u64) -> Option<&mut UiNode> {
-        if self.node_id == target_id {
-            return Some(self);
-        }
-        for child in &mut self.children {
-            if let Some(found) = child.find_node_mut(target_id) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
     pub fn collect_ancestors(&self, target_id: u64, out: &mut Vec<u64>) -> bool {
         if self.node_id == target_id {
             return true;
@@ -161,6 +174,20 @@ impl UiNode {
         for child in &self.children {
             if child.collect_ancestors(target_id, out) {
                 out.push(self.node_id);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn collect_ancestor_nodes<'a>(&'a self, target_id: u64, out: &mut Vec<&'a UiNode>) -> bool {
+        if self.node_id == target_id {
+            out.push(self);
+            return true;
+        }
+        for child in &self.children {
+            if child.collect_ancestor_nodes(target_id, out) {
+                out.push(self);
                 return true;
             }
         }
@@ -209,15 +236,6 @@ impl Snapshot {
         None
     }
 
-    pub fn find_node_mut(&mut self, target_id: u64) -> Option<&mut UiNode> {
-        for window in &mut self.windows {
-            if let Some(found) = window.root.find_node_mut(target_id) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
     pub fn ancestor_ids(&self, target_id: u64) -> Vec<u64> {
         let mut out = Vec::new();
         for window in &self.windows {
@@ -226,6 +244,17 @@ impl Snapshot {
             }
         }
         out
+    }
+
+    /// Returns `(enclosing_window, [target, parent, ..., root])` in a single O(N) traversal.
+    pub fn node_path_with_window(&self, target_id: u64) -> Option<(&WindowNode, Vec<&UiNode>)> {
+        for window in &self.windows {
+            let mut chain = Vec::new();
+            if window.root.collect_ancestor_nodes(target_id, &mut chain) {
+                return Some((window, chain));
+            }
+        }
+        None
     }
 }
 
@@ -305,8 +334,18 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
             format!("incoming frame too large: {len} bytes"),
         ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    // Grow incrementally instead of upfront-allocating up to 64MB on corrupted headers
+    let mut payload = Vec::with_capacity(len.min(INITIAL_FRAME_CAP));
+    reader.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "truncated frame: expected {len} bytes, got {}",
+                payload.len()
+            ),
+        ));
+    }
     Ok((kind, payload))
 }
 
@@ -314,6 +353,17 @@ pub fn write_json_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io
     let bytes =
         serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_frame(writer, FRAME_JSON, &bytes)
+}
+
+pub fn read_json_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
+    let (kind, payload) = read_frame(reader)?;
+    if kind != FRAME_JSON {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected JSON frame ({FRAME_JSON}), got {kind}"),
+        ));
+    }
+    serde_json::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]
@@ -347,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_roundtrip_json_and_png() {
+    fn frame_roundtrip_and_truncated_error() {
         let req = AgentRequest::SetProperty {
             node_id: 42,
             key: "text_size_sp".into(),
@@ -358,14 +408,89 @@ mod tests {
         write_frame(&mut buf, FRAME_PNG, b"\x89PNG\r\n").unwrap();
 
         let mut cursor = Cursor::new(buf);
-        let (k1, p1) = read_frame(&mut cursor).unwrap();
-        assert_eq!(k1, FRAME_JSON);
-        let decoded: AgentRequest = serde_json::from_slice(&p1).unwrap();
+        let decoded: AgentRequest = read_json_frame(&mut cursor).unwrap();
         assert_eq!(decoded, req);
 
         let (k2, p2) = read_frame(&mut cursor).unwrap();
         assert_eq!(k2, FRAME_PNG);
         assert_eq!(p2, b"\x89PNG\r\n");
+
+        // Truncated payload must return UnexpectedEof without huge allocation
+        let mut bad = vec![FRAME_JSON, 0x00, 0x10, 0x00, 0x00, b'{'];
+        let err = read_frame(&mut Cursor::new(&mut bad)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn hit_test_clips_to_parent_and_penetrates_empty_overlay() {
+        let toolbar_btn = sample_node(
+            10,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 100,
+            },
+            vec![],
+        );
+        // Item scrolled above its RecyclerView parent's top (120)
+        let scrolled_off_item = sample_node(
+            21,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 150,
+            },
+            vec![],
+        );
+        let recycler = sample_node(
+            20,
+            Rect {
+                left: 0,
+                top: 120,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![scrolled_off_item],
+        );
+        // Transparent full-screen overlay container with an invisible/elsewhere child
+        let mut hidden_hud = sample_node(
+            31,
+            Rect {
+                left: 400,
+                top: 400,
+                right: 600,
+                bottom: 600,
+            },
+            vec![],
+        );
+        hidden_hud.visible = false;
+        let overlay = sample_node(
+            30,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![hidden_hud],
+        );
+        let root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![toolbar_btn, recycler, overlay],
+        );
+
+        // Clicking Toolbar at (50, 50) penetrates empty overlay AND ignores clipped RecyclerView item
+        assert_eq!(root.hit_test(50, 50), Some(10));
+        // Clicking inside RecyclerView bounds hits the scrolled item
+        assert_eq!(root.hit_test(50, 130), Some(21));
     }
 
     #[test]
