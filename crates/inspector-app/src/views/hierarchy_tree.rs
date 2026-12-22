@@ -1,8 +1,8 @@
 use crate::state::InspectorApp;
 use crate::views::{panel_frame, window_kind_style};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgb,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
 };
 use gpui_component::input::Input;
 use inspector_protocol::{NodeKind, UiNode};
@@ -169,6 +169,10 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
     let toggle_chip = |id: &'static str, label: &'static str, active: bool| {
         div()
             .id(id)
+            .role(Role::Button)
+            .accessibility_id(id)
+            .aria_label(label)
+            .aria_selected(active)
             .px_1p5()
             .py_0p5()
             .rounded_sm()
@@ -233,15 +237,23 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .items_center()
                         .gap_1()
                         .children((!query.is_empty()).then(|| {
+                            let text = format!("{match_count} 项");
                             div()
+                                .id("tree-match-count")
+                                .role(Role::Status)
+                                .accessibility_id("tree-match-count")
+                                .aria_label(text.clone())
                                 .text_xs()
                                 .text_color(rgb(0x38bdf8))
-                                .child(format!("{match_count} 项"))
+                                .child(text)
                         }))
                         .child(div().w(px(196.0)).child(Input::new(&app.tree_search_input)))
                         .children((!query.is_empty()).then(|| {
                             div()
                                 .id("btn-clear-tree-search")
+                                .role(Role::Button)
+                                .accessibility_id("btn-clear-tree-search")
+                                .aria_label("清除搜索")
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded_sm()
@@ -302,8 +314,13 @@ fn render_row(
         NodeKind::ComposeNode => Some(("Compose", rgb(0x065f46))),
     };
 
+    let row_id = SharedString::from(format!("tree-node-{node_id}"));
     let row_el = div()
-        .id(SharedString::from(format!("tree-node-{node_id}")))
+        .id(row_id.clone())
+        .role(Role::TreeItem)
+        .accessibility_id(row_id)
+        .aria_label(label.clone())
+        .aria_selected(selected)
         .pl(px(6.0 + indent))
         .pr_2()
         .py_1()

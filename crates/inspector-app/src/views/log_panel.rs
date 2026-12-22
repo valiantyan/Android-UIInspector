@@ -1,6 +1,6 @@
 use crate::state::InspectorApp;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, px, rgb,
 };
 use inspector_adb::LogLevel;
@@ -72,12 +72,17 @@ pub fn render_drawer(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl
                 .items_center()
                 .justify_between()
                 .text_xs()
-                .child(
+                .child({
+                    let header_text = format!("ADB / 崩溃日志 ({total}) · 点击单行可复制");
                     div()
+                        .id("adb-log-drawer-header")
+                        .role(Role::Heading)
+                        .accessibility_id("adb-log-drawer-header")
+                        .aria_label(header_text.clone())
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xe2e8f0))
-                        .child(format!("ADB / 崩溃日志 ({total}) · 点击单行可复制")),
-                )
+                        .child(header_text)
+                })
                 .child(
                     div()
                         .flex()
