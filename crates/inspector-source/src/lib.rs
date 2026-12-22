@@ -77,51 +77,45 @@ pub fn resolve_node_source(project_root: &Path, node: &UiNode) -> Option<SourceL
     }
 
     // 1. Compose SlotTable source location (`HomeScreen.kt:67`)
-    if let Some(src) = node.compose_source.as_deref() {
-        if let Some(loc) = resolve_compose_source(project_root, src) {
-            return Some(loc);
-        }
+    if let Some(src) = node.compose_source.as_deref()
+        && let Some(loc) = resolve_compose_source(project_root, src)
+    {
+        return Some(loc);
     }
 
     // 2. Exact XML layout resource (`View.getSourceLayoutResId`) + `@+id/...`
-    if let Some(layout_res) = node.source_layout_res.as_deref() {
-        if let Some(loc) = resolve_xml_layout(project_root, layout_res, node.res_id_name.as_deref())
-        {
-            return Some(loc);
-        }
+    if let Some(layout_res) = node.source_layout_res.as_deref()
+        && let Some(loc) = resolve_xml_layout(project_root, layout_res, node.res_id_name.as_deref())
+    {
+        return Some(loc);
     }
 
     // 3. Fallback XML scan by `@+id/<res_id_name>` (skip framework `android:*` IDs)
-    if let Some(res_id) = node.res_id_name.as_deref() {
-        if !res_id.starts_with("android:") {
-            if let Some(loc) = resolve_xml_by_id(project_root, res_id) {
-                return Some(loc);
-            }
-        }
+    if let Some(res_id) = node.res_id_name.as_deref()
+        && !res_id.starts_with("android:")
+        && let Some(loc) = resolve_xml_by_id(project_root, res_id)
+    {
+        return Some(loc);
     }
 
     // 4. Fragment class if attached to this node
-    if let Some(frag) = node.fragment_name.as_deref() {
-        if let Some(loc) = resolve_class_fqcn(project_root, frag, "Fragment") {
-            return Some(loc);
-        }
+    if let Some(frag) = node.fragment_name.as_deref()
+        && let Some(loc) = resolve_class_fqcn(project_root, frag, "Fragment")
+    {
+        return Some(loc);
     }
 
     // 5. Non-framework class (Activity / Dialog / CustomView)
-    if !is_framework_class(&node.class_name) {
-        if let Some(loc) = resolve_class_fqcn(project_root, &node.class_name, "Class") {
-            return Some(loc);
-        }
+    if !is_framework_class(&node.class_name)
+        && let Some(loc) = resolve_class_fqcn(project_root, &node.class_name, "Class")
+    {
+        return Some(loc);
     }
 
     None
 }
 
-pub fn resolve_class_fqcn(
-    project_root: &Path,
-    fqcn: &str,
-    label: &str,
-) -> Option<SourceLocation> {
+pub fn resolve_class_fqcn(project_root: &Path, fqcn: &str, label: &str) -> Option<SourceLocation> {
     let mut dollar_parts = fqcn.split('$');
     let outer_fqcn = dollar_parts.next().unwrap_or(fqcn);
     let inner_simple = fqcn.rsplit_once('$').map(|(_, inner)| inner);
@@ -145,10 +139,10 @@ pub fn resolve_class_fqcn(
             continue;
         }
         let mut score = if fname == kt_name { 2 } else { 1 };
-        if let Some(hint) = &pkg_hint {
-            if path.to_string_lossy().contains(hint.as_str()) {
-                score += 10;
-            }
+        if let Some(hint) = &pkg_hint
+            && path.to_string_lossy().contains(hint.as_str())
+        {
+            score += 10;
         }
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, path.to_path_buf()));
@@ -234,10 +228,10 @@ fn resolve_xml_layout(
                 });
             }
             // Handle `<include android:id="@+id/..." layout="@layout/..." />` where ID lives in parent XML
-            if !id.starts_with("android:") {
-                if let Some(parent_loc) = resolve_xml_by_id(project_root, id) {
-                    return Some(parent_loc);
-                }
+            if !id.starts_with("android:")
+                && let Some(parent_loc) = resolve_xml_by_id(project_root, id)
+            {
+                return Some(parent_loc);
             }
         }
         return Some(SourceLocation {
@@ -391,7 +385,15 @@ pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
 
 fn find_jetbrains_launcher(app_bundle: &Path) -> Option<PathBuf> {
     let macos_dir = app_bundle.join("Contents/MacOS");
-    for candidate in ["studio", "idea", "webstorm", "pycharm", "goland", "clion", "rustrover"] {
+    for candidate in [
+        "studio",
+        "idea",
+        "webstorm",
+        "pycharm",
+        "goland",
+        "clion",
+        "rustrover",
+    ] {
         let p = macos_dir.join(candidate);
         if p.is_file() {
             return Some(p);
@@ -491,7 +493,10 @@ mod tests {
         node.res_id_name = Some("tv_title".into());
 
         let loc = resolve_node_source(&root, &node).expect("should find layout");
-        assert!(loc.path.ends_with("app/src/main/res/layout/activity_home.xml"));
+        assert!(
+            loc.path
+                .ends_with("app/src/main/res/layout/activity_home.xml")
+        );
         assert_eq!(loc.line, 3);
         let _ = fs::remove_dir_all(&root);
     }

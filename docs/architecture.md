@@ -1,0 +1,47 @@
+# Android UI Inspector 架构说明
+
+本文档记录 `Android-UIInspector` 的工作区 crate 分层、桌面端 `inspector-app` 模块边界、Android 端侧探针结构与运行时数据流，作为后续迭代与代码评审的基准参考。
+
+## 1. 工作区与端侧分层
+
+| 层级 | 路径 | 职责说明 | 允许依赖 |
+| --- | --- | --- | --- |
+| 桌面 UI 应用 | `crates/inspector-app` | GPUI 窗口生命周期、状态编排、异步事件泵、各业务视图渲染与 E2E 示例 | `inspector-adb`, `inspector-source`, `inspector-protocol` |
+| ADB 与探针会话 | `crates/inspector-adb` | 设备与可调试进程发现、探针二进制内嵌、JVMTI 挂载与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级 | `inspector-protocol` |
+| 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
+| 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
+| Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`WindowCollector`、`ViewInspector`、`ComposeInspector`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
+| Android 端侧 Native 加载器 | `agent-native/` | `jvmti_loader.c`：零 PLT、16KB 页对齐 JVMTI 入口，加载 `aui_agent.dex` 并启动 `AgentEntry` | JVMTI / JNI 标准头文件 |
+
+### 硬性架构约束
+- **单向依赖 DAG**：`inspector-protocol` 为最底层且零内部依赖；`inspector-adb` 与 `inspector-source` 相互独立，且均禁止反向依赖 `inspector-app`。
+- **状态与视图分离**：`crates/inspector-app/src/views/` 仅承载无状态或轻量渲染函数，禁止在视图层直接调用 `inspector-adb` 子进程或阻塞 I/O；全部状态变更与异步编排统一经 `InspectorApp` 状态子模块驱动。
+- **文件体量上限**：生产代码软上限 **600–800 行**，硬评审阈值 **1,000 行**；超过阈值时按职责拆分为子模块，禁止继续向单文件堆叠跨领域逻辑。
+
+## 2. `crates/inspector-app` 内部目录边界
+
+- `src/main.rs`：GPUI 应用初始化、主题配置与主窗口打开。
+- `src/state/`（状态与异步编排层）：按职责拆分，避免单文件膨胀：
+  - 顶层状态结构、初始化与根壳 `Render`
+  - 设备/进程发现、探针连接与会话快照同步
+  - 属性编辑、热重载、单节点/全量还原与值解析
+  - 页面徽标归属计算、源码目录关联与 IDE 跳转
+  - 后台事件泵（`PageChanged` / `Disconnected`）与 logcat 日志聚合
+- `src/views/`（界面渲染层）：
+  - `launcher.rs`：设备列表、可调试进程选择与源码目录配置启动页
+  - `toolbar.rs`：顶部工具栏（刷新、自动刷新、边框叠加、页面跳转徽标、一键还原等）
+  - `screen_canvas.rs`：设备截屏画布、选中/全量边界框渲染与点击坐标拾取
+  - `hierarchy_tree.rs`：多窗口视图树、搜索过滤、折叠展开与定位滚动
+  - `property_panel.rs`：属性分组展示、可编辑输入框、数值微调与只读原因标注
+  - `log_panel.rs`：底部可折叠实时 ADB / 崩溃日志抽屉
+- `examples/`：实机端到端验证脚本（`live_e2e.rs`、`full_e2e.rs`）。
+
+## 3. 端侧构建与运行时布局
+
+| 路径 | 角色 | 说明 |
+| --- | --- | --- |
+| `assets/agent/aui_agent.dex` | 构建产物（gitignored） | 由 `./scripts/build-agent.sh` 编译生成，通过 `include_bytes!` 嵌入 `inspector-adb` |
+| `assets/agent/libaui_loader_{arm64-v8a,armeabi-v7a,x86_64}.so` | 构建产物（gitignored） | 三架构零 PLT / 16KB 页对齐 JVMTI Native 加载器 |
+| `~/Library/Application Support/Android-UIInspector/config.json` | 本地配置 | 记录用户选择的 IDE 路径与按包名记忆的本地 Android 源码根目录 |
+| `$TMPDIR/android_ui_inspector_stage/` | 宿主机暂存目录 | 按 FNV-1a 内容哈希缓存待 `adb push` 的探针文件 |
+| `/data/local/tmp/` → `run-as <pkg> code_cache/` | 设备端部署路径 | 推送至临时目录后原子拷贝至目标 Debug App 的 `code_cache`，不触碰目标 APK |
