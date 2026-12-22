@@ -1,7 +1,6 @@
 package dev.aui.agent;
 
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,7 +25,7 @@ public final class FrameIo {
     private FrameIo() {}
 
     public static Frame readFrame(InputStream in) throws IOException {
-        DataInputStream dis = new DataInputStream(in);
+        DataInputStream dis = (in instanceof DataInputStream) ? (DataInputStream) in : new DataInputStream(in);
         byte kind;
         try {
             kind = dis.readByte();
@@ -42,17 +41,31 @@ public final class FrameIo {
         return new Frame(kind, payload);
     }
 
+    /** Caller must hold writeLock. Combines 5-byte header + payload into a single write. */
+    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload) throws IOException {
+        int len = payload.length;
+        byte[] packet = new byte[5 + len];
+        packet[0] = kind;
+        packet[1] = (byte) ((len >>> 24) & 0xFF);
+        packet[2] = (byte) ((len >>> 16) & 0xFF);
+        packet[3] = (byte) ((len >>> 8) & 0xFF);
+        packet[4] = (byte) (len & 0xFF);
+        System.arraycopy(payload, 0, packet, 5, len);
+        out.write(packet);
+        out.flush();
+    }
+
     public static void writeFrame(OutputStream out, Object writeLock, byte kind, byte[] payload) throws IOException {
         synchronized (writeLock) {
-            DataOutputStream dos = new DataOutputStream(out);
-            dos.writeByte(kind);
-            dos.writeInt(payload.length);
-            dos.write(payload);
-            dos.flush();
+            writeFrameLocked(out, kind, payload);
         }
     }
 
     public static void writeJson(OutputStream out, Object writeLock, String json) throws IOException {
         writeFrame(out, writeLock, FRAME_JSON, json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static void writeJsonLocked(OutputStream out, String json) throws IOException {
+        writeFrameLocked(out, FRAME_JSON, json.getBytes(StandardCharsets.UTF_8));
     }
 }

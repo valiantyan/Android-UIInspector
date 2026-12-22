@@ -1,8 +1,13 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const DEFAULT_ADB_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -10,14 +15,38 @@ pub struct DeviceInfo {
     pub model: String,
     pub state: String,
     pub abi: String,
+    pub sdk_int: u32,
 }
 
 impl DeviceInfo {
+    pub fn is_online(&self) -> bool {
+        self.state == "device"
+    }
+
     pub fn display_label(&self) -> String {
-        if self.model.is_empty() {
-            format!("{} ({})", self.serial, self.abi)
+        if !self.is_online() {
+            let status = match self.state.as_str() {
+                "unauthorized" => "未授权 USB 调试",
+                "offline" => "设备离线",
+                other => other,
+            };
+            return format!("{} ({status})", self.serial);
+        }
+        let suffix = match (self.abi.is_empty(), self.sdk_int > 0) {
+            (false, true) => format!("{} · API {}", self.abi, self.sdk_int),
+            (false, false) => self.abi.clone(),
+            (true, true) => format!("API {}", self.sdk_int),
+            (true, false) => String::new(),
+        };
+        let base = if self.model.is_empty() {
+            self.serial.clone()
         } else {
-            format!("{} · {} ({})", self.model, self.serial, self.abi)
+            format!("{} · {}", self.model, self.serial)
+        };
+        if suffix.is_empty() {
+            base
+        } else {
+            format!("{base} ({suffix})")
         }
     }
 }
@@ -27,6 +56,7 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub package_name: String,
     pub debuggable: bool,
+    pub user_id: u32,
 }
 
 impl ProcessInfo {
@@ -39,14 +69,111 @@ impl ProcessInfo {
     }
 }
 
-pub fn run_adb(args: &[&str]) -> io::Result<Vec<u8>> {
-    let out = Command::new("adb").args(args).output()?;
-    if out.status.success() {
-        Ok(out.stdout)
+/// Resolves the `adb` binary even when launched from macOS Finder/Dock where shell PATH is minimal.
+pub fn adb_binary() -> &'static Path {
+    static ADB_PATH: OnceLock<PathBuf> = OnceLock::new();
+    ADB_PATH.get_or_init(resolve_adb_binary).as_path()
+}
+
+fn resolve_adb_binary() -> PathBuf {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(if cfg!(windows) { "adb.exe" } else { "adb" });
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(sdk) = std::env::var_os(env_key) {
+            candidates.push(PathBuf::from(sdk).join("platform-tools").join("adb"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
+        candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+    candidates.push(PathBuf::from("/usr/local/bin/adb"));
+    for c in candidates {
+        if c.is_file() {
+            return c;
+        }
+    }
+    PathBuf::from("adb")
+}
+
+pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
+    let mut child = Command::new(adb_binary())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "无法执行 adb ({}): {e}（请确认已安装 Android Platform-Tools 并配置 ANDROID_HOME 或 PATH）",
+                    adb_binary().display()
+                ),
+            )
+        })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "adb {} 超时 ({:.1}s)",
+                            args.join(" "),
+                            timeout.as_secs_f32()
+                        ),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let stderr_str = String::from_utf8_lossy(&stderr).trim().to_string();
+        let stdout_str = String::from_utf8_lossy(&stdout).trim().to_string();
+        let detail = if !stderr_str.is_empty() {
+            stderr_str
+        } else {
+            stdout_str
+        };
         Err(io::Error::other(format!(
             "adb {} failed: {detail}",
             args.join(" ")
@@ -54,20 +181,59 @@ pub fn run_adb(args: &[&str]) -> io::Result<Vec<u8>> {
     }
 }
 
-pub fn run_adb_text(args: &[&str]) -> io::Result<String> {
-    let bytes = run_adb(args)?;
+pub fn run_adb(args: &[&str]) -> io::Result<Vec<u8>> {
+    run_adb_timeout(args, DEFAULT_ADB_TIMEOUT)
+}
+
+pub fn run_adb_text_timeout(args: &[&str], timeout: Duration) -> io::Result<String> {
+    let bytes = run_adb_timeout(args, timeout)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+pub fn run_adb_text(args: &[&str]) -> io::Result<String> {
+    run_adb_text_timeout(args, DEFAULT_ADB_TIMEOUT)
+}
+
 pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
-    let output = run_adb_text(&["devices", "-l"])?;
+    let output = run_adb_text_timeout(&["devices", "-l"], Duration::from_secs(6))?;
     let mut devices = parse_devices_output(&output);
-    for dev in &mut devices {
-        if dev.state == "device" {
-            dev.abi = run_adb_text(&["-s", &dev.serial, "shell", "getprop", "ro.product.cpu.abi"])
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+
+    // Fetch ABI & SDK level in parallel with short per-device timeouts so one hung wireless device
+    // cannot stall scanning the others.
+    let handles: Vec<_> = devices
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.is_online())
+        .map(|(idx, dev)| {
+            let serial = dev.serial.clone();
+            thread::spawn(move || {
+                let props = run_adb_text_timeout(
+                    &[
+                        "-s",
+                        &serial,
+                        "shell",
+                        "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
+                    ],
+                    Duration::from_secs(4),
+                )
+                .unwrap_or_default();
+                let mut lines = props.lines().map(str::trim);
+                let abi = lines.next().unwrap_or_default().to_string();
+                let sdk_int = lines
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                (idx, abi, sdk_int)
+            })
+        })
+        .collect();
+
+    for h in handles {
+        if let Ok((idx, abi, sdk_int)) = h.join()
+            && let Some(dev) = devices.get_mut(idx)
+        {
+            dev.abi = abi;
+            dev.sdk_int = sdk_int;
         }
     }
     Ok(devices)
@@ -75,15 +241,15 @@ pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
 
 pub fn parse_devices_output(output: &str) -> Vec<DeviceInfo> {
     let mut result = Vec::new();
-    for line in output.lines().skip(1) {
+    for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with('*') || trimmed.starts_with("List of ") {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
         let Some(serial) = parts.next() else { continue };
         let Some(state) = parts.next() else { continue };
-        if state != "device" {
+        if !matches!(state, "device" | "unauthorized" | "offline") {
             continue;
         }
         let mut model = String::new();
@@ -97,23 +263,37 @@ pub fn parse_devices_output(output: &str) -> Vec<DeviceInfo> {
             model,
             state: state.to_string(),
             abi: String::new(),
+            sdk_int: 0,
         });
     }
+    // Online devices first so default selection always lands on a usable device
+    result.sort_by_key(|d| !d.is_online());
     result
 }
 
 /// Lists running app processes and marks which ones are active JDWP (`debuggable=true`) processes.
 pub fn list_processes(serial: &str) -> io::Result<Vec<ProcessInfo>> {
-    let jdwp_pids = list_jdwp_pids(serial, Duration::from_millis(350));
-    let ps_out = run_adb_text(&["-s", serial, "shell", "ps", "-A", "-o", "USER,PID,NAME"])
-        .or_else(|_| run_adb_text(&["-s", serial, "shell", "ps", "-A"]))?;
+    let serial_for_jdwp = serial.to_string();
+    let jdwp_handle =
+        thread::spawn(move || list_jdwp_pids(&serial_for_jdwp, Duration::from_millis(1200)));
+
+    let ps_out = run_adb_text_timeout(
+        &["-s", serial, "shell", "ps", "-A", "-o", "USER,PID,NAME"],
+        Duration::from_secs(6),
+    )
+    .or_else(|_| run_adb_text_timeout(&["-s", serial, "shell", "ps", "-A"], Duration::from_secs(6)))
+    .or_else(|_| run_adb_text_timeout(&["-s", serial, "shell", "ps"], Duration::from_secs(6)))?;
+
+    let jdwp_pids = jdwp_handle.join().unwrap_or_default();
     Ok(parse_processes_output(&ps_out, &jdwp_pids))
 }
 
-/// `adb jdwp` prints active debuggable PIDs then streams forever; read briefly and close.
-fn list_jdwp_pids(serial: &str, timeout: Duration) -> HashSet<u32> {
+/// `adb jdwp` prints active debuggable PIDs then streams forever.
+/// Uses adaptive idle cutoff: exits 80ms after the last received PID burst (fast on USB)
+/// while allowing up to `max_timeout` on slow wireless ADB or emulators.
+fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
     let mut pids = HashSet::new();
-    let Ok(mut child) = Command::new("adb")
+    let Ok(mut child) = Command::new(adb_binary())
         .args(["-s", serial, "jdwp"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -124,8 +304,14 @@ fn list_jdwp_pids(serial: &str, timeout: Duration) -> HashSet<u32> {
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
         return pids;
     };
+
+    let last_rx = Arc::new(Mutex::new(None::<Instant>));
+    let done = Arc::new(AtomicBool::new(false));
+    let last_rx_reader = last_rx.clone();
+    let done_reader = done.clone();
 
     let reader_handle = thread::spawn(move || {
         let mut buf = Vec::new();
@@ -135,13 +321,31 @@ fn list_jdwp_pids(serial: &str, timeout: Duration) -> HashSet<u32> {
                 break;
             }
             buf.extend_from_slice(&chunk[..n]);
+            if let Ok(mut guard) = last_rx_reader.lock() {
+                *guard = Some(Instant::now());
+            }
         }
+        done_reader.store(true, Ordering::Relaxed);
         buf
     });
 
     let start = Instant::now();
-    while start.elapsed() < timeout {
-        thread::sleep(Duration::from_millis(30));
+    let idle_cutoff = Duration::from_millis(80);
+    let min_no_data_wait = Duration::from_millis(450);
+    while start.elapsed() < max_timeout && !done.load(Ordering::Relaxed) {
+        if let Ok(guard) = last_rx.lock()
+            && let Some(ts) = *guard
+            && ts.elapsed() >= idle_cutoff
+        {
+            break;
+        }
+        if start.elapsed() >= min_no_data_wait
+            && last_rx.lock().ok().and_then(|g| *g).is_none()
+            && child.try_wait().ok().flatten().is_some()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -155,6 +359,16 @@ fn list_jdwp_pids(serial: &str, timeout: Duration) -> HashSet<u32> {
         }
     }
     pids
+}
+
+fn parse_android_user_id(user: &str) -> u32 {
+    if let Some(rest) = user.strip_prefix('u')
+        && let Some((uid_str, _)) = rest.split_once('_')
+        && let Ok(uid) = uid_str.parse::<u32>()
+    {
+        return uid;
+    }
+    0
 }
 
 pub fn parse_processes_output(ps_out: &str, jdwp_pids: &HashSet<u32>) -> Vec<ProcessInfo> {
@@ -209,6 +423,7 @@ pub fn parse_processes_output(ps_out: &str, jdwp_pids: &HashSet<u32>) -> Vec<Pro
             pid,
             package_name: name.to_string(),
             debuggable: is_debug,
+            user_id: parse_android_user_id(user),
         });
     }
 
@@ -226,20 +441,26 @@ mod tests {
 
     #[test]
     fn parses_adb_devices_and_processes() {
-        let dev_out = "List of devices attached\nemulator-5554 device product:sdk_gphone64 model:Pixel_8_Pro transport_id:1\noffline-dev offline\n";
+        let dev_out = "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nList of devices attached\noffline-dev offline\nemulator-5554 device product:sdk_gphone64 model:Pixel_8_Pro transport_id:1\nunauth-dev unauthorized usb:1-1\n";
         let devs = parse_devices_output(dev_out);
-        assert_eq!(devs.len(), 1);
+        assert_eq!(devs.len(), 3);
+        // Online device sorted first
         assert_eq!(devs[0].serial, "emulator-5554");
         assert_eq!(devs[0].model, "Pixel 8 Pro");
+        assert!(devs[0].is_online());
+        assert!(!devs[1].is_online());
+        assert!(!devs[2].is_online());
 
-        let ps_out = "USER PID NAME\nroot 1001 init\nsystem 763 android.hardware.audio.service.mediatek\nu0_a1087 4210 com.demo.shop\nu0_a1034 4300 com.ss.android.lark\nu0_a91 4400 com.android.systemui\n";
+        let ps_out = "USER PID NAME\nroot 1001 init\nsystem 763 android.hardware.audio.service.mediatek\nu10_a1087 4210 com.demo.shop\nu0_a1034 4300 com.ss.android.lark\nu0_a91 4400 com.android.systemui\n";
         let mut jdwp = HashSet::new();
         jdwp.insert(4210);
         let procs = parse_processes_output(ps_out, &jdwp);
         assert_eq!(procs.len(), 2);
         assert_eq!(procs[0].package_name, "com.demo.shop");
         assert!(procs[0].debuggable);
+        assert_eq!(procs[0].user_id, 10);
         assert_eq!(procs[1].package_name, "com.ss.android.lark");
         assert!(!procs[1].debuggable);
+        assert_eq!(procs[1].user_id, 0);
     }
 }

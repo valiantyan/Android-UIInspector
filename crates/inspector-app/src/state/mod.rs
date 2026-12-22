@@ -5,8 +5,8 @@ mod source;
 
 use crate::views;
 use gpui::{
-    AppContext as _, Bounds, Context, Entity, Image, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
+    AppContext as _, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, RenderImage, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
     Window, div, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
@@ -16,7 +16,7 @@ use inspector_adb::{
 };
 use inspector_protocol::{PropertyValue, Snapshot};
 use inspector_source::SourceConfig;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -24,6 +24,21 @@ use std::sync::{Arc, Mutex, mpsc};
 pub enum AppScreen {
     Launcher,
     Workspace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyOp {
+    Idle,
+    ScanningDevices,
+    ScanningProcesses,
+    Connecting,
+    RefreshingSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingRefresh {
+    Manual,
+    Auto(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,17 +62,17 @@ pub struct InspectorApp {
     pub selected_process_idx: Option<usize>,
 
     pub session: Option<Arc<InspectorSession>>,
-    pub connection_mode: Option<ConnectionMode>,
-    pub event_rx: Option<Arc<Mutex<mpsc::Receiver<SessionEvent>>>>,
+    pub(crate) event_rx: Option<mpsc::Receiver<SessionEvent>>,
 
-    pub _logcat_watcher: Option<LogcatWatcher>,
-    pub logcat_rx: Option<Arc<Mutex<mpsc::Receiver<AdbLogEntry>>>>,
-    pub adb_logs: Vec<AdbLogEntry>,
+    pub(crate) logcat_watcher: Option<LogcatWatcher>,
+    pub(crate) logcat_serial: Option<String>,
+    pub(crate) logcat_rx: Option<mpsc::Receiver<AdbLogEntry>>,
+    pub adb_logs: VecDeque<AdbLogEntry>,
     pub unread_error_count: usize,
     pub show_log_panel: bool,
 
     pub snapshot: Option<Snapshot>,
-    pub screenshot_image: Option<Arc<Image>>,
+    pub screenshot_image: Option<Arc<RenderImage>>,
     pub selected_node_id: Option<u64>,
     pub collapsed_nodes: HashSet<u64>,
     pub tree_scroll_handle: ScrollHandle,
@@ -65,24 +80,35 @@ pub struct InspectorApp {
     pub show_all_bounds: bool,
     pub auto_refresh: bool,
     pub dirty_edits: bool,
-    pub busy: bool,
-    pub pending_refresh_reason: Option<String>,
+    pub dirty_nodes: HashSet<u64>,
+    pub busy_op: BusyOp,
+    pub(crate) pending_refresh: Option<PendingRefresh>,
+    pub(crate) scan_gen: u64,
+    pub(crate) session_gen: u64,
     pub status_text: String,
 
     pub screen_render_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
 
     pub tree_search_input: Entity<InputState>,
-    pub _tree_search_sub: Subscription,
+    pub(crate) _tree_search_sub: Subscription,
     pub tree_filter_text: String,
 
     pub source_config: SourceConfig,
-    pub config_path: Option<PathBuf>,
+    pub(crate) config_path: Option<PathBuf>,
 
     pub prop_editors: HashMap<String, PropertyEditorEntry>,
     pub prop_editor_node_id: Option<u64>,
 }
 
 impl InspectorApp {
+    pub fn is_busy(&self) -> bool {
+        self.busy_op != BusyOp::Idle
+    }
+
+    pub fn connection_mode(&self) -> Option<&ConnectionMode> {
+        self.session.as_deref().map(InspectorSession::mode)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config_path = SourceConfig::default_config_path();
         let source_config = config_path
@@ -106,11 +132,11 @@ impl InspectorApp {
             processes: Vec::new(),
             selected_process_idx: None,
             session: None,
-            connection_mode: None,
             event_rx: None,
-            _logcat_watcher: None,
+            logcat_watcher: None,
+            logcat_serial: None,
             logcat_rx: None,
-            adb_logs: Vec::new(),
+            adb_logs: VecDeque::new(),
             unread_error_count: 0,
             show_log_panel: false,
             snapshot: None,
@@ -122,8 +148,11 @@ impl InspectorApp {
             show_all_bounds: false,
             auto_refresh: true,
             dirty_edits: false,
-            busy: false,
-            pending_refresh_reason: None,
+            dirty_nodes: HashSet::new(),
+            busy_op: BusyOp::Idle,
+            pending_refresh: None,
+            scan_gen: 0,
+            session_gen: 0,
             status_text: "正在扫描已连接的 Android 设备...".to_string(),
             screen_render_bounds: Arc::new(Mutex::new(None)),
             tree_search_input,

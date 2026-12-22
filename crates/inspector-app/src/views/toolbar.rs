@@ -10,7 +10,7 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
-    let mode_badge = match &app.connection_mode {
+    let mode_badge = match app.connection_mode() {
         Some(ConnectionMode::AgentAttached) => {
             ("● 探针已挂载 · 实时自动同步", rgb(0x14532d), rgb(0x86efac))
         }
