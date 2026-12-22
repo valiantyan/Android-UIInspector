@@ -311,8 +311,8 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
 }
 
 pub fn write_json_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_frame(writer, FRAME_JSON, &bytes)
 }
 
@@ -370,9 +370,36 @@ mod tests {
 
     #[test]
     fn hit_test_prefers_top_window_and_deepest_child() {
-        let base_child = sample_node(2, Rect { left: 10, top: 10, right: 200, bottom: 200 }, vec![]);
-        let base_root = sample_node(1, Rect { left: 0, top: 0, right: 1080, bottom: 2400 }, vec![base_child]);
-        let popup_root = sample_node(3, Rect { left: 50, top: 50, right: 300, bottom: 300 }, vec![]);
+        let base_child = sample_node(
+            2,
+            Rect {
+                left: 10,
+                top: 10,
+                right: 200,
+                bottom: 200,
+            },
+            vec![],
+        );
+        let base_root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![base_child],
+        );
+        let popup_root = sample_node(
+            3,
+            Rect {
+                left: 50,
+                top: 50,
+                right: 300,
+                bottom: 300,
+            },
+            vec![],
+        );
 
         let snapshot = Snapshot {
             package_name: "com.demo.app".into(),

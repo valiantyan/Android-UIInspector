@@ -51,7 +51,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .gap_1p5()
         .text_xs()
         .children(owner_page.map(|(page_kind, page_fqcn)| {
-            let short_page = page_fqcn.rsplit('.').next().unwrap_or(&page_fqcn).to_string();
+            let short_page = page_fqcn
+                .rsplit('.')
+                .next()
+                .unwrap_or(&page_fqcn)
+                .to_string();
             let jump_fqcn = page_fqcn.clone();
             let jump_kind = page_kind.clone();
             div()
@@ -59,7 +63,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_color(rgb(0x94a3b8)).child(format!("所属 {page_kind}")))
+                .child(
+                    div()
+                        .text_color(rgb(0x94a3b8))
+                        .child(format!("所属 {page_kind}")),
+                )
                 .child(
                     div()
                         .id("btn-jump-owner-page")
@@ -81,7 +89,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .justify_between()
                 .gap_2()
                 .child(div().text_color(rgb(0x94a3b8)).child("控件 ID"))
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(id_display)),
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(id_display),
+                ),
         )
         .child(
             div()
@@ -140,9 +152,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .hover(|s| s.bg(rgb(0x4f46e5)))
                                 .cursor_pointer()
                                 .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_to_class_definition(cx)
-                                }))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.jump_to_class_definition(cx)),
+                                )
                                 .child("跳转类 ↗"),
                         )
                         .child(
@@ -174,11 +186,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
 
     let mut group_blocks = Vec::new();
     for (grp, title) in groups {
-        let items: Vec<&PropertyItem> = node
-            .properties
-            .iter()
-            .filter(|p| p.group == grp)
-            .collect();
+        let items: Vec<&PropertyItem> = node.properties.iter().filter(|p| p.group == grp).collect();
         if items.is_empty() {
             continue;
         }
@@ -278,7 +286,11 @@ fn render_property_row(
                             .items_center()
                             .gap_1p5()
                             .children(color_preview)
-                            .child(div().text_color(rgb(0x64748b)).child(item.value.display_text()))
+                            .child(
+                                div()
+                                    .text_color(rgb(0x64748b))
+                                    .child(item.value.display_text()),
+                            )
                             .child(
                                 div()
                                     .px_1()
@@ -289,9 +301,11 @@ fn render_property_row(
                             ),
                     ),
             )
-            .children(item.readonly_reason.clone().map(|reason| {
-                div().text_color(rgb(0x64748b)).child(reason)
-            }));
+            .children(
+                item.readonly_reason
+                    .clone()
+                    .map(|reason| div().text_color(rgb(0x64748b)).child(reason)),
+            );
     }
 
     let key = item.key.clone();

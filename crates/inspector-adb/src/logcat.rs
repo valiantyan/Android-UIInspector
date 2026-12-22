@@ -136,15 +136,21 @@ mod tests {
     #[test]
     fn classifies_crash_and_agent_lines() {
         assert_eq!(
-            classify_log_line("12-22 11:04:27.559  6060  6060 F libc    : Fatal signal 11 (SIGSEGV)"),
+            classify_log_line(
+                "12-22 11:04:27.559  6060  6060 F libc    : Fatal signal 11 (SIGSEGV)"
+            ),
             LogLevel::Error
         );
         assert_eq!(
-            classify_log_line("12-22 11:04:27.559  6060  6060 E AndroidRuntime: FATAL EXCEPTION: main"),
+            classify_log_line(
+                "12-22 11:04:27.559  6060  6060 E AndroidRuntime: FATAL EXCEPTION: main"
+            ),
             LogLevel::Error
         );
         assert_eq!(
-            classify_log_line("12-22 11:04:27.559  6060  6060 I AuiAgent: Listening on localabstract:aui_6060"),
+            classify_log_line(
+                "12-22 11:04:27.559  6060  6060 I AuiAgent: Listening on localabstract:aui_6060"
+            ),
             LogLevel::Info
         );
     }

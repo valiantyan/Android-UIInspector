@@ -86,7 +86,8 @@ impl InspectorApp {
             .map(SourceConfig::load_from)
             .unwrap_or_default();
 
-        let tree_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案..."));
+        let tree_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案..."));
         let tree_search_sub = cx.subscribe(&tree_search_input, |this, state, ev, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.tree_filter_text = state.read(cx).value().to_string();
@@ -141,14 +142,20 @@ impl InspectorApp {
         }
         self.selected_process_idx
             .and_then(|i| self.processes.get(i))
-            .map(|p| p.package_name.split(':').next().unwrap_or(&p.package_name).to_string())
+            .map(|p| {
+                p.package_name
+                    .split(':')
+                    .next()
+                    .unwrap_or(&p.package_name)
+                    .to_string()
+            })
     }
 
     pub fn current_project_root(&self) -> Option<PathBuf> {
-        if let Some(pkg) = self.current_package_name() {
-            if let Some(p) = self.source_config.package_roots.get(&pkg) {
-                return Some(p.clone());
-            }
+        if let Some(pkg) = self.current_package_name()
+            && let Some(p) = self.source_config.package_roots.get(&pkg)
+        {
+            return Some(p.clone());
         }
         None
     }
@@ -167,19 +174,21 @@ impl InspectorApp {
             prompt: Some("选择 Android 项目源码根目录".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        if let Some(pkg) = this.current_package_name() {
-                            this.source_config.package_roots.insert(pkg.clone(), dir.clone());
-                            this.save_source_config();
-                            this.status_text = format!("已为 {pkg} 关联源码目录: {}", dir.display());
-                        } else {
-                            this.status_text = "请先选择一个 Debug App 再关联源码目录".into();
-                        }
-                        cx.notify();
-                    });
-                }
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    if let Some(pkg) = this.current_package_name() {
+                        this.source_config
+                            .package_roots
+                            .insert(pkg.clone(), dir.clone());
+                        this.save_source_config();
+                        this.status_text = format!("已为 {pkg} 关联源码目录: {}", dir.display());
+                    } else {
+                        this.status_text = "请先选择一个 Debug App 再关联源码目录".into();
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -202,15 +211,18 @@ impl InspectorApp {
             prompt: Some("选择要跳转的 IDE 应用（如 /Applications/Android Studio.app）".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(ide_path) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |this, _window, cx| {
-                        this.source_config.ide_path = Some(ide_path);
-                        this.save_source_config();
-                        this.status_text = format!("代码跳转 IDE 已设为 {}", this.source_config.ide_display_name());
-                        cx.notify();
-                    });
-                }
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(ide_path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.source_config.ide_path = Some(ide_path);
+                    this.save_source_config();
+                    this.status_text = format!(
+                        "代码跳转 IDE 已设为 {}",
+                        this.source_config.ide_display_name()
+                    );
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -248,7 +260,9 @@ impl InspectorApp {
         self.status_text = "正在扫描 ADB 设备...".to_string();
         cx.notify();
 
-        let task = cx.background_executor().spawn(async move { list_devices() });
+        let task = cx
+            .background_executor()
+            .spawn(async move { list_devices() });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -259,7 +273,8 @@ impl InspectorApp {
                         if this.devices.is_empty() {
                             this.selected_device_idx = None;
                             this.processes.clear();
-                            this.status_text = "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）".into();
+                            this.status_text =
+                                "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）".into();
                         } else {
                             let idx = this
                                 .selected_device_idx
@@ -268,7 +283,10 @@ impl InspectorApp {
                             this.selected_device_idx = Some(idx);
                             let serial = this.devices[idx].serial.clone();
                             this.start_logcat_for(&serial);
-                            this.status_text = format!("已发现 {} 台设备，正在扫描可调试进程...", this.devices.len());
+                            this.status_text = format!(
+                                "已发现 {} 台设备，正在扫描可调试进程...",
+                                this.devices.len()
+                            );
                             this.refresh_processes_for(serial, window, cx);
                         }
                     }
@@ -297,7 +315,12 @@ impl InspectorApp {
         self.refresh_processes_for(serial, window, cx);
     }
 
-    pub fn refresh_processes_for(&mut self, serial: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn refresh_processes_for(
+        &mut self,
+        serial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         cx.notify();
 
@@ -311,24 +334,24 @@ impl InspectorApp {
                 match res {
                     Ok(procs) => {
                         // Only show debuggable (JDWP active) apps; exclude release & system apps
-                        let debug_procs: Vec<ProcessInfo> = procs
-                            .into_iter()
-                            .filter(|p| p.debuggable)
-                            .collect();
+                        let debug_procs: Vec<ProcessInfo> =
+                            procs.into_iter().filter(|p| p.debuggable).collect();
                         let count = debug_procs.len();
                         this.processes = debug_procs;
                         if count == 0 {
                             this.selected_process_idx = None;
                             this.status_text =
-                                "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）".into();
+                                "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）"
+                                    .into();
                         } else {
                             let next_idx = this
                                 .selected_process_idx
                                 .filter(|&i| i < count)
                                 .unwrap_or(0);
                             this.select_launch_process(next_idx, window, cx);
-                            this.status_text =
-                                format!("已发现 {count} 个可调试 Debug App，确认源码目录后点击「开始调试」");
+                            this.status_text = format!(
+                                "已发现 {count} 个可调试 Debug App，确认源码目录后点击「开始调试」"
+                            );
                         }
                     }
                     Err(e) => {
@@ -341,7 +364,12 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn select_launch_process(&mut self, idx: usize, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn select_launch_process(
+        &mut self,
+        idx: usize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if idx >= self.processes.len() {
             return;
         }
@@ -350,7 +378,9 @@ impl InspectorApp {
     }
 
     pub fn start_debugging(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(idx) = self.selected_process_idx else { return };
+        let Some(idx) = self.selected_process_idx else {
+            return;
+        };
         self.connect_process(idx, window, cx);
     }
 
@@ -364,20 +394,26 @@ impl InspectorApp {
         self.selected_node_id = None;
         self.dirty_edits = false;
         self.pending_refresh_reason = None;
-        if let Some(dev_idx) = self.selected_device_idx {
-            if let Some(dev) = self.devices.get(dev_idx) {
-                let serial = dev.serial.clone();
-                self.refresh_processes_for(serial, window, cx);
-                return;
-            }
+        if let Some(dev_idx) = self.selected_device_idx
+            && let Some(dev) = self.devices.get(dev_idx)
+        {
+            let serial = dev.serial.clone();
+            self.refresh_processes_for(serial, window, cx);
+            return;
         }
         self.refresh_devices(window, cx);
     }
 
     pub fn connect_process(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dev_idx) = self.selected_device_idx else { return };
-        let Some(device) = self.devices.get(dev_idx).cloned() else { return };
-        let Some(proc) = self.processes.get(idx).cloned() else { return };
+        let Some(dev_idx) = self.selected_device_idx else {
+            return;
+        };
+        let Some(device) = self.devices.get(dev_idx).cloned() else {
+            return;
+        };
+        let Some(proc) = self.processes.get(idx).cloned() else {
+            return;
+        };
 
         self.selected_process_idx = Some(idx);
         self.busy = true;
@@ -421,7 +457,11 @@ impl InspectorApp {
                                 };
                             }
                             Err(e) => {
-                                this.push_adb_log(LogLevel::Error, "Snapshot", format!("抓取页面快照失败: {e}"));
+                                this.push_adb_log(
+                                    LogLevel::Error,
+                                    "Snapshot",
+                                    format!("抓取页面快照失败: {e}"),
+                                );
                                 this.status_text = format!("已连接但抓取页面快照失败: {e}");
                             }
                         }
@@ -437,8 +477,15 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn refresh_snapshot(&mut self, reason: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
+    pub fn refresh_snapshot(
+        &mut self,
+        reason: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         if self.busy {
             // Queue latest page-change reason instead of dropping it while a fetch is in flight
             self.pending_refresh_reason = Some(reason.unwrap_or_else(|| "pending_sync".into()));
@@ -471,11 +518,11 @@ impl InspectorApp {
                         this.status_text = format!("刷新快照失败: {e}");
                     }
                 }
-                if let Some(next_reason) = this.pending_refresh_reason.take() {
-                    if this.auto_refresh {
-                        this.refresh_snapshot(Some(next_reason), window, cx);
-                        return;
-                    }
+                if let Some(next_reason) = this.pending_refresh_reason.take()
+                    && this.auto_refresh
+                {
+                    this.refresh_snapshot(Some(next_reason), window, cx);
+                    return;
                 }
                 cx.notify();
             });
@@ -483,7 +530,13 @@ impl InspectorApp {
         .detach();
     }
 
-    fn apply_snapshot(&mut self, snap: Snapshot, png: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_snapshot(
+        &mut self,
+        snap: Snapshot,
+        png: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prev_windows = self.snapshot.as_ref().map(|s| s.windows.len()).unwrap_or(0);
         if !png.is_empty() {
             self.screenshot_image = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)));
@@ -566,9 +619,18 @@ impl InspectorApp {
         }
     }
 
-    pub fn commit_property_editor(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node_id) = self.selected_node_id else { return };
-        let Some(entry) = self.prop_editors.get(key) else { return };
+    pub fn commit_property_editor(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(node_id) = self.selected_node_id else {
+            return;
+        };
+        let Some(entry) = self.prop_editors.get(key) else {
+            return;
+        };
         let raw_text = entry.input.read(cx).value().trim().to_string();
         let parsed = match parse_value_like(&entry.value_template, &raw_text) {
             Ok(v) => v,
@@ -588,7 +650,9 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(node_id) = self.selected_node_id else { return };
+        let Some(node_id) = self.selected_node_id else {
+            return;
+        };
         let next_val = match &prop.value {
             PropertyValue::Int(v) => PropertyValue::Int(*v + delta.round() as i64),
             PropertyValue::Float(v) => PropertyValue::Float(((*v + delta) * 100.0).round() / 100.0),
@@ -596,7 +660,9 @@ impl InspectorApp {
         };
         if let Some(entry) = self.prop_editors.get(&prop.key) {
             let txt = next_val.display_text();
-            entry.input.update(cx, |inp, cx| inp.set_value(txt, window, cx));
+            entry
+                .input
+                .update(cx, |inp, cx| inp.set_value(txt, window, cx));
         }
         self.apply_property_edit(node_id, prop.key.clone(), next_val, window, cx);
     }
@@ -609,7 +675,9 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else { return };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         let key_display = key.clone();
         let val_display = value.display_text();
         self.status_text = format!("正在热重载 {key_display} = {val_display} ...");
@@ -629,7 +697,8 @@ impl InspectorApp {
                     Ok((snap, png)) => {
                         this.dirty_edits = true;
                         this.apply_snapshot(snap, png, window, cx);
-                        this.status_text = format!("热重载已生效（仅内存）: {key_display} = {val_display}");
+                        this.status_text =
+                            format!("热重载已生效（仅内存）: {key_display} = {val_display}");
                     }
                     Err(e) => {
                         this.status_text = format!("热改失败 ({key_display}): {e}");
@@ -642,8 +711,12 @@ impl InspectorApp {
     }
 
     pub fn reset_selected_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
-        let Some(node_id) = self.selected_node_id else { return };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(node_id) = self.selected_node_id else {
+            return;
+        };
         let task = cx.background_executor().spawn(async move {
             let n = session.reset_node(node_id)?;
             std::thread::sleep(Duration::from_millis(60));
@@ -668,7 +741,9 @@ impl InspectorApp {
     }
 
     pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         let task = cx.background_executor().spawn(async move {
             let n = session.reset_all()?;
             std::thread::sleep(Duration::from_millis(60));
@@ -745,10 +820,10 @@ impl InspectorApp {
         let snap = self.snapshot.as_ref()?;
         // Prefer nearest enclosing Fragment; fall back to enclosing Window (Activity/Dialog/PopupWindow)
         for anc_id in std::iter::once(id).chain(snap.ancestor_ids(id)) {
-            if let Some(n) = snap.find_node(anc_id) {
-                if let Some(frag) = &n.fragment_name {
-                    return Some(("Fragment".into(), frag.clone()));
-                }
+            if let Some(n) = snap.find_node(anc_id)
+                && let Some(frag) = &n.fragment_name
+            {
+                return Some(("Fragment".into(), frag.clone()));
             }
         }
         snap.windows
@@ -796,7 +871,9 @@ impl InspectorApp {
     }
 
     pub fn jump_to_code(&mut self, cx: &mut Context<Self>) {
-        let Some(node) = self.selected_node().cloned() else { return };
+        let Some(node) = self.selected_node().cloned() else {
+            return;
+        };
         let Some(root) = self.resolve_project_root(cx) else {
             self.status_text = "请先在顶部输入并关联当前 App 的本地 Android 源码目录".into();
             cx.notify();
@@ -822,7 +899,9 @@ impl InspectorApp {
     }
 
     pub fn jump_to_class_definition(&mut self, cx: &mut Context<Self>) {
-        let Some(node) = self.selected_node().cloned() else { return };
+        let Some(node) = self.selected_node().cloned() else {
+            return;
+        };
         let Some(root) = self.resolve_project_root(cx) else {
             self.status_text = "请先在顶部输入并关联当前 App 的本地 Android 源码目录".into();
             cx.notify();
@@ -895,15 +974,17 @@ impl InspectorApp {
 
     /// Lightweight timer draining push events (`PageChanged`) from the attached Android agent.
     fn start_event_pump(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(220))
-                .await;
-            let alive = this.update_in(cx, |this, window, cx| {
-                let mut latest_change: Option<String> = None;
-                let mut disconnected: Option<String> = None;
-                if let Some(rx_arc) = &this.event_rx {
-                    if let Ok(rx) = rx_arc.lock() {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    let mut latest_change: Option<String> = None;
+                    let mut disconnected: Option<String> = None;
+                    if let Some(rx_arc) = &this.event_rx
+                        && let Ok(rx) = rx_arc.lock()
+                    {
                         while let Ok(ev) = rx.try_recv() {
                             match ev {
                                 SessionEvent::PageChanged { reason } => {
@@ -915,49 +996,51 @@ impl InspectorApp {
                             }
                         }
                     }
-                }
-                if let Some(reason) = disconnected {
-                    this.event_rx = None;
-                    this.session = None;
-                    this.connection_mode = None;
-                    this.push_adb_log(
-                        LogLevel::Error,
-                        "Session",
-                        format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
-                    );
-                    this.status_text = format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈");
-                    cx.notify();
-                } else if let Some(reason) = latest_change {
-                    if this.auto_refresh {
+                    if let Some(reason) = disconnected {
+                        this.event_rx = None;
+                        this.session = None;
+                        this.connection_mode = None;
+                        this.push_adb_log(
+                            LogLevel::Error,
+                            "Session",
+                            format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
+                        );
+                        this.status_text =
+                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈");
+                        cx.notify();
+                    } else if let Some(reason) = latest_change
+                        && this.auto_refresh
+                    {
                         this.refresh_snapshot(Some(reason), window, cx);
                     }
-                }
 
-                // Drain real-time logcat errors/crashes
-                let mut incoming_logs = Vec::new();
-                if let Some(lrx_arc) = &this.logcat_rx {
-                    if let Ok(lrx) = lrx_arc.lock() {
+                    // Drain real-time logcat errors/crashes
+                    let mut incoming_logs = Vec::new();
+                    if let Some(lrx_arc) = &this.logcat_rx
+                        && let Ok(lrx) = lrx_arc.lock()
+                    {
                         while let Ok(entry) = lrx.try_recv() {
                             incoming_logs.push(entry);
                         }
                     }
-                }
-                if !incoming_logs.is_empty() {
-                    let mut saw_fatal = false;
-                    for entry in incoming_logs {
-                        if entry.level == LogLevel::Error {
-                            saw_fatal = true;
+                    if !incoming_logs.is_empty() {
+                        let mut saw_fatal = false;
+                        for entry in incoming_logs {
+                            if entry.level == LogLevel::Error {
+                                saw_fatal = true;
+                            }
+                            this.push_adb_log(entry.level, &entry.source, entry.message);
                         }
-                        this.push_adb_log(entry.level, &entry.source, entry.message);
+                        if saw_fatal && !this.show_log_panel {
+                            this.status_text =
+                                "检测到手机端错误/崩溃日志，点击右下角「ADB/崩溃日志」查看".into();
+                        }
+                        cx.notify();
                     }
-                    if saw_fatal && !this.show_log_panel {
-                        this.status_text = "检测到手机端错误/崩溃日志，点击右下角「ADB/崩溃日志」查看".into();
-                    }
-                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
                 }
-            });
-            if alive.is_err() {
-                break;
             }
         })
         .detach();
@@ -972,15 +1055,15 @@ fn collect_fragment_badges(
     if !node.visible {
         return;
     }
-    if let Some(frag) = &node.fragment_name {
-        if seen.insert(("Fragment", frag.clone())) {
-            let short_name = frag.rsplit('.').next().unwrap_or(frag).to_string();
-            out.push(PageBadge {
-                kind: "Fragment",
-                fqcn: frag.clone(),
-                short_name,
-            });
-        }
+    if let Some(frag) = &node.fragment_name
+        && seen.insert(("Fragment", frag.clone()))
+    {
+        let short_name = frag.rsplit('.').next().unwrap_or(frag).to_string();
+        out.push(PageBadge {
+            kind: "Fragment",
+            fqcn: frag.clone(),
+            short_name,
+        });
     }
     for c in &node.children {
         collect_fragment_badges(c, seen, out);
@@ -1005,34 +1088,15 @@ fn parse_value_like(template: &PropertyValue, raw: &str) -> Result<PropertyValue
         PropertyValue::Color(_) => {
             let hex = raw.trim().trim_start_matches('#');
             if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                Ok(PropertyValue::Color(format!("#{}", hex.to_ascii_uppercase())))
+                Ok(PropertyValue::Color(format!(
+                    "#{}",
+                    hex.to_ascii_uppercase()
+                )))
             } else {
                 Err("需要 #RRGGBB 或 #AARRGGBB".to_string())
             }
         }
         PropertyValue::String(_) => Ok(PropertyValue::String(raw.to_string())),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_color_and_numeric_edits() {
-        assert_eq!(
-            parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "#1a2b3c").unwrap(),
-            PropertyValue::Color("#1A2B3C".into())
-        );
-        assert!(parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "not-a-color").is_err());
-        assert_eq!(
-            parse_value_like(&PropertyValue::Float(1.0), "14.5").unwrap(),
-            PropertyValue::Float(14.5)
-        );
-        assert_eq!(
-            parse_value_like(&PropertyValue::Int(0), "24").unwrap(),
-            PropertyValue::Int(24)
-        );
     }
 }
 
@@ -1082,7 +1146,10 @@ impl Render for InspectorApp {
             .text_color(rgb(0xf1f5f9))
             .text_sm()
             .child(body)
-            .children(self.show_log_panel.then(|| views::log_panel::render_drawer(self, cx)))
+            .children(
+                self.show_log_panel
+                    .then(|| views::log_panel::render_drawer(self, cx)),
+            )
             .child(
                 div()
                     .h(px(30.0))
@@ -1126,5 +1193,29 @@ impl Render for InspectorApp {
                             ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_color_and_numeric_edits() {
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "#1a2b3c").unwrap(),
+            PropertyValue::Color("#1A2B3C".into())
+        );
+        assert!(
+            parse_value_like(&PropertyValue::Color("#FFFFFFFF".into()), "not-a-color").is_err()
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Float(1.0), "14.5").unwrap(),
+            PropertyValue::Float(14.5)
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Int(0), "24").unwrap(),
+            PropertyValue::Int(24)
+        );
     }
 }

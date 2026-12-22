@@ -1,0 +1,33 @@
+name: 自动化 E2E 缺陷
+description: 记录自动化 E2E 回归（live_e2e / full_e2e / 桌面 UI E2E）发现的失败项
+labels: ["bug", "e2e"]
+body:
+  - type: input
+    id: suite
+    attributes:
+      label: 失败的 E2E 用例或步骤
+      placeholder: "例如：full_e2e [11/14] MultiWindow&AutoPush 或桌面 UI 点击拾取"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现命令与目标环境
+      placeholder: |
+        - 命令：cargo run -p inspector-app --example ...
+        - 设备型号 / Android 版本 / ABI：
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 实际输出与错误证据
+      description: 粘贴失败断言、logcat 堆栈或截图观察结果
+    validations:
+      required: true
+  - type: textarea
+    id: expectation
+    attributes:
+      label: 预期结果
+    validations:
+      required: true

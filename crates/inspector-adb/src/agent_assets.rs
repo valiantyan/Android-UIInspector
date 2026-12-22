@@ -1,6 +1,7 @@
 pub const AGENT_DEX: &[u8] = include_bytes!("../../../assets/agent/aui_agent.dex");
 pub const LOADER_ARM64: &[u8] = include_bytes!("../../../assets/agent/libaui_loader_arm64-v8a.so");
-pub const LOADER_ARMV7: &[u8] = include_bytes!("../../../assets/agent/libaui_loader_armeabi-v7a.so");
+pub const LOADER_ARMV7: &[u8] =
+    include_bytes!("../../../assets/agent/libaui_loader_armeabi-v7a.so");
 pub const LOADER_X86_64: &[u8] = include_bytes!("../../../assets/agent/libaui_loader_x86_64.so");
 
 pub fn loader_for_abi(abi: &str) -> Option<(&'static str, &'static [u8])> {

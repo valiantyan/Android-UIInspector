@@ -5,18 +5,18 @@ use gpui::{
 };
 use inspector_adb::ConnectionMode;
 
-pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<InspectorApp>) -> impl IntoElement {
+pub fn render(
+    app: &InspectorApp,
+    _window: &mut Window,
+    cx: &mut Context<InspectorApp>,
+) -> impl IntoElement {
     let mode_badge = match &app.connection_mode {
-        Some(ConnectionMode::AgentAttached) => (
-            "● 探针已挂载 · 切页自动刷新",
-            rgb(0x14532d),
-            rgb(0x86efac),
-        ),
-        Some(ConnectionMode::ReadOnlyFallback { .. }) => (
-            "● 只读降级模式",
-            rgb(0x78350f),
-            rgb(0xfde68a),
-        ),
+        Some(ConnectionMode::AgentAttached) => {
+            ("● 探针已挂载 · 切页自动刷新", rgb(0x14532d), rgb(0x86efac))
+        }
+        Some(ConnectionMode::ReadOnlyFallback { .. }) => {
+            ("● 只读降级模式", rgb(0x78350f), rgb(0xfde68a))
+        }
         None => ("○ 未连接", rgb(0x1e293b), rgb(0x94a3b8)),
     };
 
@@ -24,7 +24,11 @@ pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<Inspect
         .selected_process_idx
         .and_then(|i| app.processes.get(i))
         .map(|p| format!("{} (PID {})", p.package_name, p.pid))
-        .or_else(|| app.snapshot.as_ref().map(|s| format!("{} (PID {})", s.package_name, s.pid)))
+        .or_else(|| {
+            app.snapshot
+                .as_ref()
+                .map(|s| format!("{} (PID {})", s.package_name, s.pid))
+        })
         .unwrap_or_else(|| "未选择应用".into());
 
     let device_label = app

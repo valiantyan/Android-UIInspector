@@ -1,0 +1,35 @@
+name: Bug 报告
+description: 报告功能异常、闪退、探针挂载或热重载缺陷
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰描述触发的问题现象与影响范围
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 连接设备 / 目标 Debug App：
+        2. 执行操作：
+        3. 观察到异常：
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: 运行环境与排查证据
+      placeholder: |
+        - 桌面系统 / Rust 版本：
+        - Android 设备型号 / API 级别 / ABI：
+        - 关键日志或截图证据：
