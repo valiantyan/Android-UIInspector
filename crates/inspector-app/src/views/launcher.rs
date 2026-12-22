@@ -1,4 +1,4 @@
-use crate::state::InspectorApp;
+use crate::state::{BusyOp, InspectorApp};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
@@ -9,8 +9,12 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
-    let can_start =
-        !app.busy && app.selected_device_idx.is_some() && app.selected_process_idx.is_some();
+    let can_start = !app.is_busy()
+        && app
+            .selected_device_idx
+            .and_then(|i| app.devices.get(i))
+            .is_some_and(|d| d.is_online())
+        && app.selected_process_idx.is_some();
 
     let device_section = div()
         .flex()
@@ -40,14 +44,21 @@ pub fn render(
                         .hover(|s| s.border_color(rgb(0x38bdf8)))
                         .cursor_pointer()
                         .text_xs()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.refresh_devices(window, cx)),
-                        )
-                        .child(if app.busy {
-                            "扫描中..."
-                        } else {
-                            "重新扫描设备与 App"
-                        }),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.is_busy() {
+                                this.refresh_devices(window, cx);
+                            }
+                        }))
+                        .child(
+                            if matches!(
+                                app.busy_op,
+                                BusyOp::ScanningDevices | BusyOp::ScanningProcesses
+                            ) {
+                                "扫描中..."
+                            } else {
+                                "重新扫描设备与 App"
+                            },
+                        ),
                 ),
         )
         .child(if app.devices.is_empty() {
@@ -384,10 +395,10 @@ pub fn render(
                 this.start_debugging(window, cx);
             }
         }))
-        .child(if app.busy {
-            "正在自动挂载探针并拉取首屏..."
-        } else {
-            "开始调试 ↗"
+        .child(match app.busy_op {
+            BusyOp::Connecting => "正在自动挂载探针并拉取首屏...",
+            BusyOp::ScanningDevices | BusyOp::ScanningProcesses => "正在扫描设备与进程...",
+            _ => "开始调试 ↗",
         });
 
     div()

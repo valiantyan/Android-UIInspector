@@ -1,3 +1,4 @@
+use super::session::decode_screenshot_image;
 use super::{InspectorApp, PropertyEditorEntry};
 use gpui::{AppContext as _, Context, Window};
 use gpui_component::input::{InputEvent, InputState};
@@ -99,27 +100,37 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
+            self.status_text = "目标进程已断开，无法热改属性".into();
+            cx.notify();
             return;
         };
+        let epoch = self.session_gen;
         let key_display = key.clone();
         let val_display = value.display_text();
         self.status_text = format!("正在热重载 {key_display} = {val_display} ...");
         cx.notify();
 
+        let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
             let _ = session.set_property(node_id, &key, value)?;
             // Wait briefly for Android layout/draw pass before grabbing fresh synchronized frame
             std::thread::sleep(Duration::from_millis(60));
-            session.fetch_snapshot()
+            let (snap, png) = session.fetch_snapshot()?;
+            let decoded = decode_screenshot_image(png, svg_renderer);
+            Ok::<_, std::io::Error>((snap, decoded))
         });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.session_gen != epoch {
+                    return;
+                }
                 match res {
-                    Ok((snap, png)) => {
-                        this.dirty_edits = true;
-                        this.apply_snapshot(snap, png, window, cx);
+                    Ok((snap, decoded)) => {
+                        this.dirty_nodes.insert(node_id);
+                        this.dirty_edits = !this.dirty_nodes.is_empty();
+                        this.apply_snapshot(snap, decoded, window, cx);
                         this.status_text =
                             format!("热重载已生效（仅内存）: {key_display} = {val_display}");
                     }
@@ -133,29 +144,57 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn reset_selected_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_reset_task(
+        &mut self,
+        target_node: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
-        let Some(node_id) = self.selected_node_id else {
-            return;
-        };
+        let epoch = self.session_gen;
+        let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
-            let n = session.reset_node(node_id)?;
+            let n = match target_node {
+                Some(node_id) => session.reset_node(node_id)?,
+                None => session.reset_all()?,
+            };
             std::thread::sleep(Duration::from_millis(60));
-            let snap = session.fetch_snapshot()?;
-            Ok::<_, std::io::Error>((n, snap))
+            let (snap, png) = session.fetch_snapshot()?;
+            let decoded = decode_screenshot_image(png, svg_renderer);
+            Ok::<_, std::io::Error>((n, snap, decoded))
         });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.session_gen != epoch {
+                    return;
+                }
                 match res {
-                    Ok((n, (snap, png))) => {
-                        this.apply_snapshot(snap, png, window, cx);
-                        this.status_text = format!("已还原当前节点 {n} 项热修改属性");
+                    Ok((n, snap, decoded)) => {
+                        match target_node {
+                            Some(node_id) => {
+                                this.dirty_nodes.remove(&node_id);
+                                this.dirty_edits = !this.dirty_nodes.is_empty();
+                                this.status_text = format!("已还原当前节点 {n} 项热修改属性");
+                            }
+                            None => {
+                                this.dirty_nodes.clear();
+                                this.dirty_edits = false;
+                                this.status_text = format!("已还原全部 {n} 项热修改属性");
+                            }
+                        }
+                        this.apply_snapshot(snap, decoded, window, cx);
                     }
-                    Err(e) => this.status_text = format!("还原失败: {e}"),
+                    Err(e) => {
+                        this.status_text = if target_node.is_some() {
+                            format!("还原失败: {e}")
+                        } else {
+                            format!("还原全部失败: {e}")
+                        };
+                    }
                 }
                 cx.notify();
             });
@@ -163,32 +202,15 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+    pub fn reset_selected_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node_id) = self.selected_node_id else {
             return;
         };
-        let task = cx.background_executor().spawn(async move {
-            let n = session.reset_all()?;
-            std::thread::sleep(Duration::from_millis(60));
-            let snap = session.fetch_snapshot()?;
-            Ok::<_, std::io::Error>((n, snap))
-        });
+        self.run_reset_task(Some(node_id), window, cx);
+    }
 
-        cx.spawn_in(window, async move |this, cx| {
-            let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match res {
-                    Ok((n, (snap, png))) => {
-                        this.dirty_edits = false;
-                        this.apply_snapshot(snap, png, window, cx);
-                        this.status_text = format!("已还原全部 {n} 项热修改属性");
-                    }
-                    Err(e) => this.status_text = format!("还原全部失败: {e}"),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_reset_task(None, window, cx);
     }
 }
 

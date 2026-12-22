@@ -36,6 +36,7 @@ public final class PageChangeObserver {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean installed = new AtomicBoolean(false);
+    private final AtomicBoolean polling = new AtomicBoolean(false);
     private final AtomicReference<Listener> activeListener = new AtomicReference<>(null);
     private long lastUiSignature = 0L;
     private String pendingReason = "ui_updated";
@@ -43,6 +44,9 @@ public final class PageChangeObserver {
     private final Runnable notifyTask = () -> {
         Listener l = activeListener.get();
         if (l != null) {
+            try {
+                lastUiSignature = computeUiSignature();
+            } catch (Throwable ignored) {}
             l.onPageChanged(pendingReason);
         }
     };
@@ -50,7 +54,9 @@ public final class PageChangeObserver {
     private final Runnable settleTask = () -> {
         Listener l = activeListener.get();
         if (l != null) {
-            lastUiSignature = computeUiSignature();
+            try {
+                lastUiSignature = computeUiSignature();
+            } catch (Throwable ignored) {}
             l.onPageChanged(pendingReason + ":settled");
         }
     };
@@ -58,16 +64,22 @@ public final class PageChangeObserver {
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
-            if (activeListener.get() != null) {
-                try {
-                    long sig = computeUiSignature();
-                    if (sig != lastUiSignature) {
-                        lastUiSignature = sig;
-                        scheduleNotify("ui_hierarchy_changed", true);
-                    }
-                } catch (Throwable ignored) {}
+            if (activeListener.get() == null) {
+                polling.set(false);
+                return;
             }
-            mainHandler.postDelayed(this, POLL_MS);
+            try {
+                long sig = computeUiSignature();
+                if (sig != lastUiSignature) {
+                    lastUiSignature = sig;
+                    scheduleNotify("ui_hierarchy_changed", true);
+                }
+            } catch (Throwable ignored) {}
+            if (activeListener.get() != null) {
+                mainHandler.postDelayed(this, POLL_MS);
+            } else {
+                polling.set(false);
+            }
         }
     };
 
@@ -76,22 +88,39 @@ public final class PageChangeObserver {
         if (listener != null) {
             if (installed.compareAndSet(false, true)) {
                 installCallbacks();
-            } else {
-                mainHandler.post(() -> lastUiSignature = computeUiSignature());
             }
+            startPolling();
         }
     }
 
-    /** Clears listener only if it still matches `expected`, preventing stale client teardown races. */
+    /** Clears listener only if it still matches `expected`, stopping background main-thread polling when idle. */
     public void clearListener(Listener expected) {
-        activeListener.compareAndSet(expected, null);
+        if (activeListener.compareAndSet(expected, null)) {
+            polling.set(false);
+            mainHandler.removeCallbacks(pollTask);
+            mainHandler.removeCallbacks(notifyTask);
+            mainHandler.removeCallbacks(settleTask);
+        }
     }
 
-    /** Resyncs baseline signature after a desktop-initiated property edit to avoid self-echo refresh. */
+    /** Resyncs baseline signature after a desktop-initiated property edit/reset to avoid self-echo refresh. */
     public void syncSignatureNow() {
         try {
             lastUiSignature = computeUiSignature();
         } catch (Throwable ignored) {}
+    }
+
+    private void startPolling() {
+        mainHandler.post(() -> {
+            if (activeListener.get() == null) return;
+            try {
+                lastUiSignature = computeUiSignature();
+            } catch (Throwable ignored) {}
+            if (polling.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(pollTask);
+                mainHandler.postDelayed(pollTask, POLL_MS);
+            }
+        });
     }
 
     private void installCallbacks() {
@@ -101,22 +130,24 @@ public final class PageChangeObserver {
                 @Override public void onActivityCreated(Activity a, Bundle b) {}
                 @Override public void onActivityStarted(Activity a) {}
                 @Override public void onActivityResumed(Activity a) {
-                    scheduleNotify("activity_resumed:" + a.getClass().getSimpleName(), true);
+                    if (activeListener.get() != null) {
+                        scheduleNotify("activity_resumed:" + a.getClass().getSimpleName(), true);
+                    }
                 }
                 @Override public void onActivityPaused(Activity a) {}
                 @Override public void onActivityStopped(Activity a) {
-                    scheduleNotify("activity_stopped:" + a.getClass().getSimpleName(), false);
+                    if (activeListener.get() != null) {
+                        scheduleNotify("activity_stopped:" + a.getClass().getSimpleName(), false);
+                    }
                 }
                 @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
                 @Override public void onActivityDestroyed(Activity a) {
-                    scheduleNotify("activity_destroyed:" + a.getClass().getSimpleName(), false);
+                    if (activeListener.get() != null) {
+                        scheduleNotify("activity_destroyed:" + a.getClass().getSimpleName(), false);
+                    }
                 }
             });
         }
-        mainHandler.post(() -> {
-            lastUiSignature = computeUiSignature();
-            mainHandler.postDelayed(pollTask, POLL_MS);
-        });
     }
 
     private void scheduleNotify(String reason, boolean scheduleSettle) {
@@ -133,17 +164,16 @@ public final class PageChangeObserver {
     private static long computeUiSignature() {
         long h = 1469598103934665603L;
         int[] budget = new int[]{MAX_VISIBLE_NODES};
-        List<View> roots = WindowCollector.getGlobalWindowViews();
-        h = mix(h, roots.size());
+        List<View> roots = WindowCollector.getVisibleWindowViews();
+        h = ViewInspector.mix(h, roots.size());
         for (View root : roots) {
-            if (root == null) continue;
             h = hashVisibleViewTree(root, h, 0, budget);
         }
-        // Include active Fragments across all live Activities so Fragment swaps always trigger refresh
+        // Include active Fragments across live Activities so Fragment swaps always trigger refresh
         Map<View, Activity> activities = WindowCollector.buildDecorToActivityMap();
-        h = mix(h, activities.size());
+        h = ViewInspector.mix(h, activities.size());
         for (Activity act : activities.values()) {
-            h = mix(h, System.identityHashCode(act));
+            h = ViewInspector.mix(h, System.identityHashCode(act));
             Object sfm = ComposeInspector.invokeZeroArg(act, "getSupportFragmentManager");
             if (sfm != null) {
                 h = hashFragments(sfm, h, 0);
@@ -157,22 +187,22 @@ public final class PageChangeObserver {
         budget[0]--;
 
         int vis = v.getVisibility();
-        h = mix(h, System.identityHashCode(v));
-        h = mix(h, vis);
+        h = ViewInspector.mix(h, System.identityHashCode(v));
+        h = ViewInspector.mix(h, vis);
         // Skip GONE/INVISIBLE subtrees (e.g., off-screen tabs) while still noticing visibility flips
         if (vis != View.VISIBLE) {
             return h;
         }
 
-        h = mix(h, v.getLeft());
-        h = mix(h, v.getTop());
-        h = mix(h, v.getWidth());
-        h = mix(h, v.getHeight());
-        h = mix(h, v.getScrollX());
-        h = mix(h, v.getScrollY());
-        h = mix(h, Math.round(v.getTranslationX()));
-        h = mix(h, Math.round(v.getTranslationY()));
-        h = mix(h, Math.round(v.getAlpha() * 100f));
+        h = ViewInspector.mix(h, v.getLeft());
+        h = ViewInspector.mix(h, v.getTop());
+        h = ViewInspector.mix(h, v.getWidth());
+        h = ViewInspector.mix(h, v.getHeight());
+        h = ViewInspector.mix(h, v.getScrollX());
+        h = ViewInspector.mix(h, v.getScrollY());
+        h = ViewInspector.mix(h, Math.round(v.getTranslationX()));
+        h = ViewInspector.mix(h, Math.round(v.getTranslationY()));
+        h = ViewInspector.mix(h, Math.round(v.getAlpha() * 100f));
 
         int flags = (v.isSelected() ? 1 : 0)
                 | (v.isEnabled() ? 2 : 0)
@@ -181,26 +211,26 @@ public final class PageChangeObserver {
         if (v instanceof CompoundButton && ((CompoundButton) v).isChecked()) {
             flags |= 16;
         }
-        h = mix(h, flags);
+        h = ViewInspector.mix(h, flags);
 
         Drawable bg = v.getBackground();
         if (bg != null) {
-            h = mix(h, System.identityHashCode(bg.getCurrent()));
+            h = ViewInspector.mix(h, System.identityHashCode(bg.getCurrent()));
         }
         if (v instanceof ImageView) {
             Drawable d = ((ImageView) v).getDrawable();
             if (d != null) {
-                h = mix(h, System.identityHashCode(d.getCurrent()));
+                h = ViewInspector.mix(h, System.identityHashCode(d.getCurrent()));
             }
         }
         if (v instanceof TextView) {
             CharSequence text = ((TextView) v).getText();
             if (text != null) {
                 int len = text.length();
-                h = mix(h, len);
+                h = ViewInspector.mix(h, len);
                 int sample = Math.min(len, MAX_TEXT_SAMPLE_LEN);
                 for (int i = 0; i < sample; i++) {
-                    h = mix(h, text.charAt(i));
+                    h = ViewInspector.mix(h, text.charAt(i));
                 }
             }
         }
@@ -212,7 +242,7 @@ public final class PageChangeObserver {
         if (depth < MAX_VIEW_DEPTH && v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             int count = vg.getChildCount();
-            h = mix(h, count);
+            h = ViewInspector.mix(h, count);
             for (int i = 0; i < count; i++) {
                 if (budget[0] <= 0) break;
                 View child = vg.getChildAt(i);
@@ -229,26 +259,21 @@ public final class PageChangeObserver {
         Object frags = ComposeInspector.invokeZeroArg(fm, "getFragments");
         if (!(frags instanceof List)) return h;
         List<?> list = (List<?>) frags;
-        h = mix(h, list.size());
+        h = ViewInspector.mix(h, list.size());
         for (Object frag : list) {
             if (frag == null) continue;
-            h = mix(h, System.identityHashCode(frag));
+            h = ViewInspector.mix(h, System.identityHashCode(frag));
             Object hid = ComposeInspector.invokeZeroArg(frag, "isHidden");
-            if (hid instanceof Boolean) h = mix(h, ((Boolean) hid) ? 4 : 0);
+            if (hid instanceof Boolean) h = ViewInspector.mix(h, ((Boolean) hid) ? 4 : 0);
             Object vis = ComposeInspector.invokeZeroArg(frag, "isVisible");
-            if (vis instanceof Boolean) h = mix(h, ((Boolean) vis) ? 1 : 0);
+            if (vis instanceof Boolean) h = ViewInspector.mix(h, ((Boolean) vis) ? 1 : 0);
             Object res = ComposeInspector.invokeZeroArg(frag, "isResumed");
-            if (res instanceof Boolean) h = mix(h, ((Boolean) res) ? 2 : 0);
+            if (res instanceof Boolean) h = ViewInspector.mix(h, ((Boolean) res) ? 2 : 0);
             Object childFm = ComposeInspector.invokeZeroArg(frag, "getChildFragmentManager");
             if (childFm != null && childFm != fm) {
                 h = hashFragments(childFm, h, depth + 1);
             }
         }
         return h;
-    }
-
-    private static long mix(long h, long v) {
-        h ^= v;
-        return h * 1099511628211L;
     }
 }

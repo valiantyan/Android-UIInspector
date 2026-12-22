@@ -1,7 +1,6 @@
 package dev.aui.agent;
 
 import android.app.Activity;
-import android.app.Application;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -67,31 +66,32 @@ public final class ScreenCapturer {
         }
     }
 
-    /** Must be called on the main thread alongside WindowCollector.collectSnapshot(). */
-    public static CapturePlan preparePlanOnMainThread() {
-        Application app = NodeRegistry.currentApplication();
-        List<View> roots = WindowCollector.getGlobalWindowViews();
-        int[] realSize = WindowCollector.getRealScreenSize(app, roots);
-        int screenW = realSize[0];
-        int screenH = realSize[1];
+    /** Must be called on the main thread using the same WindowContext as WindowCollector.collectSnapshot(). */
+    public static CapturePlan preparePlanOnMainThread(WindowCollector.WindowContext ctx) {
+        int screenW = ctx.realSize[0];
+        int screenH = ctx.realSize[1];
 
-        // Downscale slightly if > 1080px wide to keep transfer snappy while preserving aspect ratio
-        float scale = screenW > 1080 ? (1080f / screenW) : 1f;
+        // Cap short edge at 1080px and long edge at 1920px so landscape / foldable screens stay sharp
+        int shortEdge = Math.min(screenW, screenH);
+        int longEdge = Math.max(screenW, screenH);
+        float scale = 1f;
+        if (shortEdge > 1080) {
+            scale = Math.min(scale, 1080f / shortEdge);
+        }
+        if (longEdge > 1920) {
+            scale = Math.min(scale, 1920f / longEdge);
+        }
         int outW = Math.max(1, Math.round(screenW * scale));
         int outH = Math.max(1, Math.round(screenH * scale));
 
-        Map<View, Activity> decorToActivity = WindowCollector.buildDecorToActivityMap();
         List<WindowTarget> targets = new ArrayList<>();
         int[] loc = new int[2];
-        for (View root : roots) {
-            if (root == null
-                    || root.getVisibility() != View.VISIBLE
-                    || root.getWidth() <= 0
-                    || root.getHeight() <= 0) {
+        for (View root : ctx.roots) {
+            if (!WindowCollector.isVisibleWindowRoot(root)) {
                 continue;
             }
             root.getLocationOnScreen(loc);
-            Window win = resolveWindow(root, decorToActivity);
+            Window win = resolveWindow(root, ctx.decorToActivity, ctx.dialogDecorToWindow);
             Surface surface = (win == null) ? resolveSurface(root) : null;
             targets.add(new WindowTarget(root, win, surface, loc[0], loc[1], root.getWidth(), root.getHeight()));
         }
@@ -135,6 +135,7 @@ public final class ScreenCapturer {
         Bitmap bmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
         CountDownLatch latch = new CountDownLatch(1);
         AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+        boolean completed = false;
         try {
             Handler handler = getPixelCopyHandler();
             PixelCopy.OnPixelCopyFinishedListener listener = result -> {
@@ -146,12 +147,17 @@ public final class ScreenCapturer {
             } else {
                 PixelCopy.request(target.surface, bmp, listener, handler);
             }
-            if (latch.await(PIXEL_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    && copyResult.get() == PixelCopy.SUCCESS) {
+            completed = latch.await(PIXEL_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            if (completed && copyResult.get() == PixelCopy.SUCCESS) {
                 return bmp;
             }
-        } catch (Throwable ignored) {}
-        bmp.recycle();
+        } catch (Throwable ignored) {
+            completed = true;
+        }
+        // Never recycle a Bitmap while an async PixelCopy may still be writing to it after timeout
+        if (completed) {
+            bmp.recycle();
+        }
         return null;
     }
 
@@ -172,10 +178,18 @@ public final class ScreenCapturer {
         } catch (Throwable ignored) {}
     }
 
-    private static Window resolveWindow(View root, Map<View, Activity> decorToActivity) {
+    private static Window resolveWindow(
+            View root,
+            Map<View, Activity> decorToActivity,
+            Map<View, Window> dialogDecorToWindow
+    ) {
         Activity act = decorToActivity.get(root);
         if (act != null && act.getWindow() != null) {
             return act.getWindow();
+        }
+        Window dialogWin = dialogDecorToWindow.get(root);
+        if (dialogWin != null) {
+            return dialogWin;
         }
         Object win = ComposeInspector.readField(root, "mWindow");
         if (win instanceof Window) {

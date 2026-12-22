@@ -1,8 +1,11 @@
+use crate::discovery::adb_binary;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+
+const LOGCAT_CHANNEL_CAP: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLevel {
@@ -27,11 +30,11 @@ pub struct LogcatWatcher {
 
 impl LogcatWatcher {
     pub fn start(serial: &str) -> (Self, mpsc::Receiver<AdbLogEntry>) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LOGCAT_CHANNEL_CAP);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
 
-        let child = Command::new("adb")
+        let child = Command::new(adb_binary())
             .args([
                 "-s",
                 serial,
@@ -49,13 +52,13 @@ impl LogcatWatcher {
                 "*:S",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn();
 
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(AdbLogEntry {
+                let _ = tx.try_send(AdbLogEntry {
                     level: LogLevel::Error,
                     source: "ADB Logcat".into(),
                     message: format!("无法启动 logcat 监听: {e}"),
@@ -77,15 +80,16 @@ impl LogcatWatcher {
                         continue;
                     }
                     let level = classify_log_line(trimmed);
-                    if tx
-                        .send(AdbLogEntry {
-                            level,
-                            source: "logcat".into(),
-                            message: trimmed.to_string(),
-                        })
-                        .is_err()
-                    {
-                        break;
+                    match tx.try_send(AdbLogEntry {
+                        level,
+                        source: "logcat".into(),
+                        message: trimmed.to_string(),
+                    }) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            // Drop overflow bursts rather than growing memory unboundedly
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
                     }
                 }
             });
@@ -105,8 +109,11 @@ impl Drop for LogcatWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            // Reap off-thread so dropping LogcatWatcher on the GPUI main thread never blocks
+            thread::spawn(move || {
+                let _ = c.kill();
+                let _ = c.wait();
+            });
         }
     }
 }

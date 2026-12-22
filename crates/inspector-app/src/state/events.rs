@@ -1,7 +1,6 @@
 use super::InspectorApp;
 use gpui::{Context, Window};
 use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_ADB_LOGS: usize = 250;
@@ -9,29 +8,55 @@ const MAX_ADB_LOGS: usize = 250;
 impl InspectorApp {
     pub fn push_adb_log(&mut self, level: LogLevel, source: &str, message: impl Into<String>) {
         let msg = message.into();
-        if level == LogLevel::Error {
+        if level == LogLevel::Error && !self.show_log_panel {
             self.unread_error_count += 1;
         }
-        self.adb_logs.push(AdbLogEntry {
+        self.adb_logs.push_back(AdbLogEntry {
             level,
             source: source.to_string(),
             message: msg,
         });
-        if self.adb_logs.len() > MAX_ADB_LOGS {
-            let excess = self.adb_logs.len() - MAX_ADB_LOGS;
-            self.adb_logs.drain(0..excess);
+        while self.adb_logs.len() > MAX_ADB_LOGS {
+            self.adb_logs.pop_front();
         }
     }
 
-    pub(super) fn start_logcat_for(&mut self, serial: &str) {
-        let (watcher, rx) = LogcatWatcher::start(serial);
-        self._logcat_watcher = Some(watcher);
-        self.logcat_rx = Some(Arc::new(Mutex::new(rx)));
-        self.push_adb_log(
-            LogLevel::Info,
-            "ADB",
-            format!("已启动设备 {serial} 实时崩溃与探针日志监听 (logcat)"),
-        );
+    pub(super) fn stop_logcat(&mut self) {
+        self.logcat_serial = None;
+        self.logcat_watcher = None;
+        self.logcat_rx = None;
+    }
+
+    pub(super) fn start_logcat_for(&mut self, serial: &str, cx: &mut Context<Self>) {
+        if self.logcat_serial.as_deref() == Some(serial) && self.logcat_watcher.is_some() {
+            return;
+        }
+        self.logcat_serial = Some(serial.to_string());
+        self.logcat_watcher = None;
+        self.logcat_rx = None;
+
+        let serial_owned = serial.to_string();
+        let task = cx
+            .background_executor()
+            .spawn(async move { LogcatWatcher::start(&serial_owned) });
+        let expected_serial = serial.to_string();
+        cx.spawn(async move |this, cx| {
+            let (watcher, rx) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.logcat_serial.as_deref() != Some(expected_serial.as_str()) {
+                    return;
+                }
+                this.logcat_watcher = Some(watcher);
+                this.logcat_rx = Some(rx);
+                this.push_adb_log(
+                    LogLevel::Info,
+                    "ADB",
+                    format!("已启动设备 {expected_serial} 实时崩溃与探针日志监听 (logcat)"),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Lightweight timer draining push events (`PageChanged`) from the attached Android agent.
@@ -44,9 +69,7 @@ impl InspectorApp {
                 let alive = this.update_in(cx, |this, window, cx| {
                     let mut latest_change: Option<String> = None;
                     let mut disconnected: Option<String> = None;
-                    if let Some(rx_arc) = &this.event_rx
-                        && let Ok(rx) = rx_arc.lock()
-                    {
+                    if let Some(rx) = &this.event_rx {
                         while let Ok(ev) = rx.try_recv() {
                             match ev {
                                 SessionEvent::PageChanged { reason } => {
@@ -59,9 +82,12 @@ impl InspectorApp {
                         }
                     }
                     if let Some(reason) = disconnected {
+                        this.session_gen = this.session_gen.wrapping_add(1);
                         this.event_rx = None;
                         this.session = None;
-                        this.connection_mode = None;
+                        this.dirty_edits = false;
+                        this.dirty_nodes.clear();
+                        this.pending_refresh = None;
                         this.push_adb_log(
                             LogLevel::Error,
                             "Session",
@@ -76,13 +102,14 @@ impl InspectorApp {
                         this.refresh_snapshot(Some(reason), window, cx);
                     }
 
-                    // Drain real-time logcat errors/crashes
+                    // Drain bounded batch of real-time logcat entries
                     let mut incoming_logs = Vec::new();
-                    if let Some(lrx_arc) = &this.logcat_rx
-                        && let Ok(lrx) = lrx_arc.lock()
-                    {
-                        while let Ok(entry) = lrx.try_recv() {
-                            incoming_logs.push(entry);
+                    if let Some(lrx) = &this.logcat_rx {
+                        for _ in 0..128 {
+                            match lrx.try_recv() {
+                                Ok(entry) => incoming_logs.push(entry),
+                                Err(_) => break,
+                            }
                         }
                     }
                     if !incoming_logs.is_empty() {
