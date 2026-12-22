@@ -12,7 +12,7 @@ pub fn render(
 ) -> impl IntoElement {
     let mode_badge = match &app.connection_mode {
         Some(ConnectionMode::AgentAttached) => {
-            ("● 探针已挂载 · 切页自动刷新", rgb(0x14532d), rgb(0x86efac))
+            ("● 探针已挂载 · 实时自动同步", rgb(0x14532d), rgb(0x86efac))
         }
         Some(ConnectionMode::ReadOnlyFallback { .. }) => {
             ("● 只读降级模式", rgb(0x78350f), rgb(0xfde68a))
@@ -87,9 +87,9 @@ pub fn render(
         .child(action_btn(
             "btn-auto-sync",
             if app.auto_refresh {
-                "自动切页同步: 开"
+                "实时自动同步: 开"
             } else {
-                "自动切页同步: 关"
+                "实时自动同步: 关"
             },
             if app.auto_refresh {
                 rgb(0x0f766e)
