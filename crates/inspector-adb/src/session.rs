@@ -3,7 +3,7 @@ use crate::discovery::{DeviceInfo, ProcessInfo, run_adb_text_timeout, run_adb_ti
 use crate::fallback::capture_fallback_snapshot;
 use inspector_protocol::{
     AgentMessage, AgentRequest, FRAME_JSON, FRAME_PNG, PropertyValue, Snapshot, UiNode, read_frame,
-    write_json_frame,
+    read_json_frame, write_json_frame,
 };
 use std::fs;
 use std::io;
@@ -454,23 +454,15 @@ fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
     write_json_frame(&mut stream, &AgentRequest::Ping)?;
-    let (kind, payload) = read_frame(&mut stream)?;
-    if kind != FRAME_JSON {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Expected JSON Pong frame",
-        ));
-    }
-    match serde_json::from_slice::<AgentMessage>(&payload) {
-        Ok(AgentMessage::Pong) => {
+    match read_json_frame::<_, AgentMessage>(&mut stream)? {
+        AgentMessage::Pong => {
             let _ = stream.set_read_timeout(None);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             Ok(stream)
         }
-        Ok(other) => Err(io::Error::other(format!(
+        other => Err(io::Error::other(format!(
             "Unexpected ping reply: {other:?}"
         ))),
-        Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
     }
 }
 

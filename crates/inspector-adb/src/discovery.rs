@@ -190,10 +190,6 @@ pub fn run_adb_text_timeout(args: &[&str], timeout: Duration) -> io::Result<Stri
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub fn run_adb_text(args: &[&str]) -> io::Result<String> {
-    run_adb_text_timeout(args, DEFAULT_ADB_TIMEOUT)
-}
-
 pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
     let output = run_adb_text_timeout(&["devices", "-l"], Duration::from_secs(6))?;
     let mut devices = parse_devices_output(&output);

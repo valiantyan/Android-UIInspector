@@ -38,10 +38,8 @@
 ### Step 3：实机自动化 E2E 验证（缺陷自动提 Issue）
 - 涉及端侧探针、ADB 会话、热重载、源码跳转或桌面 UI 交互的改动，连接实机 Debug App 执行 E2E 验证：
   ```bash
-  # 链路级端到端验证
-  cargo run -p inspector-app --example live_e2e -- <package_name> <android_repo_root>
-  # 或完整回归套件
-  cargo run -p inspector-app --example full_e2e
+  # 参数化端到端验证（支持 --quick 快速冒烟与可选 --tap-id 切页验证）
+  cargo run -p inspector-app --example e2e -- --pkg <package_name> --repo <android_repo_root>
   ```
   涉及桌面窗口交互时，启动 `cargo run -p inspector-app` 对照 `docs/acceptance-checklist.md`（或配合 `cua-driver`）完成实机验证。
 - **发现缺陷处理规程**：

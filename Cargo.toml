@@ -13,6 +13,13 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/valiantyan/Android-UIInspector"
 
+[workspace.dependencies]
+inspector-adb = { path = "crates/inspector-adb" }
+inspector-protocol = { path = "crates/inspector-protocol" }
+inspector-source = { path = "crates/inspector-source" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"

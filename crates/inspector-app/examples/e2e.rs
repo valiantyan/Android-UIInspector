@@ -1,0 +1,349 @@
+//! Parameterized real-device E2E verification suite for Android UI Inspector.
+//!
+//! Usage:
+//!   cargo run -p inspector-app --example e2e -- [--pkg <package>] [--repo <android_repo>] [--tap-id <res_id>] [--quick]
+//!
+//! Environment fallbacks: `AUI_E2E_PKG`, `AUI_E2E_REPO`, `AUI_E2E_TAP_ID`.
+//! Never mutates the user's host `config.json`.
+
+use inspector_adb::{
+    ConnectionMode, InspectorSession, ProcessInfo, SessionEvent, list_devices, list_processes,
+    run_adb,
+};
+use inspector_protocol::{NodeKind, PropertyValue, Snapshot, UiNode};
+use inspector_source::{SourceIndex, is_framework_class};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Args {
+    pkg: Option<String>,
+    repo: Option<PathBuf>,
+    tap_id: Option<String>,
+    quick: bool,
+}
+
+impl Args {
+    fn parse() -> Self {
+        let mut pkg = std::env::var("AUI_E2E_PKG").ok().filter(|s| !s.is_empty());
+        let mut repo = std::env::var("AUI_E2E_REPO")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut tap_id = std::env::var("AUI_E2E_TAP_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let mut quick = false;
+
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            match arg.as_str() {
+                "--pkg" => pkg = it.next(),
+                "--repo" => repo = it.next().map(PathBuf::from),
+                "--tap-id" => tap_id = it.next(),
+                "--quick" => quick = true,
+                other if !other.starts_with('-') && pkg.is_none() => pkg = Some(other.to_string()),
+                other if !other.starts_with('-') && repo.is_none() => {
+                    repo = Some(PathBuf::from(other))
+                }
+                _ => {}
+            }
+        }
+        Self {
+            pkg,
+            repo,
+            tap_id,
+            quick,
+        }
+    }
+}
+
+fn main() {
+    let args = Args::parse();
+    println!("=== Android UI Inspector E2E ===");
+
+    // 1. Device & Debug Process Discovery
+    let devices = list_devices().expect("list_devices failed");
+    let dev = devices
+        .iter()
+        .find(|d| d.is_online())
+        .expect("No online ADB device connected")
+        .clone();
+    println!("[1] Device: {}", dev.display_label());
+
+    let procs = list_processes(&dev.serial).expect("list_processes failed");
+    let debug_procs: Vec<ProcessInfo> = procs.into_iter().filter(|p| p.debuggable).collect();
+    assert!(
+        !debug_procs.is_empty(),
+        "No running debuggable app found on {}",
+        dev.serial
+    );
+    let target = match &args.pkg {
+        Some(pkg) => debug_procs
+            .iter()
+            .find(|p| p.package_name == *pkg)
+            .unwrap_or_else(|| panic!("Debuggable process '{pkg}' not running"))
+            .clone(),
+        None => debug_procs[0].clone(),
+    };
+    println!(
+        "[2] Target: {} (PID {}, user {})",
+        target.package_name, target.pid, target.user_id
+    );
+
+    // 2. Zero-config JVMTI Attach + Probe Reuse
+    let (session1, _rx1) = InspectorSession::connect_auto(&dev, &target).expect("connect #1");
+    assert_eq!(
+        *session1.mode(),
+        ConnectionMode::AgentAttached,
+        "Expected AgentAttached, got {:?}",
+        session1.mode()
+    );
+    drop(session1);
+    thread::sleep(Duration::from_millis(120));
+
+    let (session, event_rx) = InspectorSession::connect_auto(&dev, &target).expect("connect #2");
+    assert_eq!(
+        *session.mode(),
+        ConnectionMode::AgentAttached,
+        "Reconnect probe reuse failed"
+    );
+    println!("[3] JVMTI attach + probe reuse verified");
+
+    // 3. Snapshot, Screenshot Format (JPEG or PNG), and Hit-Test
+    let (snap, shot) = session.fetch_snapshot().expect("fetch_snapshot");
+    assert!(!snap.windows.is_empty(), "Snapshot has 0 windows");
+    assert!(
+        is_valid_image(&shot),
+        "Screenshot is neither valid JPEG nor PNG ({} bytes)",
+        shot.len()
+    );
+    let mut nodes = Vec::new();
+    for w in &snap.windows {
+        collect_nodes(&w.root, &mut nodes);
+    }
+    println!(
+        "[4] Snapshot OK: {} windows, {} nodes, screen {}x{} @{}x, shot={}KB",
+        snap.windows.len(),
+        nodes.len(),
+        snap.screen_width,
+        snap.screen_height,
+        snap.density,
+        shot.len() / 1024
+    );
+
+    let pick_target = nodes
+        .iter()
+        .find(|n| is_on_screen(n, &snap) && n.res_id_name.is_some() && n.children.is_empty())
+        .or_else(|| nodes.iter().find(|n| is_on_screen(n, &snap)))
+        .expect("No visible on-screen node found");
+    let cx = (pick_target.bounds.left + pick_target.bounds.right) / 2;
+    let cy = (pick_target.bounds.top + pick_target.bounds.bottom) / 2;
+    assert!(
+        snap.hit_test(cx, cy).is_some(),
+        "hit_test({cx}, {cy}) returned None"
+    );
+    println!("[5] Hit-test verified at ({cx}, {cy})");
+
+    // 4. Read-only Guard (`res_id`)
+    let ro_err = session.set_property(
+        pick_target.node_id,
+        "res_id",
+        PropertyValue::String("hacked".into()),
+    );
+    assert!(ro_err.is_err(), "res_id must reject edits");
+    println!("[6] Read-only guard verified");
+
+    if !args.quick {
+        // 5. Live Property Mutation & Exact Reset (XML View)
+        let mut_target = nodes
+            .iter()
+            .find(|n| {
+                is_on_screen(n, &snap)
+                    && n.kind != NodeKind::ComposeNode
+                    && n.properties.iter().any(|p| p.key == "alpha" && p.editable)
+            })
+            .expect("No mutable View node found");
+        verify_mutations_and_reset(
+            &session,
+            mut_target.node_id,
+            &[
+                ("alpha", PropertyValue::Float(0.45)),
+                ("padding_left", PropertyValue::Int(24)),
+                ("translation_x", PropertyValue::Float(18.0)),
+            ],
+        );
+        println!("[7] Live mutation + single-node reset verified");
+
+        // 6. Optional CustomView Mutation
+        if let Some(custom) = nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::CustomView && is_on_screen(n, &snap))
+        {
+            verify_mutations_and_reset(
+                &session,
+                custom.node_id,
+                &[("scale_x", PropertyValue::Float(1.08))],
+            );
+            println!(
+                "[8] CustomView mutation + reset verified ({})",
+                custom.simple_name
+            );
+        }
+
+        // 7. Optional Live Page Transition via `--tap-id`
+        if let Some(tap_id) = &args.tap_id
+            && let Some(btn) = nodes.iter().find(|n| {
+                n.res_id_name.as_deref() == Some(tap_id.as_str()) && is_on_screen(n, &snap)
+            })
+        {
+            while event_rx.try_recv().is_ok() {}
+            let tx = (btn.bounds.left + btn.bounds.right) / 2;
+            let ty = (btn.bounds.top + btn.bounds.bottom) / 2;
+            run_adb(&[
+                "-s",
+                &dev.serial,
+                "shell",
+                "input",
+                "tap",
+                &tx.to_string(),
+                &ty.to_string(),
+            ])
+            .expect("adb input tap");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut got_event = false;
+            while Instant::now() < deadline {
+                if let Ok(SessionEvent::PageChanged { reason }) =
+                    event_rx.recv_timeout(Duration::from_millis(200))
+                {
+                    println!("[9] Received PageChanged push: {reason}");
+                    got_event = true;
+                    break;
+                }
+            }
+            assert!(
+                got_event,
+                "Expected PageChanged event after tapping {tap_id}"
+            );
+            let _ = run_adb(&["-s", &dev.serial, "shell", "input", "keyevent", "4"]);
+        }
+
+        // 8. Optional Local Source Index Resolution
+        if let Some(repo) = &args.repo {
+            assert!(
+                repo.is_dir(),
+                "Repo path does not exist: {}",
+                repo.display()
+            );
+            let idx = SourceIndex::build(repo);
+            let mut resolved = 0usize;
+            for n in nodes
+                .iter()
+                .filter(|n| n.res_id_name.is_some() || !is_framework_class(&n.class_name))
+                .take(10)
+            {
+                if idx.resolve_node_source(n, None).is_some() {
+                    resolved += 1;
+                }
+            }
+            assert!(
+                resolved > 0,
+                "SourceIndex resolved 0 nodes under {}",
+                repo.display()
+            );
+            println!(
+                "[10] SourceIndex verified: resolved {resolved} sample nodes under {}",
+                repo.display()
+            );
+        }
+    }
+
+    // 9. Target Process Survival Check
+    let alive = list_processes(&dev.serial)
+        .expect("re-check processes")
+        .iter()
+        .any(|p| p.pid == target.pid);
+    assert!(alive, "Target process PID {} died during E2E!", target.pid);
+    println!("=== E2E PASSED (target PID {} alive) ===", target.pid);
+}
+
+fn verify_mutations_and_reset(
+    session: &InspectorSession,
+    node_id: u64,
+    edits: &[(&str, PropertyValue)],
+) {
+    let (before_snap, _) = session.fetch_snapshot().expect("snapshot before edit");
+    let before_node = before_snap
+        .find_node(node_id)
+        .expect("node missing before edit");
+    let originals: Vec<(&str, PropertyValue)> = edits
+        .iter()
+        .filter_map(|(k, _)| {
+            before_node
+                .properties
+                .iter()
+                .find(|p| p.key == *k)
+                .map(|p| (*k, p.value.clone()))
+        })
+        .collect();
+
+    for (k, v) in edits {
+        session
+            .set_property(node_id, k, v.clone())
+            .unwrap_or_else(|e| panic!("set_property({k}) failed: {e}"));
+    }
+    thread::sleep(Duration::from_millis(80));
+    let (after_snap, _) = session.fetch_snapshot().expect("snapshot after edit");
+    let after_node = after_snap
+        .find_node(node_id)
+        .expect("node missing after edit");
+    for (k, expected) in edits {
+        let actual = after_node
+            .properties
+            .iter()
+            .find(|p| p.key == *k)
+            .map(|p| &p.value);
+        assert_eq!(actual, Some(expected), "Mutation {k} did not take effect");
+    }
+
+    let restored = session.reset_node(node_id).expect("reset_node");
+    assert!(
+        restored >= originals.len(),
+        "Expected >= {} restored",
+        originals.len()
+    );
+    thread::sleep(Duration::from_millis(80));
+    let (reset_snap, _) = session.fetch_snapshot().expect("snapshot after reset");
+    let reset_node = reset_snap
+        .find_node(node_id)
+        .expect("node missing after reset");
+    for (k, orig) in originals {
+        let actual = reset_node
+            .properties
+            .iter()
+            .find(|p| p.key == k)
+            .map(|p| &p.value);
+        assert_eq!(actual, Some(&orig), "Property {k} did not restore exactly");
+    }
+}
+
+fn is_valid_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xFF\xD8\xFF") || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+fn collect_nodes<'a>(node: &'a UiNode, out: &mut Vec<&'a UiNode>) {
+    out.push(node);
+    for c in &node.children {
+        collect_nodes(c, out);
+    }
+}
+
+fn is_on_screen(n: &UiNode, snap: &Snapshot) -> bool {
+    n.visible
+        && n.bounds.width() > 20
+        && n.bounds.height() > 20
+        && n.bounds.left >= 0
+        && n.bounds.top >= 0
+        && n.bounds.right <= snap.screen_width
+        && n.bounds.bottom <= snap.screen_height
+}
