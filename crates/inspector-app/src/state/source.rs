@@ -126,9 +126,11 @@ impl InspectorApp {
             .source_index
             .as_ref()
             .is_some_and(|idx| idx.root == root)
+            || self.source_index_building_root.as_ref() == Some(&root)
         {
             return;
         }
+        self.source_index_building_root = Some(root.clone());
         let target_root = root.clone();
         let task = cx
             .background_executor()
@@ -136,6 +138,9 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let built = task.await;
             let _ = this.update(cx, |this, _| {
+                if this.source_index_building_root.as_ref() == Some(&root) {
+                    this.source_index_building_root = None;
+                }
                 if this.current_project_root().as_deref() == Some(root.as_path()) {
                     this.source_index = Some(built);
                 }
@@ -204,7 +209,9 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let (idx, loc, launch_res, clean, label_owned, ide_name) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.source_index = Some(idx);
+                if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
+                    this.source_index = Some(idx);
+                }
                 this.apply_jump_result(
                     loc,
                     launch_res,
@@ -229,6 +236,12 @@ impl InspectorApp {
 
         let owner_fqcn = self.selected_owner_page().map(|(_, f)| f);
         let win_fqcn = self.selected_window_fqcn();
+        let ancestors: Vec<UiNode> = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.node_path_with_window(node.node_id))
+            .map(|(_, chain)| chain.into_iter().skip(1).cloned().collect())
+            .unwrap_or_default();
         let cached = self.source_index.clone().filter(|idx| idx.root == root);
         let ide_path = self.source_config.ide_path.clone();
         let ide_name = self.source_config.ide_display_name();
@@ -242,8 +255,9 @@ impl InspectorApp {
 
         let task = cx.background_executor().spawn(async move {
             let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
+            let anc_refs: Vec<&UiNode> = ancestors.iter().collect();
             let loc = idx
-                .resolve_node_source(&node, owner_fqcn.as_deref())
+                .resolve_node_source_with_ancestors(&node, &anc_refs, owner_fqcn.as_deref())
                 .or_else(|| {
                     win_fqcn
                         .as_deref()
@@ -259,7 +273,9 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let (idx, loc, launch_res, hint_name, ide_name) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.source_index = Some(idx);
+                if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
+                    this.source_index = Some(idx);
+                }
                 this.apply_jump_result(
                     loc,
                     launch_res,
@@ -460,6 +476,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
                 title: "com.example/.MainActivity".into(),

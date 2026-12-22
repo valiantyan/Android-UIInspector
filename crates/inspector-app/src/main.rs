@@ -2,14 +2,34 @@ mod state;
 mod views;
 
 use gpui::{
-    AppContext as _, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, Global, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
+    size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
+use inspector_adb::InspectorSession;
 use state::InspectorApp;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct ActiveSessionGlobal(pub Option<Arc<InspectorSession>>);
+
+impl Global for ActiveSessionGlobal {}
 
 fn main() {
     let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
     app.run(|cx| {
+        cx.set_global(ActiveSessionGlobal::default());
+        cx.on_app_quit(|cx| {
+            let session = cx
+                .try_global::<ActiveSessionGlobal>()
+                .and_then(|g| g.0.clone());
+            async move {
+                if let Some(s) = session {
+                    s.close_sync();
+                }
+            }
+        })
+        .detach();
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         cx.activate(true);

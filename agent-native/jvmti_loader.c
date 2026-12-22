@@ -7,6 +7,10 @@
  * makes ZERO libc/liblog PLT calls (immune to in-app PLT hookers and linker RELRO quirks).
  */
 
+static int g_started = 0;
+static jclass g_entry_cls = NULL;
+static jmethodID g_start_mid = NULL;
+
 static int check_and_clear_exception(JNIEnv *env) {
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
@@ -104,6 +108,18 @@ static int load_and_start(JavaVM *vm, const char *options) {
         goto detach;
     }
 
+    // Reuse cached AgentEntry class if Agent_OnAttach is triggered more than once in the same process
+    if (__atomic_load_n(&g_started, __ATOMIC_ACQUIRE) && g_entry_cls != NULL && g_start_mid != NULL) {
+        jstring j_sock = (*env)->NewStringUTF(env, socket_name);
+        if (j_sock != NULL && !check_and_clear_exception(env)) {
+            (*env)->CallStaticVoidMethod(env, g_entry_cls, g_start_mid, j_sock);
+            if (!check_and_clear_exception(env)) {
+                status = 0;
+            }
+        }
+        goto pop_frame;
+    }
+
     // PathClassLoader works identically on Android 8+ (API 26+) without needing an opt_dir
     jobject parent_cl = get_app_class_loader(env);
     jclass pcl_cls = (*env)->FindClass(env, "dalvik/system/PathClassLoader");
@@ -158,6 +174,12 @@ static int load_and_start(JavaVM *vm, const char *options) {
     }
     (*env)->CallStaticVoidMethod(env, entry_cls, start_mid, j_sock);
     if (!check_and_clear_exception(env)) {
+        jclass global_cls = (jclass)(*env)->NewGlobalRef(env, entry_cls);
+        if (global_cls != NULL && !check_and_clear_exception(env)) {
+            g_entry_cls = global_cls;
+            g_start_mid = start_mid;
+            __atomic_store_n(&g_started, 1, __ATOMIC_RELEASE);
+        }
         status = 0;
     }
 

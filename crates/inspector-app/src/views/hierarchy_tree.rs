@@ -39,6 +39,30 @@ pub fn visible_node_ids(app: &InspectorApp) -> Vec<u64> {
     ids
 }
 
+pub fn has_visible_children(node: &UiNode, hide_invisible: bool) -> bool {
+    node.children.iter().any(|c| !hide_invisible || c.visible)
+}
+
+pub fn first_visible_child_id(node: &UiNode, hide_invisible: bool) -> Option<u64> {
+    node.children
+        .iter()
+        .find(|c| !hide_invisible || c.visible)
+        .map(|c| c.node_id)
+}
+
+pub fn visible_parent_id(app: &InspectorApp, node_id: u64) -> Option<u64> {
+    let snap = app.snapshot.as_ref()?;
+    for win in &snap.windows {
+        let eff_root =
+            effective_window_root(&win.root, app.compact_system_tree, app.selected_node_id);
+        let mut chain = Vec::new();
+        if eff_root.collect_ancestors(node_id, &mut chain) {
+            return chain.first().copied();
+        }
+    }
+    None
+}
+
 fn effective_window_root(root: &UiNode, compact_system: bool, selected_id: Option<u64>) -> &UiNode {
     if !compact_system {
         return root;
@@ -95,12 +119,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
             }
 
             let (win_tag, win_color) = window_kind_style(win.kind);
-            let win_fqcn = win
-                .title
-                .rsplit('/')
-                .next()
-                .unwrap_or(&win.title)
-                .to_string();
+            let win_fqcn = inspector_source::normalize_fqcn(&win.title);
             let header = div()
                 .id(SharedString::from(format!("win-hdr-{w_idx}")))
                 .px_2()
@@ -185,8 +204,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
     };
 
     panel_frame()
-        .flex_1()
-        .min_w(px(260.0))
+        .size_full()
         .child(
             div()
                 .flex()

@@ -127,6 +127,14 @@ pub fn render(
             true,
             cx.listener(|this, _, _, cx| {
                 this.auto_refresh = !this.auto_refresh;
+                let enabled = this.auto_refresh;
+                if let Some(session) = this.session.clone() {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = session.set_auto_sync(enabled);
+                        })
+                        .detach();
+                }
                 cx.notify();
             }),
         ))

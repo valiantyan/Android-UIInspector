@@ -20,11 +20,31 @@ import org.json.JSONObject;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class ViewInspector {
+    private static final ConcurrentHashMap<Class<?>, List<CustomPropPair>> CUSTOM_PROP_CACHE = new ConcurrentHashMap<>();
+
+    private static final class CustomPropPair {
+        final String propName;
+        final Method getter;
+        final Class<?> retType;
+        final boolean looksLikeColor;
+
+        CustomPropPair(String propName, Method getter, Class<?> retType, boolean looksLikeColor) {
+            this.propName = propName;
+            this.getter = getter;
+            this.retType = retType;
+            this.looksLikeColor = looksLikeColor;
+        }
+    }
+
     private ViewInspector() {}
 
     /** Isolated API 29+ helper so Android 8.x ART never eagerly verifies getSourceLayoutResId(). */
@@ -48,7 +68,13 @@ public final class ViewInspector {
                 || name.startsWith("androidx.")
                 || name.startsWith("com.android.")
                 || name.startsWith("com.google.android.material.")
-                || name.startsWith("java.");
+                || name.startsWith("java.")
+                || name.startsWith("kotlin.")
+                || name.startsWith("kotlinx.")
+                || name.startsWith("com.airbnb.lottie.")
+                || name.startsWith("com.bumptech.glide.")
+                || name.startsWith("com.squareup.")
+                || name.startsWith("coil.");
     }
 
     public static boolean isCustomView(View view) {
@@ -77,7 +103,9 @@ public final class ViewInspector {
         try {
             int resId = Api29Helper.getSourceLayoutResId(view);
             if (resId == 0) return null;
-            return view.getResources().getResourceEntryName(resId);
+            String entry = view.getResources().getResourceEntryName(resId);
+            String pkg = view.getResources().getResourcePackageName(resId);
+            return "android".equals(pkg) ? ("android:" + entry) : entry;
         } catch (Throwable ignored) {
             return null;
         }
@@ -126,17 +154,14 @@ public final class ViewInspector {
                     continue;
                 }
             }
-            // Handle MaterialShapeDrawable / custom drawables exposing getFillColor()
-            try {
-                Method m = bg.getClass().getMethod("getFillColor");
-                Object res = m.invoke(bg);
-                if (res instanceof ColorStateList) {
-                    return ((ColorStateList) res).getDefaultColor();
-                }
-                if (res instanceof Integer) {
-                    return (Integer) res;
-                }
-            } catch (Throwable ignored) {}
+            // Handle MaterialShapeDrawable / custom drawables exposing getFillColor() via cached reflection
+            Object res = ComposeInspector.invokeZeroArg(bg, "getFillColor");
+            if (res instanceof ColorStateList) {
+                return ((ColorStateList) res).getDefaultColor();
+            }
+            if (res instanceof Integer) {
+                return (Integer) res;
+            }
             break;
         }
         return null;
@@ -232,17 +257,20 @@ public final class ViewInspector {
         props.put(prop("translation_x", "Translation X", "Transform", "Float", round2(view.getTranslationX()), true, null));
         props.put(prop("translation_y", "Translation Y", "Transform", "Float", round2(view.getTranslationY()), true, null));
 
-        // Custom View reflected getter/setter properties
-        if (isCustomView(view)) {
+        // Custom View reflected getter/setter properties (skip GONE views to reduce main-thread overhead)
+        if (isCustomView(view) && view.getVisibility() != View.GONE) {
             collectCustomProperties(view, props);
         }
 
         return props;
     }
 
-    private static void collectCustomProperties(View view, JSONArray props) {
+    private static List<CustomPropPair> resolveCustomPropPairs(Class<?> rootCls) {
+        List<CustomPropPair> cached = CUSTOM_PROP_CACHE.get(rootCls);
+        if (cached != null) return cached;
+
         Map<String, Method> setters = new HashMap<>();
-        Class<?> cls = view.getClass();
+        Class<?> cls = rootCls;
         while (cls != null && !isFrameworkClass(cls)) {
             for (Method m : cls.getDeclaredMethods()) {
                 int mods = m.getModifiers();
@@ -257,11 +285,10 @@ public final class ViewInspector {
             cls = cls.getSuperclass();
         }
 
-        cls = view.getClass();
-        int count = 0;
-        while (cls != null && !isFrameworkClass(cls) && count < 16) {
+        List<CustomPropPair> pairs = new ArrayList<>();
+        cls = rootCls;
+        while (cls != null && !isFrameworkClass(cls)) {
             for (Method m : cls.getDeclaredMethods()) {
-                if (count >= 16) break;
                 int mods = m.getModifiers();
                 if (!Modifier.isPublic(mods) || Modifier.isStatic(mods)) continue;
                 if (m.getParameterTypes().length != 0) continue;
@@ -275,37 +302,49 @@ public final class ViewInspector {
                 if (propName == null) continue;
                 Method setter = setters.get(propName);
                 if (setter == null) continue;
-
                 Class<?> ret = m.getReturnType();
                 Class<?> param = setter.getParameterTypes()[0];
                 if (!ret.equals(param)) continue;
-
+                if (ret != int.class && ret != Integer.class
+                        && ret != float.class && ret != Float.class
+                        && ret != boolean.class && ret != Boolean.class
+                        && ret != String.class) {
+                    continue;
+                }
                 try {
                     m.setAccessible(true);
-                    Object val = m.invoke(view);
-                    if (val == null) continue;
-                    String key = "custom:" + propName;
-                    boolean looksLikeColor = propName.toLowerCase(Locale.US).contains("color");
-
-                    if ((ret == int.class || ret == Integer.class) && looksLikeColor) {
-                        props.put(prop(key, propName, "Custom", "Color", formatColor((Integer) val), true, null));
-                        count++;
-                    } else if (ret == int.class || ret == Integer.class) {
-                        props.put(prop(key, propName, "Custom", "Int", val, true, null));
-                        count++;
-                    } else if (ret == float.class || ret == Float.class) {
-                        props.put(prop(key, propName, "Custom", "Float", round2(((Number) val).floatValue()), true, null));
-                        count++;
-                    } else if (ret == boolean.class || ret == Boolean.class) {
-                        props.put(prop(key, propName, "Custom", "Bool", val, true, null));
-                        count++;
-                    } else if (ret == String.class) {
-                        props.put(prop(key, propName, "Custom", "String", val, true, null));
-                        count++;
-                    }
                 } catch (Throwable ignored) {}
+                boolean looksLikeColor = propName.toLowerCase(Locale.US).contains("color");
+                pairs.add(new CustomPropPair(propName, m, ret, looksLikeColor));
             }
             cls = cls.getSuperclass();
+        }
+        pairs.sort(Comparator.comparing(p -> p.propName));
+        if (pairs.size() > 16) {
+            pairs = new ArrayList<>(pairs.subList(0, 16));
+        }
+        CUSTOM_PROP_CACHE.put(rootCls, pairs);
+        return pairs;
+    }
+
+    private static void collectCustomProperties(View view, JSONArray props) {
+        for (CustomPropPair pair : resolveCustomPropPairs(view.getClass())) {
+            try {
+                Object val = pair.getter.invoke(view);
+                if (val == null) continue;
+                String key = "custom:" + pair.propName;
+                if ((pair.retType == int.class || pair.retType == Integer.class) && pair.looksLikeColor) {
+                    props.put(prop(key, pair.propName, "Custom", "Color", formatColor((Integer) val), true, null));
+                } else if (pair.retType == int.class || pair.retType == Integer.class) {
+                    props.put(prop(key, pair.propName, "Custom", "Int", val, true, null));
+                } else if (pair.retType == float.class || pair.retType == Float.class) {
+                    props.put(prop(key, pair.propName, "Custom", "Float", round2(((Number) val).floatValue()), true, null));
+                } else if (pair.retType == boolean.class || pair.retType == Boolean.class) {
+                    props.put(prop(key, pair.propName, "Custom", "Bool", val, true, null));
+                } else if (pair.retType == String.class) {
+                    props.put(prop(key, pair.propName, "Custom", "String", val, true, null));
+                }
+            } catch (Throwable ignored) {}
         }
     }
 

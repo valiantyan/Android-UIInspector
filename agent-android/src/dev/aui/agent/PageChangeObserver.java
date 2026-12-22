@@ -27,9 +27,10 @@ public final class PageChangeObserver {
         void onPageChanged(String reason);
     }
 
-    private static final long DEBOUNCE_MS = 150;
-    private static final long ANIMATION_SETTLE_MS = 380;
-    private static final long POLL_MS = 250;
+    private static final long DEBOUNCE_MS = 180;
+    private static final long ANIMATION_SETTLE_MS = 420;
+    private static final long MIN_PUSH_INTERVAL_MS = 850;
+    private static final long POLL_MS = 400;
     private static final int MAX_VIEW_DEPTH = 32;
     private static final int MAX_VISIBLE_NODES = 600;
     private static final int MAX_TEXT_SAMPLE_LEN = 128;
@@ -37,26 +38,30 @@ public final class PageChangeObserver {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean installed = new AtomicBoolean(false);
     private final AtomicBoolean polling = new AtomicBoolean(false);
+    private final AtomicBoolean autoSyncEnabled = new AtomicBoolean(true);
     private final AtomicReference<Listener> activeListener = new AtomicReference<>(null);
+    private volatile long lastPushUptimeMs = 0L;
     private long lastUiSignature = 0L;
     private String pendingReason = "ui_updated";
 
     private final Runnable notifyTask = () -> {
         Listener l = activeListener.get();
-        if (l != null) {
+        if (l != null && autoSyncEnabled.get()) {
             try {
                 lastUiSignature = computeUiSignature();
             } catch (Throwable ignored) {}
+            lastPushUptimeMs = android.os.SystemClock.uptimeMillis();
             l.onPageChanged(pendingReason);
         }
     };
 
     private final Runnable settleTask = () -> {
         Listener l = activeListener.get();
-        if (l != null) {
+        if (l != null && autoSyncEnabled.get()) {
             try {
                 lastUiSignature = computeUiSignature();
             } catch (Throwable ignored) {}
+            lastPushUptimeMs = android.os.SystemClock.uptimeMillis();
             l.onPageChanged(pendingReason + ":settled");
         }
     };
@@ -64,7 +69,7 @@ public final class PageChangeObserver {
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
-            if (activeListener.get() == null) {
+            if (activeListener.get() == null || !autoSyncEnabled.get()) {
                 polling.set(false);
                 return;
             }
@@ -75,7 +80,7 @@ public final class PageChangeObserver {
                     scheduleNotify("ui_hierarchy_changed", true);
                 }
             } catch (Throwable ignored) {}
-            if (activeListener.get() != null) {
+            if (activeListener.get() != null && autoSyncEnabled.get()) {
                 mainHandler.postDelayed(this, POLL_MS);
             } else {
                 polling.set(false);
@@ -86,9 +91,23 @@ public final class PageChangeObserver {
     public void setListener(Listener listener) {
         activeListener.set(listener);
         if (listener != null) {
-            if (installed.compareAndSet(false, true)) {
+            if (!installed.get()) {
                 installCallbacks();
             }
+            if (autoSyncEnabled.get()) {
+                startPolling();
+            }
+        }
+    }
+
+    public void setAutoSyncEnabled(boolean enabled) {
+        autoSyncEnabled.set(enabled);
+        if (!enabled) {
+            polling.set(false);
+            mainHandler.removeCallbacks(pollTask);
+            mainHandler.removeCallbacks(notifyTask);
+            mainHandler.removeCallbacks(settleTask);
+        } else if (activeListener.get() != null) {
             startPolling();
         }
     }
@@ -125,24 +144,24 @@ public final class PageChangeObserver {
 
     private void installCallbacks() {
         Application app = NodeRegistry.currentApplication();
-        if (app != null) {
+        if (app != null && installed.compareAndSet(false, true)) {
             app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
                 @Override public void onActivityCreated(Activity a, Bundle b) {}
                 @Override public void onActivityStarted(Activity a) {}
                 @Override public void onActivityResumed(Activity a) {
-                    if (activeListener.get() != null) {
+                    if (activeListener.get() != null && autoSyncEnabled.get()) {
                         scheduleNotify("activity_resumed:" + a.getClass().getSimpleName(), true);
                     }
                 }
                 @Override public void onActivityPaused(Activity a) {}
                 @Override public void onActivityStopped(Activity a) {
-                    if (activeListener.get() != null) {
+                    if (activeListener.get() != null && autoSyncEnabled.get()) {
                         scheduleNotify("activity_stopped:" + a.getClass().getSimpleName(), false);
                     }
                 }
                 @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
                 @Override public void onActivityDestroyed(Activity a) {
-                    if (activeListener.get() != null) {
+                    if (activeListener.get() != null && autoSyncEnabled.get()) {
                         scheduleNotify("activity_destroyed:" + a.getClass().getSimpleName(), false);
                     }
                 }
@@ -151,13 +170,19 @@ public final class PageChangeObserver {
     }
 
     private void scheduleNotify(String reason, boolean scheduleSettle) {
+        if (!autoSyncEnabled.get()) return;
         pendingReason = reason;
+        long now = android.os.SystemClock.uptimeMillis();
+        long elapsed = now - lastPushUptimeMs;
+        long delay = elapsed < MIN_PUSH_INTERVAL_MS
+                ? Math.max(DEBOUNCE_MS, MIN_PUSH_INTERVAL_MS - elapsed)
+                : DEBOUNCE_MS;
         mainHandler.removeCallbacks(notifyTask);
         mainHandler.removeCallbacks(settleTask);
-        mainHandler.postDelayed(notifyTask, DEBOUNCE_MS);
+        mainHandler.postDelayed(notifyTask, delay);
         if (scheduleSettle) {
             // Re-emit once after typical Dialog/Fragment transition animation completes
-            mainHandler.postDelayed(settleTask, DEBOUNCE_MS + ANIMATION_SETTLE_MS);
+            mainHandler.postDelayed(settleTask, delay + ANIMATION_SETTLE_MS);
         }
     }
 

@@ -30,6 +30,11 @@ import java.util.List;
 import java.util.Map;
 
 public final class WindowCollector {
+    private static final int MAX_TOTAL_NODES = 1500;
+    private static volatile boolean activityThreadResolved = false;
+    private static volatile Method currentActivityThreadMethod = null;
+    private static volatile Field mActivitiesField = null;
+
     private WindowCollector() {}
 
     /** Shared per-snapshot window state collected once on the main thread for both tree and screenshot. */
@@ -173,15 +178,25 @@ public final class WindowCollector {
     public static Map<View, Activity> buildDecorToActivityMap() {
         Map<View, Activity> map = new IdentityHashMap<>();
         try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Method curAt = atCls.getDeclaredMethod("currentActivityThread");
-            curAt.setAccessible(true);
-            Object at = curAt.invoke(null);
+            if (!activityThreadResolved) {
+                synchronized (WindowCollector.class) {
+                    if (!activityThreadResolved) {
+                        Class<?> atCls = Class.forName("android.app.ActivityThread");
+                        Method curAt = atCls.getDeclaredMethod("currentActivityThread");
+                        curAt.setAccessible(true);
+                        Field activitiesField = atCls.getDeclaredField("mActivities");
+                        activitiesField.setAccessible(true);
+                        currentActivityThreadMethod = curAt;
+                        mActivitiesField = activitiesField;
+                        activityThreadResolved = true;
+                    }
+                }
+            }
+            if (currentActivityThreadMethod == null || mActivitiesField == null) return map;
+            Object at = currentActivityThreadMethod.invoke(null);
             if (at == null) return map;
 
-            Field activitiesField = atCls.getDeclaredField("mActivities");
-            activitiesField.setAccessible(true);
-            Object activitiesObj = activitiesField.get(at);
+            Object activitiesObj = mActivitiesField.get(at);
             if (activitiesObj instanceof Map) {
                 for (Object record : ((Map<?, ?>) activitiesObj).values()) {
                     if (record == null) continue;
@@ -241,6 +256,7 @@ public final class WindowCollector {
         snap.put("screen_height", ctx.realSize[1]);
         snap.put("density", dm.density > 0 ? dm.density : 3.0f);
         snap.put("read_only_mode", false);
+        snap.put("dirty_node_ids", PropertyMutator.getAliveDirtyNodeIds());
         snap.put("windows", windowsArr);
         return snap;
     }
@@ -269,11 +285,16 @@ public final class WindowCollector {
         win.put("kind", kind);
         win.put("title", title);
         win.put("bounds", bounds);
-        win.put("root", buildViewNodeJson(root, fragmentMap, 0));
+        win.put("root", buildViewNodeJson(root, fragmentMap, 0, new int[]{MAX_TOTAL_NODES}));
         return win;
     }
 
     public static JSONObject buildViewNodeJson(View view, Map<View, String> fragmentMap, int depth) throws JSONException {
+        return buildViewNodeJson(view, fragmentMap, depth, new int[]{MAX_TOTAL_NODES});
+    }
+
+    public static JSONObject buildViewNodeJson(View view, Map<View, String> fragmentMap, int depth, int[] budget) throws JSONException {
+        budget[0]--;
         int[] loc = new int[2];
         view.getLocationOnScreen(loc);
 
@@ -314,7 +335,7 @@ public final class WindowCollector {
         obj.put("properties", ViewInspector.collectProperties(view));
 
         JSONArray children = new JSONArray();
-        if (depth < 64) {
+        if (depth < 64 && budget[0] > 0) {
             if (ComposeInspector.isComposeHostView(view)) {
                 JSONArray composeKids = ComposeInspector.collectComposeChildren(view, loc[0], loc[1]);
                 for (int i = 0; i < composeKids.length(); i++) {
@@ -345,14 +366,14 @@ public final class WindowCollector {
                             if (child != null) sorted[n++] = child;
                         }
                         Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
-                        for (int i = 0; i < n; i++) {
-                            children.put(buildViewNodeJson(sorted[i], fragmentMap, depth + 1));
+                        for (int i = 0; i < n && budget[0] > 0; i++) {
+                            children.put(buildViewNodeJson(sorted[i], fragmentMap, depth + 1, budget));
                         }
                     } else {
-                        for (int i = 0; i < count; i++) {
+                        for (int i = 0; i < count && budget[0] > 0; i++) {
                             View child = vg.getChildAt(i);
                             if (child != null) {
-                                children.put(buildViewNodeJson(child, fragmentMap, depth + 1));
+                                children.put(buildViewNodeJson(child, fragmentMap, depth + 1, budget));
                             }
                         }
                     }
@@ -486,10 +507,10 @@ public final class WindowCollector {
     private static boolean isFragmentVisibleOnScreen(Object frag, View fragView) {
         if (!isViewActuallyVisible(fragView)) return false;
         if (Boolean.TRUE.equals(ComposeInspector.invokeZeroArg(frag, "isHidden"))) return false;
+        Object added = ComposeInspector.invokeZeroArg(frag, "isAdded");
+        if (added instanceof Boolean && !((Boolean) added)) return false;
         Object vis = ComposeInspector.invokeZeroArg(frag, "isVisible");
         if (vis instanceof Boolean && !((Boolean) vis)) return false;
-        Object resumed = ComposeInspector.invokeZeroArg(frag, "isResumed");
-        if (resumed instanceof Boolean && !((Boolean) resumed)) return false;
         return true;
     }
 

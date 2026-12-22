@@ -7,18 +7,22 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.lang.reflect.Method;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Applies live in-memory property mutations on the main thread and records original values
  * so every edit can be cleanly undone without touching source code.
  */
 public final class PropertyMutator {
+    private static final Object NULL_SENTINEL = new Object();
     private static final Map<String, SavedProp> ORIGINALS = new LinkedHashMap<>();
 
     private static final class SavedProp {
@@ -36,13 +40,27 @@ public final class PropertyMutator {
     private PropertyMutator() {}
 
     /** Removes baseline entries whose target View/ComposeNode was already GC'd to avoid retaining Drawables/Activities. */
-    private static void purgeDeadBaselines() {
+    public static void purgeDeadBaselines() {
         Iterator<Map.Entry<String, SavedProp>> it = ORIGINALS.entrySet().iterator();
         while (it.hasNext()) {
             if (NodeRegistry.get(it.next().getValue().nodeId) == null) {
                 it.remove();
             }
         }
+    }
+
+    /** Returns live node IDs that currently hold in-memory mutations (single source of truth for desktop UI). */
+    public static JSONArray getAliveDirtyNodeIds() {
+        purgeDeadBaselines();
+        Set<Long> ids = new LinkedHashSet<>();
+        for (SavedProp saved : ORIGINALS.values()) {
+            ids.add(saved.nodeId);
+        }
+        JSONArray arr = new JSONArray();
+        for (Long id : ids) {
+            arr.put(id.longValue());
+        }
+        return arr;
     }
 
     public static void applyProperty(long nodeId, String key, JSONObject valueObj) throws Exception {
@@ -92,12 +110,13 @@ public final class PropertyMutator {
             if (target instanceof View) {
                 View v = (View) target;
                 if ("bg_color".equals(saved.key)) {
-                    v.setBackground((Drawable) saved.originalValue);
+                    v.setBackground(saved.originalValue == NULL_SENTINEL ? null : (Drawable) saved.originalValue);
+                    v.requestLayout();
                     v.invalidate();
                     return true;
                 }
                 if ("text".equals(saved.key) && v instanceof TextView) {
-                    ((TextView) v).setText((CharSequence) saved.originalValue);
+                    ((TextView) v).setText(saved.originalValue == NULL_SENTINEL ? "" : (CharSequence) saved.originalValue);
                     v.requestLayout();
                     v.invalidate();
                     return true;
@@ -108,7 +127,9 @@ public final class PropertyMutator {
                     return true;
                 }
                 if (saved.key.startsWith("custom:")) {
-                    invokeCustomSetter(v, saved.key.substring("custom:".length()), saved.originalValue);
+                    Object restored = saved.originalValue == NULL_SENTINEL ? null : saved.originalValue;
+                    invokeCustomSetter(v, saved.key.substring("custom:".length()), restored);
+                    v.requestLayout();
                     v.invalidate();
                     return true;
                 }
@@ -128,21 +149,43 @@ public final class PropertyMutator {
         return false;
     }
 
+    private static int requireInt(Object raw) {
+        if (!(raw instanceof Number)) {
+            throw new IllegalArgumentException("Expected integer value, got: " + raw);
+        }
+        double d = ((Number) raw).doubleValue();
+        if (!Double.isFinite(d)) {
+            throw new IllegalArgumentException("Value must be finite: " + raw);
+        }
+        return (int) Math.round(d);
+    }
+
+    private static float requireFiniteFloat(Object raw) {
+        if (!(raw instanceof Number)) {
+            throw new IllegalArgumentException("Expected numeric value, got: " + raw);
+        }
+        float f = ((Number) raw).floatValue();
+        if (!Float.isFinite(f)) {
+            throw new IllegalArgumentException("Value must be finite: " + raw);
+        }
+        return f;
+    }
+
     private static void saveOnce(long nodeId, String key, Object currentVal) {
         String mapKey = nodeId + "|" + key;
         if (!ORIGINALS.containsKey(mapKey)) {
-            ORIGINALS.put(mapKey, new SavedProp(nodeId, key, currentVal));
+            ORIGINALS.put(mapKey, new SavedProp(nodeId, key, currentVal != null ? currentVal : NULL_SENTINEL));
         }
     }
 
     private static void applyToView(long nodeId, View view, String key, JSONObject valueObj, boolean recordUndo) throws Exception {
-        Object raw = valueObj.get("val");
+        Object raw = valueObj.opt("val");
         switch (key) {
             case "width": {
                 ViewGroup.LayoutParams lp = view.getLayoutParams();
                 if (lp == null) throw new IllegalStateException("View has no LayoutParams");
                 if (recordUndo) saveOnce(nodeId, key, lp.width);
-                lp.width = ((Number) raw).intValue();
+                lp.width = requireInt(raw);
                 view.setLayoutParams(lp);
                 break;
             }
@@ -150,7 +193,7 @@ public final class PropertyMutator {
                 ViewGroup.LayoutParams lp = view.getLayoutParams();
                 if (lp == null) throw new IllegalStateException("View has no LayoutParams");
                 if (recordUndo) saveOnce(nodeId, key, lp.height);
-                lp.height = ((Number) raw).intValue();
+                lp.height = requireInt(raw);
                 view.setLayoutParams(lp);
                 break;
             }
@@ -161,19 +204,19 @@ public final class PropertyMutator {
             }
             case "padding_left":
                 if (recordUndo) saveOnce(nodeId, key, view.getPaddingLeft());
-                view.setPadding(((Number) raw).intValue(), view.getPaddingTop(), view.getPaddingRight(), view.getPaddingBottom());
+                view.setPadding(requireInt(raw), view.getPaddingTop(), view.getPaddingRight(), view.getPaddingBottom());
                 break;
             case "padding_top":
                 if (recordUndo) saveOnce(nodeId, key, view.getPaddingTop());
-                view.setPadding(view.getPaddingLeft(), ((Number) raw).intValue(), view.getPaddingRight(), view.getPaddingBottom());
+                view.setPadding(view.getPaddingLeft(), requireInt(raw), view.getPaddingRight(), view.getPaddingBottom());
                 break;
             case "padding_right":
                 if (recordUndo) saveOnce(nodeId, key, view.getPaddingRight());
-                view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), ((Number) raw).intValue(), view.getPaddingBottom());
+                view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), requireInt(raw), view.getPaddingBottom());
                 break;
             case "padding_bottom":
                 if (recordUndo) saveOnce(nodeId, key, view.getPaddingBottom());
-                view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), view.getPaddingRight(), ((Number) raw).intValue());
+                view.setPadding(view.getPaddingLeft(), view.getPaddingTop(), view.getPaddingRight(), requireInt(raw));
                 break;
             case "margin_left":
             case "margin_top":
@@ -184,20 +227,26 @@ public final class PropertyMutator {
                     throw new IllegalStateException("LayoutParams does not support margins");
                 }
                 ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
-                int v = ((Number) raw).intValue();
+                int v = requireInt(raw);
+                int l = mlp.leftMargin;
+                int t = mlp.topMargin;
+                int r = mlp.rightMargin;
+                int b = mlp.bottomMargin;
                 if ("margin_left".equals(key)) {
-                    if (recordUndo) saveOnce(nodeId, key, mlp.leftMargin);
-                    mlp.leftMargin = v;
+                    if (recordUndo) saveOnce(nodeId, key, l);
+                    l = v;
                 } else if ("margin_top".equals(key)) {
-                    if (recordUndo) saveOnce(nodeId, key, mlp.topMargin);
-                    mlp.topMargin = v;
+                    if (recordUndo) saveOnce(nodeId, key, t);
+                    t = v;
                 } else if ("margin_right".equals(key)) {
-                    if (recordUndo) saveOnce(nodeId, key, mlp.rightMargin);
-                    mlp.rightMargin = v;
+                    if (recordUndo) saveOnce(nodeId, key, r);
+                    r = v;
                 } else {
-                    if (recordUndo) saveOnce(nodeId, key, mlp.bottomMargin);
-                    mlp.bottomMargin = v;
+                    if (recordUndo) saveOnce(nodeId, key, b);
+                    b = v;
                 }
+                // setMargins() clears relative start/end margin override flags so RTL layouts respect the live edit
+                mlp.setMargins(l, t, r, b);
                 view.setLayoutParams(mlp);
                 break;
             }
@@ -210,7 +259,7 @@ public final class PropertyMutator {
             }
             case "alpha":
                 if (recordUndo) saveOnce(nodeId, key, view.getAlpha());
-                view.setAlpha(Math.max(0f, Math.min(1f, ((Number) raw).floatValue())));
+                view.setAlpha(Math.max(0f, Math.min(1f, requireFiniteFloat(raw))));
                 break;
             case "text": {
                 if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
@@ -235,36 +284,36 @@ public final class PropertyMutator {
                 if (!(view instanceof TextView)) throw new IllegalArgumentException("Not a TextView");
                 TextView tv = (TextView) view;
                 if (recordUndo) saveOnce(nodeId, key, ViewInspector.pxToSp(view, tv.getTextSize()));
-                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, Math.max(1f, ((Number) raw).floatValue()));
+                tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, Math.max(1f, requireFiniteFloat(raw)));
                 break;
             }
             case "scale_x":
                 if (recordUndo) saveOnce(nodeId, key, view.getScaleX());
-                view.setScaleX(((Number) raw).floatValue());
+                view.setScaleX(requireFiniteFloat(raw));
                 break;
             case "scale_y":
                 if (recordUndo) saveOnce(nodeId, key, view.getScaleY());
-                view.setScaleY(((Number) raw).floatValue());
+                view.setScaleY(requireFiniteFloat(raw));
                 break;
             case "rotation":
                 if (recordUndo) saveOnce(nodeId, key, view.getRotation());
-                view.setRotation(((Number) raw).floatValue());
+                view.setRotation(requireFiniteFloat(raw));
                 break;
             case "rotation_x":
                 if (recordUndo) saveOnce(nodeId, key, view.getRotationX());
-                view.setRotationX(((Number) raw).floatValue());
+                view.setRotationX(requireFiniteFloat(raw));
                 break;
             case "rotation_y":
                 if (recordUndo) saveOnce(nodeId, key, view.getRotationY());
-                view.setRotationY(((Number) raw).floatValue());
+                view.setRotationY(requireFiniteFloat(raw));
                 break;
             case "translation_x":
                 if (recordUndo) saveOnce(nodeId, key, view.getTranslationX());
-                view.setTranslationX(((Number) raw).floatValue());
+                view.setTranslationX(requireFiniteFloat(raw));
                 break;
             case "translation_y":
                 if (recordUndo) saveOnce(nodeId, key, view.getTranslationY());
-                view.setTranslationY(((Number) raw).floatValue());
+                view.setTranslationY(requireFiniteFloat(raw));
                 break;
             default:
                 if (key.startsWith("custom:")) {
@@ -279,11 +328,11 @@ public final class PropertyMutator {
 
     private static void applyCustomProperty(long nodeId, View view, String propName, JSONObject valueObj, boolean recordUndo) throws Exception {
         String valType = valueObj.optString("type");
-        Object raw = valueObj.get("val");
+        Object raw = valueObj.opt("val");
         if (recordUndo) {
             Object cur = ComposeInspector.invokeZeroArg(view, "get" + propName);
             if (cur == null) cur = ComposeInspector.invokeZeroArg(view, "is" + propName);
-            if (cur != null) saveOnce(nodeId, "custom:" + propName, cur);
+            saveOnce(nodeId, "custom:" + propName, cur);
         }
         Object converted = raw;
         if ("Color".equals(valType)) {
@@ -341,7 +390,7 @@ public final class PropertyMutator {
         if (layerTarget == null) {
             throw new IllegalStateException("该 Compose 节点没有可热改的 GraphicsLayer");
         }
-        float v = ((Number) valueObj.get("val")).floatValue();
+        float v = requireFiniteFloat(valueObj.opt("val"));
         String getter;
         String setter;
         switch (key) {
