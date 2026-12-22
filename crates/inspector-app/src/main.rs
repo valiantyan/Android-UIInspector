@@ -2,13 +2,15 @@ mod state;
 mod views;
 
 use gpui::{
-    AppContext as _, Bounds, Global, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px,
-    size,
+    AppContext as _, Bounds, Global, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 use inspector_adb::InspectorSession;
 use state::InspectorApp;
 use std::sync::Arc;
+
+actions!(inspector_app, [Quit]);
 
 #[derive(Default)]
 pub struct ActiveSessionGlobal(pub Option<Arc<InspectorSession>>);
@@ -32,6 +34,12 @@ fn main() {
         .detach();
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![Menu {
+            name: "Android UI Inspector".into(),
+            items: vec![MenuItem::action("退出 Android UI Inspector", Quit)],
+            disabled: false,
+        }]);
         cx.activate(true);
 
         let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);

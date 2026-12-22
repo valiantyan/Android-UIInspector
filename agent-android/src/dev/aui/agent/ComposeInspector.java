@@ -29,6 +29,11 @@ public final class ComposeInspector {
         String text;
         String testTag;
         String role;
+        String stateDesc;
+        String toggleState;
+        boolean disabled;
+        boolean selected;
+        boolean hasOnClick;
     }
 
     private ComposeInspector() {}
@@ -51,13 +56,25 @@ public final class ComposeInspector {
     }
 
     public static JSONArray collectComposeChildren(View composeView, int hostLeft, int hostTop) {
+        return collectComposeChildren(composeView, hostLeft, hostTop, null, null, 0);
+    }
+
+    public static JSONArray collectComposeChildren(
+            View composeView,
+            int hostLeft,
+            int hostTop,
+            Map<View, String> fragmentMap,
+            java.util.Set<View> embeddedInteropViews,
+            int viewDepth
+    ) {
         JSONArray children = new JSONArray();
         try {
             Object rootLayoutNode = getRootLayoutNode(composeView);
             if (rootLayoutNode == null) {
                 return children;
             }
-            JSONObject rootJson = buildLayoutNodeJson(rootLayoutNode, hostLeft, hostTop, 0);
+            JSONObject rootJson = buildLayoutNodeJson(
+                    rootLayoutNode, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews, viewDepth);
             if (rootJson != null) {
                 children.put(rootJson);
             }
@@ -104,6 +121,18 @@ public final class ComposeInspector {
     }
 
     public static JSONObject buildLayoutNodeJson(Object layoutNode, int hostLeft, int hostTop, int depth) throws JSONException {
+        return buildLayoutNodeJson(layoutNode, hostLeft, hostTop, depth, null, null, 0);
+    }
+
+    private static JSONObject buildLayoutNodeJson(
+            Object layoutNode,
+            int hostLeft,
+            int hostTop,
+            int depth,
+            Map<View, String> fragmentMap,
+            java.util.Set<View> embeddedInteropViews,
+            int viewDepth
+    ) throws JSONException {
         if (layoutNode == null || depth > 48) return null;
 
         long nodeId = NodeRegistry.idFor(layoutNode);
@@ -145,8 +174,21 @@ public final class ComposeInspector {
         obj.put("properties", collectComposeProperties(layoutNode, bounds, sem, sourceHint));
 
         JSONArray childArray = new JSONArray();
+        // Keep AndroidView (interopViewFactoryHolder) nested under its real Compose parent
+        Object interopHolder = invokeZeroArg(layoutNode, "getInteropViewFactoryHolder$ui_release");
+        if (interopHolder == null) {
+            interopHolder = readField(layoutNode, "interopViewFactoryHolder");
+        }
+        if (interopHolder instanceof View && viewDepth < 64) {
+            View holderView = (View) interopHolder;
+            if (embeddedInteropViews != null) {
+                embeddedInteropViews.add(holderView);
+            }
+            childArray.put(WindowCollector.buildViewNodeJson(holderView, fragmentMap, viewDepth + 1));
+        }
         for (Object child : getLayoutChildren(layoutNode)) {
-            JSONObject cJson = buildLayoutNodeJson(child, hostLeft, hostTop, depth + 1);
+            JSONObject cJson = buildLayoutNodeJson(
+                    child, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews, viewDepth);
             if (cJson != null) {
                 childArray.put(cJson);
             }
@@ -196,9 +238,28 @@ public final class ComposeInspector {
             props.put(ViewInspector.prop("compose_role", "Role", "Compose", "String", sem.role, false,
                     "Compose 语义角色"));
         }
+        if (sem.stateDesc != null && !sem.stateDesc.isEmpty()) {
+            props.put(ViewInspector.prop("compose_state_desc", "StateDesc", "Compose", "String", sem.stateDesc, false, null));
+        }
+        if (sem.toggleState != null && !sem.toggleState.isEmpty()) {
+            props.put(ViewInspector.prop("compose_toggle", "ToggleState", "Compose", "String", sem.toggleState, false, null));
+        }
+        StringBuilder semFlags = new StringBuilder();
+        if (sem.disabled) semFlags.append("disabled ");
+        if (sem.selected) semFlags.append("selected ");
+        if (sem.hasOnClick) semFlags.append("clickable ");
+        if (semFlags.length() > 0) {
+            props.put(ViewInspector.prop("compose_flags", "Semantics", "Compose", "String",
+                    semFlags.toString().trim(), false, null));
+        }
         if (sourceHint != null) {
             props.put(ViewInspector.prop("compose_source", "Source", "Compose", "String", sourceHint, false,
                     "Compose 源码位置"));
+        }
+        String modifierChain = extractModifierSummary(layoutNode);
+        if (modifierChain != null) {
+            props.put(ViewInspector.prop("compose_modifiers", "Modifiers", "Compose", "String", modifierChain, false,
+                    "来自 LayoutNode.getModifierInfo()"));
         }
 
         // Compose GraphicsLayer transforms if an OwnedLayer is attached to outerCoordinator
@@ -219,10 +280,31 @@ public final class ComposeInspector {
                 hasLayer ? readFloatProp(layerTarget, "getTranslationX", 0.0f) : 0.0, hasLayer, layerRoReason));
         props.put(ViewInspector.prop("translation_y", "Translation Y", "Transform", "Float",
                 hasLayer ? readFloatProp(layerTarget, "getTranslationY", 0.0f) : 0.0, hasLayer, layerRoReason));
-
-        props.put(ViewInspector.prop("bg_color", "Background", "Compose", "Color", "#00000000", false,
-                "Compose 私有绘制颜色在零侵入模式下只读"));
         return props;
+    }
+
+    private static String extractModifierSummary(Object layoutNode) {
+        try {
+            Object raw = invokeZeroArg(layoutNode, "getModifierInfo");
+            if (!(raw instanceof List)) return null;
+            List<?> infos = (List<?>) raw;
+            if (infos.isEmpty()) return null;
+            StringBuilder sb = new StringBuilder();
+            int count = 0;
+            for (Object info : infos) {
+                if (info == null || count >= 12) break;
+                Object mod = invokeZeroArg(info, "getModifier");
+                if (mod == null) continue;
+                String name = mod.getClass().getSimpleName();
+                if (name.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(" → ");
+                sb.append(name.replace("Element", ""));
+                count++;
+            }
+            return sb.length() > 0 ? sb.toString() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     public static Object findOwnedLayer(Object layoutNode) {
@@ -369,6 +451,16 @@ public final class ComposeInspector {
                     info.testTag = String.valueOf(val).trim();
                 } else if (keyStr.contains("Role")) {
                     info.role = String.valueOf(val).trim();
+                } else if (keyStr.contains("StateDescription")) {
+                    info.stateDesc = String.valueOf(val).trim();
+                } else if (keyStr.contains("ToggleableState")) {
+                    info.toggleState = String.valueOf(val).trim();
+                } else if (keyStr.contains("Disabled")) {
+                    info.disabled = true;
+                } else if (keyStr.contains("Selected") && Boolean.TRUE.equals(val)) {
+                    info.selected = true;
+                } else if (keyStr.contains("OnClick")) {
+                    info.hasOnClick = true;
                 } else if (keyStr.contains("Text") || keyStr.contains("ContentDescription")) {
                     String s = formatSemanticsValue(val);
                     if (!s.isEmpty()) {
@@ -402,26 +494,50 @@ public final class ComposeInspector {
     }
 
     private static String extractComposeSourceHint(Object layoutNode) {
+        // 1. Prefer Modifier.Node / ModifierInfo toString hints skipping androidx.compose internal frames
         try {
-            Object modifier = invokeZeroArg(layoutNode, "getModifier");
-            if (modifier != null) {
-                String s = modifier.toString();
-                int ktIdx = s.indexOf(".kt:");
-                if (ktIdx > 0) {
-                    int start = ktIdx;
-                    while (start > 0 && Character.isJavaIdentifierPart(s.charAt(start - 1))) {
-                        start--;
-                    }
-                    int end = ktIdx + 4;
-                    while (end < s.length() && Character.isDigit(s.charAt(end))) {
-                        end++;
-                    }
-                    if (end > ktIdx + 4) {
-                        return s.substring(start, end);
-                    }
+            Object raw = invokeZeroArg(layoutNode, "getModifierInfo");
+            if (raw instanceof List) {
+                for (Object info : (List<?>) raw) {
+                    if (info == null) continue;
+                    Object mod = invokeZeroArg(info, "getModifier");
+                    if (mod == null) continue;
+                    String clsName = mod.getClass().getName();
+                    if (clsName.startsWith("androidx.compose.")) continue;
+                    String hint = extractKtLine(mod.toString());
+                    if (hint != null) return hint;
                 }
             }
         } catch (Throwable ignored) {}
+        // 2. Fallback to legacy Modifier chain toString()
+        try {
+            Object modifier = invokeZeroArg(layoutNode, "getModifier");
+            if (modifier != null) {
+                return extractKtLine(modifier.toString());
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String extractKtLine(String s) {
+        if (s == null) return null;
+        int search = 0;
+        while (search < s.length()) {
+            int ktIdx = s.indexOf(".kt:", search);
+            if (ktIdx <= 0) break;
+            int start = ktIdx;
+            while (start > 0 && Character.isJavaIdentifierPart(s.charAt(start - 1))) {
+                start--;
+            }
+            int end = ktIdx + 4;
+            while (end < s.length() && Character.isDigit(s.charAt(end))) {
+                end++;
+            }
+            if (end > ktIdx + 4) {
+                return s.substring(start, end);
+            }
+            search = ktIdx + 4;
+        }
         return null;
     }
 

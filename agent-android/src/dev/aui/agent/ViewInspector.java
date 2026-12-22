@@ -423,6 +423,53 @@ public final class ViewInspector {
         props.put(prop("translation_x", "Translation X", "Transform", "Float", round2(view.getTranslationX()), true, null));
         props.put(prop("translation_y", "Translation Y", "Transform", "Float", round2(view.getTranslationY()), true, null));
 
+        // RecyclerView / WebView专项诊断（纯反射，零第三方编译依赖）
+        String clsName = view.getClass().getName();
+        if (clsName.contains("RecyclerView")) {
+            Object adapter = ComposeInspector.invokeZeroArg(view, "getAdapter");
+            if (adapter != null) {
+                props.put(prop("rv_adapter", "RV Adapter", "Identity", "String",
+                        adapter.getClass().getName(), false, null));
+                Object itemCount = ComposeInspector.invokeZeroArg(adapter, "getItemCount");
+                if (itemCount instanceof Integer) {
+                    props.put(prop("rv_item_count", "ItemCount", "Identity", "Int", itemCount, false, null));
+                }
+            }
+            Object lm = ComposeInspector.invokeZeroArg(view, "getLayoutManager");
+            if (lm != null) {
+                props.put(prop("rv_layout_manager", "LayoutManager", "Identity", "String",
+                        lm.getClass().getSimpleName(), false, null));
+            }
+        }
+        Object parent = view.getParent();
+        if (parent instanceof View && parent.getClass().getName().contains("RecyclerView")) {
+            try {
+                Method getVh = parent.getClass().getMethod("getChildViewHolder", View.class);
+                Object vh = getVh.invoke(parent, view);
+                if (vh != null) {
+                    props.put(prop("rv_view_holder", "ViewHolder", "Identity", "String",
+                            vh.getClass().getName(), false, null));
+                    Object pos = ComposeInspector.invokeZeroArg(vh, "getBindingAdapterPosition");
+                    if (pos == null) pos = ComposeInspector.invokeZeroArg(vh, "getAdapterPosition");
+                    if (pos instanceof Integer) {
+                        props.put(prop("rv_position", "AdapterPos", "Identity", "Int", pos, false, null));
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (view instanceof android.webkit.WebView) {
+            android.webkit.WebView wv = (android.webkit.WebView) view;
+            String url = wv.getUrl();
+            if (url != null && !url.isEmpty()) {
+                props.put(prop("web_url", "WebView URL", "Identity", "String", url, false, null));
+            }
+            String title = wv.getTitle();
+            if (title != null && !title.isEmpty()) {
+                props.put(prop("web_title", "WebView Title", "Identity", "String", title, false, null));
+            }
+            props.put(prop("web_progress", "Progress", "Identity", "Int", wv.getProgress(), false, null));
+        }
+
         // Custom View reflected getter/setter properties (skip GONE views to reduce main-thread overhead)
         if (isCustomView(view) && view.getVisibility() != View.GONE) {
             collectCustomProperties(view, props);
