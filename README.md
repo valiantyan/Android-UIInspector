@@ -18,9 +18,17 @@
 # 1. 编译端侧零配置探针（约 2 秒，需本地 Android SDK/NDK 与 JDK/Android Studio JBR）
 ./scripts/build-agent.sh
 
-# 2. 启动 Rust + GPUI 桌面应用
+# 2. 运行质量门禁（格式、Clippy 与单元测试）
+./scripts/check.sh
+
+# 3. 启动 Rust + GPUI 桌面应用
 cargo run -p inspector-app
 ```
+
+## 工程规范与协作流程
+
+- **架构与不变量**：详见 [docs/architecture.md](./docs/architecture.md) 与 [docs/invariants.md](./docs/invariants.md)。
+- **Issue → PR 工作流**：所有 Bug 修复、自动化 E2E 发现的缺陷与新需求均先在 GitHub 创建 Issue，在特性分支完成修复并跑通 `./scripts/check.sh` 与 E2E 验证后提交 PR（关联 `Closes #<id>`），等待 CI 全绿后合入 `main`。详见 [docs/workflow.md](./docs/workflow.md) 与 [AGENTS.md](./AGENTS.md)。
 
 ## 开源协议
 

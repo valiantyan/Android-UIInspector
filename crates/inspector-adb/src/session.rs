@@ -26,7 +26,7 @@ pub enum ConnectionMode {
 
 enum ResponseItem {
     Message {
-        msg: AgentMessage,
+        msg: Box<AgentMessage>,
         png: Option<Vec<u8>>,
     },
     Error(String),
@@ -57,8 +57,15 @@ impl AgentClient {
         Self::connect_forwarded(serial, local_port, Duration::from_millis(250))
     }
 
-    fn attach(device: &DeviceInfo, proc: &ProcessInfo) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
-        let base_pkg = proc.package_name.split(':').next().unwrap_or(&proc.package_name);
+    fn attach(
+        device: &DeviceInfo,
+        proc: &ProcessInfo,
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        let base_pkg = proc
+            .package_name
+            .split(':')
+            .next()
+            .unwrap_or(&proc.package_name);
         let socket_name = format!("aui_{}", proc.pid);
 
         // Reuse an already-attached probe if this PID is already listening (avoids re-attaching)
@@ -66,9 +73,8 @@ impl AgentClient {
             return Ok(existing);
         }
 
-        let (abi_name, loader_bytes) = loader_for_abi(&device.abi).ok_or_else(|| {
-            io::Error::other(format!("Unsupported device ABI: '{}'", device.abi))
-        })?;
+        let (abi_name, loader_bytes) = loader_for_abi(&device.abi)
+            .ok_or_else(|| io::Error::other(format!("Unsupported device ABI: '{}'", device.abi)))?;
 
         let so_hash = short_hash(loader_bytes);
         let dex_hash = short_hash(AGENT_DEX);
@@ -89,8 +95,20 @@ impl AgentClient {
 
         let tmp_so = format!("/data/local/tmp/{so_name}");
         let tmp_dex = format!("/data/local/tmp/{dex_name}");
-        run_adb(&["-s", &device.serial, "push", &host_so.to_string_lossy(), &tmp_so])?;
-        run_adb(&["-s", &device.serial, "push", &host_dex.to_string_lossy(), &tmp_dex])?;
+        run_adb(&[
+            "-s",
+            &device.serial,
+            "push",
+            &host_so.to_string_lossy(),
+            &tmp_so,
+        ])?;
+        run_adb(&[
+            "-s",
+            &device.serial,
+            "push",
+            &host_dex.to_string_lossy(),
+            &tmp_dex,
+        ])?;
 
         // Never truncate/overwrite an already-mapped .so in-place: copy atomically only if missing
         let copy_cmd = format!(
@@ -98,9 +116,10 @@ impl AgentClient {
         );
         run_adb(&["-s", &device.serial, "shell", &copy_cmd])?;
 
-        let app_data_dir = run_adb_text(&["-s", &device.serial, "shell", "run-as", base_pkg, "pwd"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| format!("/data/data/{base_pkg}"));
+        let app_data_dir =
+            run_adb_text(&["-s", &device.serial, "shell", "run-as", base_pkg, "pwd"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| format!("/data/data/{base_pkg}"));
 
         let remote_so = format!("{app_data_dir}/code_cache/{so_name}");
         let remote_dex = format!("{app_data_dir}/code_cache/{dex_name}");
@@ -164,43 +183,49 @@ impl AgentClient {
         let (resp_tx, resp_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
-        thread::spawn(move || loop {
-            match read_frame(&mut reader) {
-                Ok((FRAME_JSON, payload)) => {
-                    match serde_json::from_slice::<AgentMessage>(&payload) {
-                        Ok(AgentMessage::PageChanged { reason }) => {
-                            let _ = event_tx.send(SessionEvent::PageChanged { reason });
-                        }
-                        Ok(msg) => {
-                            let needs_png = matches!(
-                                &msg,
-                                AgentMessage::Snapshot {
-                                    has_screenshot_frame: true,
-                                    ..
-                                }
-                            );
-                            let png = if needs_png {
-                                match read_frame(&mut reader) {
-                                    Ok((FRAME_PNG, bytes)) => Some(bytes),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let _ = resp_tx.send(ResponseItem::Message { msg, png });
-                        }
-                        Err(e) => {
-                            let _ = resp_tx.send(ResponseItem::Error(format!("Decode error: {e}")));
+        thread::spawn(move || {
+            loop {
+                match read_frame(&mut reader) {
+                    Ok((FRAME_JSON, payload)) => {
+                        match serde_json::from_slice::<AgentMessage>(&payload) {
+                            Ok(AgentMessage::PageChanged { reason }) => {
+                                let _ = event_tx.send(SessionEvent::PageChanged { reason });
+                            }
+                            Ok(msg) => {
+                                let needs_png = matches!(
+                                    &msg,
+                                    AgentMessage::Snapshot {
+                                        has_screenshot_frame: true,
+                                        ..
+                                    }
+                                );
+                                let png = if needs_png {
+                                    match read_frame(&mut reader) {
+                                        Ok((FRAME_PNG, bytes)) => Some(bytes),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = resp_tx.send(ResponseItem::Message {
+                                    msg: Box::new(msg),
+                                    png,
+                                });
+                            }
+                            Err(e) => {
+                                let _ =
+                                    resp_tx.send(ResponseItem::Error(format!("Decode error: {e}")));
+                            }
                         }
                     }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = event_tx.send(SessionEvent::Disconnected {
-                        reason: e.to_string(),
-                    });
-                    let _ = resp_tx.send(ResponseItem::Error(e.to_string()));
-                    break;
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = event_tx.send(SessionEvent::Disconnected {
+                            reason: e.to_string(),
+                        });
+                        let _ = resp_tx.send(ResponseItem::Error(e.to_string()));
+                        break;
+                    }
                 }
             }
         });
@@ -216,14 +241,23 @@ impl AgentClient {
 
     fn request(&self, req: &AgentRequest) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
         {
-            let mut w = self.writer.lock().map_err(|_| io::Error::other("writer poisoned"))?;
+            let mut w = self
+                .writer
+                .lock()
+                .map_err(|_| io::Error::other("writer poisoned"))?;
             write_json_frame(&mut *w, req)?;
         }
-        let rx = self.resp_rx.lock().map_err(|_| io::Error::other("rx poisoned"))?;
+        let rx = self
+            .resp_rx
+            .lock()
+            .map_err(|_| io::Error::other("rx poisoned"))?;
         match rx.recv_timeout(Duration::from_secs(8)) {
-            Ok(ResponseItem::Message { msg, png }) => Ok((msg, png)),
+            Ok(ResponseItem::Message { msg, png }) => Ok((*msg, png)),
             Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
-            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "Agent response timed out")),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Agent response timed out",
+            )),
         }
     }
 }
@@ -247,14 +281,19 @@ fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
     write_json_frame(&mut stream, &AgentRequest::Ping)?;
     let (kind, payload) = read_frame(&mut stream)?;
     if kind != FRAME_JSON {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected JSON Pong frame"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected JSON Pong frame",
+        ));
     }
     match serde_json::from_slice::<AgentMessage>(&payload) {
         Ok(AgentMessage::Pong) => {
             let _ = stream.set_read_timeout(None);
             Ok(stream)
         }
-        Ok(other) => Err(io::Error::other(format!("Unexpected ping reply: {other:?}"))),
+        Ok(other) => Err(io::Error::other(format!(
+            "Unexpected ping reply: {other:?}"
+        ))),
         Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
     }
 }
@@ -292,7 +331,10 @@ impl InspectorSession {
                     ));
                 }
                 Err(err) => {
-                    eprintln!("[inspector-adb] Agent attach failed for {}: {err}", proc.package_name);
+                    eprintln!(
+                        "[inspector-adb] Agent attach failed for {}: {err}",
+                        proc.package_name
+                    );
                     let (_tx, rx) = mpsc::channel();
                     return Ok((
                         Self {
@@ -338,7 +380,9 @@ impl InspectorSession {
                     include_screenshot: true,
                 })?;
                 match msg {
-                    AgentMessage::Snapshot { snapshot, .. } => Ok((snapshot, png.unwrap_or_default())),
+                    AgentMessage::Snapshot { snapshot, .. } => {
+                        Ok((snapshot, png.unwrap_or_default()))
+                    }
                     AgentMessage::Error { message } => Err(io::Error::other(message)),
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
@@ -366,9 +410,11 @@ impl InspectorSession {
                 })?;
                 match msg {
                     AgentMessage::PropertyUpdated { ok: true, node, .. } => Ok(node),
-                    AgentMessage::PropertyUpdated { ok: false, error, .. } => {
-                        Err(io::Error::other(error.unwrap_or_else(|| "Property update failed".into())))
-                    }
+                    AgentMessage::PropertyUpdated {
+                        ok: false, error, ..
+                    } => Err(io::Error::other(
+                        error.unwrap_or_else(|| "Property update failed".into()),
+                    )),
                     AgentMessage::Error { message } => Err(io::Error::other(message)),
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }

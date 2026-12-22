@@ -4,10 +4,13 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
-pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<InspectorApp>) -> impl IntoElement {
-    let can_start = !app.busy
-        && app.selected_device_idx.is_some()
-        && app.selected_process_idx.is_some();
+pub fn render(
+    app: &InspectorApp,
+    _window: &mut Window,
+    cx: &mut Context<InspectorApp>,
+) -> impl IntoElement {
+    let can_start =
+        !app.busy && app.selected_device_idx.is_some() && app.selected_process_idx.is_some();
 
     let device_section = div()
         .flex()
@@ -37,8 +40,14 @@ pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<Inspect
                         .hover(|s| s.border_color(rgb(0x38bdf8)))
                         .cursor_pointer()
                         .text_xs()
-                        .on_click(cx.listener(|this, _, window, cx| this.refresh_devices(window, cx)))
-                        .child(if app.busy { "扫描中..." } else { "重新扫描设备与 App" }),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.refresh_devices(window, cx)),
+                        )
+                        .child(if app.busy {
+                            "扫描中..."
+                        } else {
+                            "重新扫描设备与 App"
+                        }),
                 ),
         )
         .child(if app.devices.is_empty() {
@@ -70,7 +79,11 @@ pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<Inspect
                         .hover(|s| s.border_color(rgb(0x38bdf8)))
                         .cursor_pointer()
                         .text_xs()
-                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_device(idx, window, cx);
                         }))
@@ -198,7 +211,13 @@ pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<Inspect
         .source_config
         .ide_path
         .as_ref()
-        .map(|p| format!("{}  ({})", app.source_config.ide_display_name(), p.display()))
+        .map(|p| {
+            format!(
+                "{}  ({})",
+                app.source_config.ide_display_name(),
+                p.display()
+            )
+        })
         .unwrap_or_else(|| "未选择 IDE 应用（点击右侧按钮从本机应用选择）".to_string());
 
     let source_section = div()
@@ -344,14 +363,22 @@ pub fn render(app: &InspectorApp, _window: &mut Window, cx: &mut Context<Inspect
         .w_full()
         .py_2p5()
         .rounded_lg()
-        .bg(if can_start { rgb(0x2563eb) } else { rgb(0x1e293b) })
+        .bg(if can_start {
+            rgb(0x2563eb)
+        } else {
+            rgb(0x1e293b)
+        })
         .hover(|s| if can_start { s.bg(rgb(0x3b82f6)) } else { s })
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .font_weight(FontWeight::BOLD)
-        .text_color(if can_start { rgb(0xffffff) } else { rgb(0x64748b) })
+        .text_color(if can_start {
+            rgb(0xffffff)
+        } else {
+            rgb(0x64748b)
+        })
         .on_click(cx.listener(move |this, _, window, cx| {
             if can_start {
                 this.start_debugging(window, cx);

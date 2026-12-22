@@ -35,11 +35,11 @@ fn main() {
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => {
                 eprintln!("[inspector-app] window opened and activated");
-                let _ = cx.update(|cx| cx.activate(true));
+                cx.update(|cx| cx.activate(true));
             }
             Err(err) => {
                 eprintln!("[inspector-app] failed to open window: {err:#}");
-                let _ = cx.update(|cx| cx.quit());
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();

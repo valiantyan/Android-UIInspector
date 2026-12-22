@@ -54,10 +54,18 @@ fn main() {
     if hal_noise.is_empty() {
         rep.pass(
             "1.Device&HALFilter",
-            format!("{} ({}), {} user apps, 0 HAL noise", device.model, device.abi, procs.len()),
+            format!(
+                "{} ({}), {} user apps, 0 HAL noise",
+                device.model,
+                device.abi,
+                procs.len()
+            ),
         );
     } else {
-        rep.fail("1.Device&HALFilter", format!("Found {} HAL entries", hal_noise.len()));
+        rep.fail(
+            "1.Device&HALFilter",
+            format!("Found {} HAL entries", hal_noise.len()),
+        );
     }
 
     let proc = procs
@@ -81,29 +89,47 @@ fn main() {
                     (true, Ok((s, png)), Err(_)) if s.read_only_mode && png.len() > 5000 => {
                         rep.pass(
                             "2.ReleaseFallback",
-                            format!("{} -> ReadOnlyFallback, {} windows, PNG {}KB, edits blocked", rel_proc.package_name, s.windows.len(), png.len() / 1024),
+                            format!(
+                                "{} -> ReadOnlyFallback, {} windows, PNG {}KB, edits blocked",
+                                rel_proc.package_name,
+                                s.windows.len(),
+                                png.len() / 1024
+                            ),
                         );
                     }
-                    other => rep.fail("2.ReleaseFallback", format!("Unexpected fallback result: {other:?}")),
+                    other => rep.fail(
+                        "2.ReleaseFallback",
+                        format!("Unexpected fallback result: {other:?}"),
+                    ),
                 }
             }
             Err(e) => rep.fail("2.ReleaseFallback", format!("Connect failed: {e}")),
         }
     } else {
-        rep.fail("2.ReleaseFallback", "No non-debuggable app available to test fallback");
+        rep.fail(
+            "2.ReleaseFallback",
+            "No non-debuggable app available to test fallback",
+        );
     }
 
     // 3. Attach + Reconnect Stability (drop old client AFTER new client connects to test listener-race fix)
     println!("\n=== [3/14] Zero-Config Attach + Reconnect Idempotency ===");
     let (s1, _) = InspectorSession::connect_auto(device, &proc).expect("connect 1 failed");
     let m1 = s1.mode().clone();
-    let (session, event_rx) = InspectorSession::connect_auto(device, &proc).expect("connect 2 failed");
+    let (session, event_rx) =
+        InspectorSession::connect_auto(device, &proc).expect("connect 2 failed");
     drop(s1);
     thread::sleep(Duration::from_millis(150));
     if m1 == ConnectionMode::AgentAttached && session.mode() == &ConnectionMode::AgentAttached {
-        rep.pass("3.Attach&Reconnect", format!("Both connects AgentAttached on PID {}", proc.pid));
+        rep.pass(
+            "3.Attach&Reconnect",
+            format!("Both connects AgentAttached on PID {}", proc.pid),
+        );
     } else {
-        rep.fail("3.Attach&Reconnect", format!("m1={m1:?}, m2={:?}", session.mode()));
+        rep.fail(
+            "3.Attach&Reconnect",
+            format!("m1={m1:?}, m2={:?}", session.mode()),
+        );
         return;
     }
 
@@ -129,23 +155,37 @@ fn main() {
     for leaf in &on_screen_leaves {
         let cx = (leaf.bounds.left + leaf.bounds.right) / 2;
         let cy = (leaf.bounds.top + leaf.bounds.bottom) / 2;
-        if let Some(hit_id) = snap.hit_test(cx, cy) {
-            if let Some(hit_node) = snap.find_node(hit_id) {
-                if hit_node.bounds.contains(cx, cy) && !snap.ancestor_ids(hit_id).is_empty() {
-                    hit_ok += 1;
-                }
-            }
+        if let Some(hit_id) = snap.hit_test(cx, cy)
+            && let Some(hit_node) = snap.find_node(hit_id)
+            && hit_node.bounds.contains(cx, cy)
+            && !snap.ancestor_ids(hit_id).is_empty()
+        {
+            hit_ok += 1;
         }
     }
     if aspect_diff < 0.02 && hit_ok == on_screen_leaves.len() && !on_screen_leaves.is_empty() {
         rep.pass(
             "4.Screen&HitTest",
-            format!("screen={}x{}, png={}x{}, {hit_ok}/{} leaf hit-tests accurate", snap.screen_width, snap.screen_height, png_w, png_h, on_screen_leaves.len()),
+            format!(
+                "screen={}x{}, png={}x{}, {hit_ok}/{} leaf hit-tests accurate",
+                snap.screen_width,
+                snap.screen_height,
+                png_w,
+                png_h,
+                on_screen_leaves.len()
+            ),
         );
     } else {
         rep.fail(
             "4.Screen&HitTest",
-            format!("screen={}x{}, png={}x{}, aspect_diff={aspect_diff:.4}, hit_ok={hit_ok}/{}", snap.screen_width, snap.screen_height, png_w, png_h, on_screen_leaves.len()),
+            format!(
+                "screen={}x{}, png={}x{}, aspect_diff={aspect_diff:.4}, hit_ok={hit_ok}/{}",
+                snap.screen_width,
+                snap.screen_height,
+                png_w,
+                png_h,
+                on_screen_leaves.len()
+            ),
         );
     }
 
@@ -158,19 +198,29 @@ fn main() {
                 && n.kind == NodeKind::XmlView
                 && n.res_id_name.is_some()
                 && is_on_screen(n, &snap)
-                && n.properties.iter().any(|p| p.key == "text_size_sp" && p.editable)
-                && n.properties.iter().any(|p| p.key == "margin_left" && p.editable)
+                && n.properties
+                    .iter()
+                    .any(|p| p.key == "text_size_sp" && p.editable)
+                && n.properties
+                    .iter()
+                    .any(|p| p.key == "margin_left" && p.editable)
         })
         .expect("No editable TextView with margins found on screen")
         .clone();
-    println!("  Target TextView: #{} {} (@id/{:?})", tv.node_id, tv.simple_name, tv.res_id_name);
+    println!(
+        "  Target TextView: #{} {} (@id/{:?})",
+        tv.node_id, tv.simple_name, tv.res_id_name
+    );
 
     // 5. Read-Only Guard
     println!("\n=== [5/14] Read-Only Property Guard (res_id, class_name) ===");
     let r1 = session.set_property(tv.node_id, "res_id", PropertyValue::String("x".into()));
     let r2 = session.set_property(tv.node_id, "class_name", PropertyValue::String("x".into()));
     if r1.is_err() && r2.is_err() {
-        rep.pass("5.ReadOnlyGuard", "res_id and class_name mutations properly rejected");
+        rep.pass(
+            "5.ReadOnlyGuard",
+            "res_id and class_name mutations properly rejected",
+        );
     } else {
         rep.fail("5.ReadOnlyGuard", format!("r1={r1:?}, r2={r2:?}"));
     }
@@ -193,8 +243,12 @@ fn main() {
     thread::sleep(Duration::from_millis(120));
     let (s_lay, _) = session.fetch_snapshot().unwrap();
     let n_lay = s_lay.find_node(tv.node_id).unwrap();
-    if get_int(n_lay, "width") != Some(240) { layout_errs.push(format!("width got {:?}", get_int(n_lay, "width"))); }
-    if get_int(n_lay, "height") != Some(110) { layout_errs.push(format!("height got {:?}", get_int(n_lay, "height"))); }
+    if get_int(n_lay, "width") != Some(240) {
+        layout_errs.push(format!("width got {:?}", get_int(n_lay, "width")));
+    }
+    if get_int(n_lay, "height") != Some(110) {
+        layout_errs.push(format!("height got {:?}", get_int(n_lay, "height")));
+    }
     if get_str(n_lay, "visibility").as_deref() != Some("INVISIBLE") {
         layout_errs.push(format!("visibility got {:?}", get_str(n_lay, "visibility")));
     }
@@ -214,7 +268,10 @@ fn main() {
         ));
     }
     if layout_errs.is_empty() {
-        rep.pass("6.Layout&Visibility", "width/height/visibility mutated & reset_node restored cleanly");
+        rep.pass(
+            "6.Layout&Visibility",
+            "width/height/visibility mutated & reset_node restored cleanly",
+        );
     } else {
         rep.fail("6.Layout&Visibility", layout_errs.join("; "));
     }
@@ -222,8 +279,14 @@ fn main() {
     // 7. All 8 Spacing Properties (padding_*, margin_*)
     println!("\n=== [7/14] All 8 Spacing Properties (Padding + Margin) ===");
     let spacing_keys = [
-        "padding_left", "padding_top", "padding_right", "padding_bottom",
-        "margin_left", "margin_top", "margin_right", "margin_bottom",
+        "padding_left",
+        "padding_top",
+        "padding_right",
+        "padding_bottom",
+        "margin_left",
+        "margin_top",
+        "margin_right",
+        "margin_bottom",
     ];
     let orig_spacing: Vec<(String, i64)> = spacing_keys
         .iter()
@@ -240,7 +303,11 @@ fn main() {
     let n_sp = s_sp.find_node(tv.node_id).unwrap();
     for (k, orig) in &orig_spacing {
         if get_int(n_sp, k) != Some(orig + 14) {
-            sp_errs.push(format!("{k} expected {}, got {:?}", orig + 14, get_int(n_sp, k)));
+            sp_errs.push(format!(
+                "{k} expected {}, got {:?}",
+                orig + 14,
+                get_int(n_sp, k)
+            ));
         }
     }
     let _ = session.reset_node(tv.node_id);
@@ -249,17 +316,25 @@ fn main() {
     let n_sp_back = s_sp_back.find_node(tv.node_id).unwrap();
     for (k, orig) in &orig_spacing {
         if get_int(n_sp_back, k) != Some(*orig) {
-            sp_errs.push(format!("reset {k} expected {orig}, got {:?}", get_int(n_sp_back, k)));
+            sp_errs.push(format!(
+                "reset {k} expected {orig}, got {:?}",
+                get_int(n_sp_back, k)
+            ));
         }
     }
     if sp_errs.is_empty() {
-        rep.pass("7.Spacing8Props", "All 4 paddings + 4 margins mutated & restored");
+        rep.pass(
+            "7.Spacing8Props",
+            "All 4 paddings + 4 margins mutated & restored",
+        );
     } else {
         rep.fail("7.Spacing8Props", sp_errs.join("; "));
     }
 
     // 8. Color & Appearance + Typography (bg_color, alpha, text, text_color, text_size_sp)
-    println!("\n=== [8/14] Appearance & Typography (bg_color/alpha/text/text_color/text_size_sp) ===");
+    println!(
+        "\n=== [8/14] Appearance & Typography (bg_color/alpha/text/text_color/text_size_sp) ==="
+    );
     let orig_bg = get_color(&tv, "bg_color").unwrap_or_else(|| "#00000000".into());
     let orig_text = get_str(&tv, "text").unwrap_or_default();
     let orig_tc = get_color(&tv, "text_color").unwrap();
@@ -279,11 +354,24 @@ fn main() {
     thread::sleep(Duration::from_millis(120));
     let (s_ty, _) = session.fetch_snapshot().unwrap();
     let n_ty = s_ty.find_node(tv.node_id).unwrap();
-    if get_color(n_ty, "bg_color").as_deref() != Some("#CCFF5500") { ty_errs.push(format!("bg_color={:?}", get_color(n_ty, "bg_color"))); }
-    if (get_float(n_ty, "alpha").unwrap_or(0.0) - 0.65).abs() > 0.05 { ty_errs.push(format!("alpha={:?}", get_float(n_ty, "alpha"))); }
-    if get_str(n_ty, "text").as_deref() != Some("E2E热重载验证") { ty_errs.push(format!("text={:?}", get_str(n_ty, "text"))); }
-    if get_color(n_ty, "text_color").as_deref() != Some("#FF00FF88") { ty_errs.push(format!("text_color={:?}", get_color(n_ty, "text_color"))); }
-    if (get_float(n_ty, "text_size_sp").unwrap_or(0.0) - (orig_ts + 5.0)).abs() > 0.2 { ty_errs.push(format!("text_size_sp={:?}", get_float(n_ty, "text_size_sp"))); }
+    if get_color(n_ty, "bg_color").as_deref() != Some("#CCFF5500") {
+        ty_errs.push(format!("bg_color={:?}", get_color(n_ty, "bg_color")));
+    }
+    if (get_float(n_ty, "alpha").unwrap_or(0.0) - 0.65).abs() > 0.05 {
+        ty_errs.push(format!("alpha={:?}", get_float(n_ty, "alpha")));
+    }
+    if get_str(n_ty, "text").as_deref() != Some("E2E热重载验证") {
+        ty_errs.push(format!("text={:?}", get_str(n_ty, "text")));
+    }
+    if get_color(n_ty, "text_color").as_deref() != Some("#FF00FF88") {
+        ty_errs.push(format!("text_color={:?}", get_color(n_ty, "text_color")));
+    }
+    if (get_float(n_ty, "text_size_sp").unwrap_or(0.0) - (orig_ts + 5.0)).abs() > 0.2 {
+        ty_errs.push(format!(
+            "text_size_sp={:?}",
+            get_float(n_ty, "text_size_sp")
+        ));
+    }
     let _ = session.reset_node(tv.node_id);
     thread::sleep(Duration::from_millis(100));
     let (s_ty_back, _) = session.fetch_snapshot().unwrap();
@@ -292,10 +380,18 @@ fn main() {
         || get_color(n_ty_back, "text_color").as_deref() != Some(orig_tc.as_str())
         || get_color(n_ty_back, "bg_color").as_deref() != Some(orig_bg.as_str())
     {
-        ty_errs.push(format!("reset mismatch: text={:?}, tc={:?}, bg={:?}", get_str(n_ty_back, "text"), get_color(n_ty_back, "text_color"), get_color(n_ty_back, "bg_color")));
+        ty_errs.push(format!(
+            "reset mismatch: text={:?}, tc={:?}, bg={:?}",
+            get_str(n_ty_back, "text"),
+            get_color(n_ty_back, "text_color"),
+            get_color(n_ty_back, "bg_color")
+        ));
     }
     if ty_errs.is_empty() {
-        rep.pass("8.Appearance&Typography", "bg_color(alpha)/alpha/text/text_color/text_size_sp mutated & restored");
+        rep.pass(
+            "8.Appearance&Typography",
+            "bg_color(alpha)/alpha/text/text_color/text_size_sp mutated & restored",
+        );
     } else {
         rep.fail("8.Appearance&Typography", ty_errs.join("; "));
     }
@@ -303,9 +399,13 @@ fn main() {
     // 9. All 7 Transform Properties
     println!("\n=== [9/14] All 7 Transform Properties (scale/rotation/translation) ===");
     let transforms = [
-        ("scale_x", 1.2), ("scale_y", 0.85), ("rotation", 18.0),
-        ("rotation_x", 10.0), ("rotation_y", -10.0),
-        ("translation_x", 20.0), ("translation_y", -15.0),
+        ("scale_x", 1.2),
+        ("scale_y", 0.85),
+        ("rotation", 18.0),
+        ("rotation_x", 10.0),
+        ("rotation_y", -10.0),
+        ("translation_x", 20.0),
+        ("translation_y", -15.0),
     ];
     let mut tr_errs = Vec::new();
     for (k, val) in transforms {
@@ -332,7 +432,10 @@ fn main() {
         tr_errs.push("reset_all failed to restore transforms".into());
     }
     if tr_errs.is_empty() {
-        rep.pass("9.Transforms7Props", "All 7 transform properties mutated & reset_all restored");
+        rep.pass(
+            "9.Transforms7Props",
+            "All 7 transform properties mutated & reset_all restored",
+        );
     } else {
         rep.fail("9.Transforms7Props", tr_errs.join("; "));
     }
@@ -340,10 +443,16 @@ fn main() {
     // 10. CustomView Reflected Property Mutation & Restore
     println!("\n=== [10/14] CustomView Reflected Property Hot-Reload & Restore ===");
     let custom_target = all_nodes.iter().copied().find_map(|n| {
-        if n.kind != NodeKind::CustomView { return None; }
+        if n.kind != NodeKind::CustomView {
+            return None;
+        }
         n.properties
             .iter()
-            .find(|p| p.group == PropertyGroup::Custom && p.editable && matches!(p.value, PropertyValue::Float(_) | PropertyValue::Int(_)))
+            .find(|p| {
+                p.group == PropertyGroup::Custom
+                    && p.editable
+                    && matches!(p.value, PropertyValue::Float(_) | PropertyValue::Int(_))
+            })
             .map(|p| (n.clone(), p.clone()))
     });
     if let Some((cv_node, cv_prop)) = custom_target {
@@ -364,16 +473,28 @@ fn main() {
                 if edited_val.as_ref() == Some(&new_val) && restored >= 1 {
                     rep.pass(
                         "10.CustomViewMutate",
-                        format!("{} {} {:?} -> {:?} -> restored ({restored})", cv_node.simple_name, cv_prop.key, cv_prop.value, edited_val),
+                        format!(
+                            "{} {} {:?} -> {:?} -> restored ({restored})",
+                            cv_node.simple_name, cv_prop.key, cv_prop.value, edited_val
+                        ),
                     );
                 } else {
-                    rep.fail("10.CustomViewMutate", format!("got {:?}, restored={restored}", edited_val));
+                    rep.fail(
+                        "10.CustomViewMutate",
+                        format!("got {:?}, restored={restored}", edited_val),
+                    );
                 }
             }
-            Err(e) => rep.fail("10.CustomViewMutate", format!("set {} failed: {e}", cv_prop.key)),
+            Err(e) => rep.fail(
+                "10.CustomViewMutate",
+                format!("set {} failed: {e}", cv_prop.key),
+            ),
         }
     } else {
-        rep.fail("10.CustomViewMutate", "No editable numeric CustomView property found");
+        rep.fail(
+            "10.CustomViewMutate",
+            "No editable numeric CustomView property found",
+        );
     }
 
     // 11. Dialog / PopupWindow + Auto PageChanged Push Event (tap comment button on phone!)
@@ -389,7 +510,15 @@ fn main() {
         let bx = (btn.bounds.left + btn.bounds.right) / 2;
         let by = (btn.bounds.top + btn.bounds.bottom) / 2;
         let _ = Command::new("adb")
-            .args(["-s", &device.serial, "shell", "input", "tap", &bx.to_string(), &by.to_string()])
+            .args([
+                "-s",
+                &device.serial,
+                "shell",
+                "input",
+                "tap",
+                &bx.to_string(),
+                &by.to_string(),
+            ])
             .status();
 
         let pushed_open = wait_for_page_changed(&event_rx, Duration::from_secs(3));
@@ -410,7 +539,10 @@ fn main() {
         let pushed_close = wait_for_page_changed(&event_rx, Duration::from_secs(3));
         thread::sleep(Duration::from_millis(300));
         let (snap_after_back, _) = session.fetch_snapshot().unwrap();
-        println!("  BACK -> pushed={pushed_close:?}, windows_after={}", snap_after_back.windows.len());
+        println!(
+            "  BACK -> pushed={pushed_close:?}, windows_after={}",
+            snap_after_back.windows.len()
+        );
 
         let has_dialog = snap_dialog
             .windows
@@ -419,7 +551,10 @@ fn main() {
         if snap_dialog.windows.len() >= 2 && has_dialog && pushed_open.is_some() {
             rep.pass(
                 "11.MultiWindow&AutoPush",
-                format!("Opened Dialog window {:?}, PageChanged pushed ({:?} / {:?})", win_summary, pushed_open, pushed_close),
+                format!(
+                    "Opened Dialog window {:?}, PageChanged pushed ({:?} / {:?})",
+                    win_summary, pushed_open, pushed_close
+                ),
             );
         } else {
             rep.fail(
@@ -428,7 +563,10 @@ fn main() {
             );
         }
     } else {
-        rep.fail("11.MultiWindow&AutoPush", "vansound_comment_icon not visible on screen");
+        rep.fail(
+            "11.MultiWindow&AutoPush",
+            "vansound_comment_icon not visible on screen",
+        );
     }
 
     // 12. Source Resolution Accuracy Audit (XML + Fragment + CustomView + Inner Class + Framework ID)
@@ -437,17 +575,20 @@ fn main() {
     // 12a. Check framework android.R.id.content does NOT mis-resolve to random app layout!
     if let Some(android_content) = all_nodes.iter().copied().find(|n| {
         n.res_id_name.as_deref() == Some("android:content") && n.source_layout_res.is_none()
-    }) {
-        if let Some(loc) = resolve_node_source(repo_root, android_content) {
-            src_issues.push(format!(
-                "False positive: framework @android:id/content mis-resolved to {}:{}",
-                loc.path.display(),
-                loc.line
-            ));
-        }
+    }) && let Some(loc) = resolve_node_source(repo_root, android_content)
+    {
+        src_issues.push(format!(
+            "False positive: framework @android:id/content mis-resolved to {}:{}",
+            loc.path.display(),
+            loc.line
+        ));
     }
     // 12b. Check inner CustomView class (PlayPageBgView$BackgroundLayer) resolves to inner class line, not outer!
-    if let Some(inner_cv) = all_nodes.iter().copied().find(|n| n.class_name.contains('$') && n.kind == NodeKind::CustomView) {
+    if let Some(inner_cv) = all_nodes
+        .iter()
+        .copied()
+        .find(|n| n.class_name.contains('$') && n.kind == NodeKind::CustomView)
+    {
         if let Some(loc) = resolve_class_fqcn(repo_root, &inner_cv.class_name, "CustomView") {
             let line_txt = read_line(&loc.path, loc.line);
             let inner_simple = inner_cv.class_name.rsplit('$').next().unwrap_or("");
@@ -460,16 +601,28 @@ fn main() {
                 ));
             }
         } else {
-            src_issues.push(format!("Inner class {} failed to resolve", inner_cv.class_name));
+            src_issues.push(format!(
+                "Inner class {} failed to resolve",
+                inner_cv.class_name
+            ));
         }
     }
     // 12c. Check Fragment class resolution
     let mut frag_resolved = 0;
-    for n in all_nodes.iter().copied().filter(|n| n.fragment_name.is_some()) {
+    for n in all_nodes
+        .iter()
+        .copied()
+        .filter(|n| n.fragment_name.is_some())
+    {
         let frag = n.fragment_name.as_deref().unwrap();
         if let Some(loc) = resolve_class_fqcn(repo_root, frag, "Fragment") {
             let line_txt = read_line(&loc.path, loc.line);
-            println!("  Fragment {frag} -> {}:{} | {}", loc.path.file_name().unwrap().to_string_lossy(), loc.line, line_txt.trim());
+            println!(
+                "  Fragment {frag} -> {}:{} | {}",
+                loc.path.file_name().unwrap().to_string_lossy(),
+                loc.line,
+                line_txt.trim()
+            );
             frag_resolved += 1;
         } else {
             src_issues.push(format!("Fragment {frag} did not resolve"));
@@ -482,10 +635,12 @@ fn main() {
         .iter()
         .copied()
         .filter(|n| {
-            n.source_layout_res
+            n.source_layout_res.as_deref().is_some_and(|l| {
+                !l.starts_with("abc_") && !l.starts_with("mtrl_") && !l.starts_with("design_")
+            }) && n
+                .res_id_name
                 .as_deref()
-                .is_some_and(|l| !l.starts_with("abc_") && !l.starts_with("mtrl_") && !l.starts_with("design_"))
-                && n.res_id_name.as_deref().is_some_and(|id| !id.starts_with("android:"))
+                .is_some_and(|id| !id.starts_with("android:"))
         })
         .take(10)
     {
@@ -504,7 +659,10 @@ fn main() {
                 ));
             }
         } else {
-            src_issues.push(format!("XML @id/{:?} in {:?} unresolved", n.res_id_name, n.source_layout_res));
+            src_issues.push(format!(
+                "XML @id/{:?} in {:?} unresolved",
+                n.res_id_name, n.source_layout_res
+            ));
         }
     }
     if src_issues.is_empty() && xml_exact == xml_checked && frag_resolved > 0 {
@@ -526,11 +684,22 @@ fn main() {
         }
     }
     let procs_after = list_processes(&device.serial).expect("list_processes after failed");
-    let alive = procs_after.iter().any(|p| p.package_name == target_pkg && p.pid == proc.pid);
+    let alive = procs_after
+        .iter()
+        .any(|p| p.package_name == target_pkg && p.pid == proc.pid);
     if alive && fatal_logs.is_empty() {
-        rep.pass("13.ZeroCrash&Logcat", format!("PID {} alive throughout all 12 tests, 0 fatal/agent errors", proc.pid));
+        rep.pass(
+            "13.ZeroCrash&Logcat",
+            format!(
+                "PID {} alive throughout all 12 tests, 0 fatal/agent errors",
+                proc.pid
+            ),
+        );
     } else {
-        rep.fail("13.ZeroCrash&Logcat", format!("alive={alive}, fatal_logs={fatal_logs:?}"));
+        rep.fail(
+            "13.ZeroCrash&Logcat",
+            format!("alive={alive}, fatal_logs={fatal_logs:?}"),
+        );
     }
 
     // 14. Clean Reset Verification
@@ -539,7 +708,11 @@ fn main() {
     rep.pass("14.FinalCleanup", "reset_all invoked cleanly");
 
     println!("\n==================== E2E SUMMARY ====================");
-    println!("PASSED: {} / {}", rep.passed.len(), rep.passed.len() + rep.failed.len());
+    println!(
+        "PASSED: {} / {}",
+        rep.passed.len(),
+        rep.passed.len() + rep.failed.len()
+    );
     for (name, reason) in &rep.failed {
         println!("FAILED: {name} -> {reason}");
     }
@@ -548,10 +721,15 @@ fn main() {
     }
 }
 
-fn wait_for_page_changed(rx: &std::sync::mpsc::Receiver<SessionEvent>, timeout: Duration) -> Option<String> {
+fn wait_for_page_changed(
+    rx: &std::sync::mpsc::Receiver<SessionEvent>,
+    timeout: Duration,
+) -> Option<String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(SessionEvent::PageChanged { reason }) = rx.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(SessionEvent::PageChanged { reason }) =
+            rx.recv_timeout(Duration::from_millis(100))
+        {
             return Some(reason);
         }
     }
@@ -560,7 +738,9 @@ fn wait_for_page_changed(rx: &std::sync::mpsc::Receiver<SessionEvent>, timeout: 
 
 fn collect_nodes<'a>(n: &'a UiNode, out: &mut Vec<&'a UiNode>) {
     out.push(n);
-    for c in &n.children { collect_nodes(c, out); }
+    for c in &n.children {
+        collect_nodes(c, out);
+    }
 }
 
 fn is_on_screen(n: &UiNode, snap: &Snapshot) -> bool {
@@ -573,19 +753,45 @@ fn is_on_screen(n: &UiNode, snap: &Snapshot) -> bool {
 }
 
 fn get_int(n: &UiNode, key: &str) -> Option<i64> {
-    n.properties.iter().find(|p| p.key == key).and_then(|p| match p.value { PropertyValue::Int(v) => Some(v), _ => None })
+    n.properties
+        .iter()
+        .find(|p| p.key == key)
+        .and_then(|p| match p.value {
+            PropertyValue::Int(v) => Some(v),
+            _ => None,
+        })
 }
 fn get_float(n: &UiNode, key: &str) -> Option<f64> {
-    n.properties.iter().find(|p| p.key == key).and_then(|p| match p.value { PropertyValue::Float(v) => Some(v), _ => None })
+    n.properties
+        .iter()
+        .find(|p| p.key == key)
+        .and_then(|p| match p.value {
+            PropertyValue::Float(v) => Some(v),
+            _ => None,
+        })
 }
 fn get_str(n: &UiNode, key: &str) -> Option<String> {
-    n.properties.iter().find(|p| p.key == key).and_then(|p| match &p.value { PropertyValue::String(v) => Some(v.clone()), _ => None })
+    n.properties
+        .iter()
+        .find(|p| p.key == key)
+        .and_then(|p| match &p.value {
+            PropertyValue::String(v) => Some(v.clone()),
+            _ => None,
+        })
 }
 fn get_color(n: &UiNode, key: &str) -> Option<String> {
-    n.properties.iter().find(|p| p.key == key).and_then(|p| match &p.value { PropertyValue::Color(v) => Some(v.clone()), _ => None })
+    n.properties
+        .iter()
+        .find(|p| p.key == key)
+        .and_then(|p| match &p.value {
+            PropertyValue::Color(v) => Some(v.clone()),
+            _ => None,
+        })
 }
 fn parse_png_wh(png: &[u8]) -> Option<(i32, i32)> {
-    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" { return None; }
+    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
     Some((
         u32::from_be_bytes([png[16], png[17], png[18], png[19]]) as i32,
         u32::from_be_bytes([png[20], png[21], png[22], png[23]]) as i32,
@@ -594,6 +800,10 @@ fn parse_png_wh(png: &[u8]) -> Option<(i32, i32)> {
 fn read_line(path: &Path, line: usize) -> String {
     fs::read_to_string(path)
         .ok()
-        .and_then(|s| s.lines().nth(line.saturating_sub(1)).map(ToString::to_string))
+        .and_then(|s| {
+            s.lines()
+                .nth(line.saturating_sub(1))
+                .map(ToString::to_string)
+        })
         .unwrap_or_default()
 }

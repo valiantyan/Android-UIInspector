@@ -27,12 +27,11 @@ pub fn capture_fallback_snapshot(
     for cmd in cmds {
         if let Ok(raw_xml) = run_adb(&["-s", serial, "shell", cmd]) {
             let xml_str = String::from_utf8_lossy(&raw_xml);
-            if let Some(xml_clean) = extract_xml_slice(&xml_str) {
-                if let Ok(snapshot) =
+            if let Some(xml_clean) = extract_xml_slice(&xml_str)
+                && let Ok(snapshot) =
                     parse_uiautomator_xml(xml_clean, package_name, pid, screen_w, screen_h)
-                {
-                    return Ok((snapshot, png));
-                }
+            {
+                return Ok((snapshot, png));
             }
         }
     }
@@ -139,7 +138,10 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
     let id = *next_id;
     *next_id += 1;
 
-    let class_name = elem.attribute("class").unwrap_or("android.view.View").to_string();
+    let class_name = elem
+        .attribute("class")
+        .unwrap_or("android.view.View")
+        .to_string();
     let simple_name = class_name
         .rsplit('.')
         .next()
@@ -166,13 +168,38 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
 
     let mut properties = Vec::new();
     if let Some(ref rid) = res_id_name {
-        properties.push(ro_prop("res_id", "View ID", PropertyGroup::Identity, PropertyValue::String(rid.clone())));
+        properties.push(ro_prop(
+            "res_id",
+            "View ID",
+            PropertyGroup::Identity,
+            PropertyValue::String(rid.clone()),
+        ));
     }
-    properties.push(ro_prop("class_name", "Class", PropertyGroup::Identity, PropertyValue::String(class_name.clone())));
-    properties.push(ro_prop("width", "Width (px)", PropertyGroup::Layout, PropertyValue::Int(bounds.width() as i64)));
-    properties.push(ro_prop("height", "Height (px)", PropertyGroup::Layout, PropertyValue::Int(bounds.height() as i64)));
+    properties.push(ro_prop(
+        "class_name",
+        "Class",
+        PropertyGroup::Identity,
+        PropertyValue::String(class_name.clone()),
+    ));
+    properties.push(ro_prop(
+        "width",
+        "Width (px)",
+        PropertyGroup::Layout,
+        PropertyValue::Int(bounds.width() as i64),
+    ));
+    properties.push(ro_prop(
+        "height",
+        "Height (px)",
+        PropertyGroup::Layout,
+        PropertyValue::Int(bounds.height() as i64),
+    ));
     if let Some(ref t) = text {
-        properties.push(ro_prop("text", "Text", PropertyGroup::Typography, PropertyValue::String(t.clone())));
+        properties.push(ro_prop(
+            "text",
+            "Text",
+            PropertyGroup::Typography,
+            PropertyValue::String(t.clone()),
+        ));
     }
 
     let children = elem

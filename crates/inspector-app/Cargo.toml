@@ -13,3 +13,6 @@ inspector-adb = { path = "../inspector-adb" }
 inspector-protocol = { path = "../inspector-protocol" }
 inspector-source = { path = "../inspector-source" }
 serde_json = "1"
+
+[lints]
+workspace = true

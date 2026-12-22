@@ -192,9 +192,7 @@ fn render_row(
             .border_l_4()
             .border_color(rgb(0x22c55e))
     } else {
-        row_el
-            .bg(rgb(0x111827))
-            .hover(|s| s.bg(rgb(0x1e293b)))
+        row_el.bg(rgb(0x111827)).hover(|s| s.bg(rgb(0x1e293b)))
     };
 
     styled_row
@@ -208,7 +206,11 @@ fn render_row(
                     div()
                         .id(SharedString::from(format!("toggle-{node_id}")))
                         .w(px(14.0))
-                        .text_color(if selected { rgb(0x86efac) } else { rgb(0x94a3b8) })
+                        .text_color(if selected {
+                            rgb(0x86efac)
+                        } else {
+                            rgb(0x94a3b8)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_collapse(node_id, cx);
                         }))

@@ -1,0 +1,27 @@
+name: 功能需求 / 架构优化
+description: 提出新功能、体验改进或工程重构任务
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: 需求目标与背景
+      description: 说明要解决的实际痛点与预期收益
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: 方案与变更范围
+      description: 涉及的 crate / 端侧探针 / UI 视图及边界约束
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      placeholder: |
+        - [ ] 单元测试覆盖核心逻辑
+        - [ ] 实机 E2E 或验收清单回归通过
+    validations:
+      required: true

@@ -1,7 +1,8 @@
 use crate::state::InspectorApp;
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
-    ParentElement, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, px, rgb, rgba,
+    ParentElement, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, px, rgb,
+    rgba,
 };
 use inspector_protocol::{Rect, UiNode};
 
@@ -19,13 +20,15 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     let disp_w = (screen_w * scale).round();
     let disp_h = (screen_h * scale).round();
 
-    let selected_bounds = app.selected_node().map(|n| (n.bounds, n.simple_name.clone()));
+    let selected_bounds = app
+        .selected_node()
+        .map(|n| (n.bounds, n.simple_name.clone()));
     let mut overlay_rects: Vec<(Rect, bool)> = Vec::new();
-    if app.show_all_bounds {
-        if let Some(snap) = &app.snapshot {
-            for w in &snap.windows {
-                collect_visible_rects(&w.root, &mut overlay_rects, 0);
-            }
+    if app.show_all_bounds
+        && let Some(snap) = &app.snapshot
+    {
+        for w in &snap.windows {
+            collect_visible_rects(&w.root, &mut overlay_rects, 0);
         }
     }
 
@@ -68,7 +71,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 let local_y: f32 = (ev.position.y - origin.y).into();
                 let dev_x = (local_x / scale).round() as i32;
                 let dev_y = (local_y / scale).round() as i32;
-                if let Some(hit_id) = this.snapshot.as_ref().and_then(|s| s.hit_test(dev_x, dev_y)) {
+                if let Some(hit_id) = this
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.hit_test(dev_x, dev_y))
+                {
                     this.select_node(hit_id, window, cx);
                     this.status_text = format!("画面拾取坐标 ({dev_x}, {dev_y}) → 节点 #{hit_id}");
                     cx.notify();
@@ -176,23 +183,18 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .child("全部边框"),
                 ),
         )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(if app.snapshot.is_some() {
-                    stage.into_any_element()
-                } else {
-                    div()
-                        .p_4()
-                        .text_xs()
-                        .text_color(rgb(0x64748b))
-                        .child("请在顶部选择设备与目标 App，画面与控件树将自动同步。")
-                        .into_any_element()
-                }),
-        )
+        .child(div().flex_1().flex().items_center().justify_center().child(
+            if app.snapshot.is_some() {
+                stage.into_any_element()
+            } else {
+                div()
+                    .p_4()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("请在顶部选择设备与目标 App，画面与控件树将自动同步。")
+                    .into_any_element()
+            },
+        ))
 }
 
 fn collect_visible_rects(node: &UiNode, out: &mut Vec<(Rect, bool)>, depth: usize) {
