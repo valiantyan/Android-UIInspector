@@ -1,4 +1,4 @@
-use super::InspectorApp;
+use super::{AppScreen, BusyOp, InspectorApp};
 use gpui::{Context, Window};
 use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
 use std::time::Duration;
@@ -48,11 +48,6 @@ impl InspectorApp {
                 }
                 this.logcat_watcher = Some(watcher);
                 this.logcat_rx = Some(rx);
-                this.push_adb_log(
-                    LogLevel::Info,
-                    "ADB",
-                    format!("已启动设备 {expected_serial} 实时崩溃与探针日志监听 (logcat)"),
-                );
                 cx.notify();
             });
         })
@@ -83,8 +78,12 @@ impl InspectorApp {
                     }
                     if let Some(reason) = disconnected {
                         this.session_gen = this.session_gen.wrapping_add(1);
+                        this.busy_op = BusyOp::Idle;
                         this.event_rx = None;
                         this.session = None;
+                        if cx.has_global::<crate::ActiveSessionGlobal>() {
+                            cx.global_mut::<crate::ActiveSessionGlobal>().0 = None;
+                        }
                         this.dirty_edits = false;
                         this.dirty_nodes.clear();
                         this.pending_refresh = None;
@@ -100,6 +99,17 @@ impl InspectorApp {
                         && this.auto_refresh
                     {
                         this.refresh_snapshot(Some(reason), window, cx);
+                    }
+
+                    // Auto-rescan on USB hotplug / authorization changes while idle on Launcher
+                    let mut device_changed = false;
+                    if let Some(drx) = &this.device_watch_rx {
+                        while drx.try_recv().is_ok() {
+                            device_changed = true;
+                        }
+                    }
+                    if device_changed && this.screen == AppScreen::Launcher && !this.is_busy() {
+                        this.refresh_devices(window, cx);
                     }
 
                     // Drain bounded batch of real-time logcat entries

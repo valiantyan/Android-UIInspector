@@ -1,4 +1,4 @@
-use crate::discovery::run_adb_timeout;
+use crate::discovery::{run_adb_text_timeout, run_adb_timeout};
 use inspector_protocol::{
     NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
     WindowNode,
@@ -24,6 +24,8 @@ pub fn capture_fallback_snapshot(
     // Capture screenshot and uiautomator XML in parallel to halve latency and reduce skew
     let serial_shot = serial.to_string();
     let shot_handle = thread::spawn(move || capture_screencap_png(&serial_shot));
+    let serial_density = serial.to_string();
+    let density_handle = thread::spawn(move || query_device_density(&serial_density));
 
     let unique_tmp = format!("/data/local/tmp/_aui_u_{}_{pid}.xml", std::process::id());
     let cmds = [
@@ -46,17 +48,31 @@ pub fn capture_fallback_snapshot(
                 let trimmed = raw_text.trim();
                 if !trimmed.is_empty() {
                     last_dump_err = trimmed.lines().next().unwrap_or(trimmed).to_string();
+                    if last_dump_err
+                        .to_ascii_lowercase()
+                        .contains("could not get idle state")
+                    {
+                        break;
+                    }
                 }
             }
             Err(e) => {
                 last_dump_err = e.to_string();
+                let _ = run_adb_timeout(
+                    &["-s", serial, "shell", "rm", "-f", &unique_tmp],
+                    Duration::from_secs(2),
+                );
             }
         }
     }
 
+    let density = density_handle.join().ok().flatten().unwrap_or(3.0);
+    // Tolerate screencap failures (e.g. FLAG_SECURE) so the uiautomator tree remains inspectable
     let raw_png = shot_handle
         .join()
-        .unwrap_or_else(|_| Err(io::Error::other("screencap thread panicked")))?;
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let valid_png = parse_png_dimensions(&raw_png);
     let (screen_w, screen_h) = valid_png.unwrap_or((1080, 2400));
     let png = if valid_png.is_some() {
@@ -66,10 +82,11 @@ pub fn capture_fallback_snapshot(
     };
 
     if let Some(xml_clean) = dump_xml
-        && let Ok(snapshot) =
+        && let Ok(mut snapshot) =
             parse_uiautomator_xml(&xml_clean, package_name, pid, screen_w, screen_h)
         && !snapshot.windows.is_empty()
     {
+        snapshot.density = density;
         return Ok((snapshot, png));
     }
 
@@ -113,8 +130,9 @@ pub fn capture_fallback_snapshot(
             pid,
             screen_width: screen_w,
             screen_height: screen_h,
-            density: 3.0,
+            density,
             read_only_mode: true,
+            dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
                 kind: WindowKind::Activity,
@@ -190,6 +208,7 @@ pub fn parse_uiautomator_xml(
         screen_height: screen_h,
         density: 3.0,
         read_only_mode: true,
+        dirty_node_ids: Vec::new(),
         windows,
     })
 }
@@ -294,6 +313,23 @@ pub fn parse_bounds(raw: &str) -> Option<Rect> {
         right: r.parse().ok()?,
         bottom: b.parse().ok()?,
     })
+}
+
+fn query_device_density(serial: &str) -> Option<f32> {
+    let out = run_adb_text_timeout(
+        &["-s", serial, "shell", "wm", "density"],
+        Duration::from_secs(3),
+    )
+    .ok()?;
+    let dpi = out
+        .lines()
+        .find_map(|line| line.strip_prefix("Override density:"))
+        .or_else(|| {
+            out.lines()
+                .find_map(|line| line.strip_prefix("Physical density:"))
+        })
+        .and_then(|s| s.trim().parse::<f32>().ok())?;
+    (dpi > 0.0).then_some(dpi / 160.0)
 }
 
 fn parse_png_dimensions(png: &[u8]) -> Option<(i32, i32)> {

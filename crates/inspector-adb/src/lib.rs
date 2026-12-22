@@ -4,6 +4,9 @@ mod fallback;
 mod logcat;
 mod session;
 
-pub use discovery::{DeviceInfo, ProcessInfo, list_devices, list_processes, run_adb};
+pub use discovery::{
+    DeviceInfo, ProcessInfo, adb_binary, list_devices, list_processes, run_adb,
+    set_custom_adb_path, watch_device_changes,
+};
 pub use logcat::{AdbLogEntry, LogLevel, LogcatWatcher};
 pub use session::{ConnectionMode, InspectorSession, SessionEvent};

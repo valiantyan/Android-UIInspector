@@ -50,7 +50,33 @@ pub fn render(
                     cx.listener(|this, _, window, cx| this.refresh_devices(window, cx)),
                 )),
         )
-        .child(if app.devices.is_empty() {
+        .child(if let Some(err) = &app.last_scan_error {
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(0x450a0a))
+                .border_1()
+                .border_color(rgb(0x991b1b))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(0xfecaca))
+                        .child(format!("ADB 扫描失败：{err}")),
+                )
+                .child(action_btn(
+                    "launcher-pick-adb",
+                    "选择 adb…",
+                    rgb(0x7f1d1d),
+                    true,
+                    cx.listener(|this, _, window, cx| this.pick_adb_binary(window, cx)),
+                ))
+                .into_any_element()
+        } else if app.devices.is_empty() {
             div()
                 .p_3()
                 .rounded_md()
@@ -59,7 +85,7 @@ pub fn render(
                 .border_color(rgb(0x1e293b))
                 .text_xs()
                 .text_color(rgb(0x64748b))
-                .child("未检测到在线 Android 设备，请开启 USB 调试并连接手机后点击「重新扫描」。")
+                .child("未检测到在线 Android 设备，请开启 USB 调试并连接手机（或先执行 adb connect），插线后将自动刷新。")
                 .into_any_element()
         } else {
             div()
@@ -83,7 +109,11 @@ pub fn render(
                     } else {
                         rgb(0x334155)
                     };
-                    let dev_label = dev.display_label();
+                    let dev_label = if online && dev.sdk_int > 0 && dev.sdk_int < 26 {
+                        format!("{} · 仅只读", dev.display_label())
+                    } else {
+                        dev.display_label()
+                    };
                     let dev_id = SharedString::from(format!("launcher-dev-{idx}"));
                     div()
                         .id(dev_id.clone())
@@ -130,30 +160,104 @@ pub fn render(
                         .text_color(rgb(0x94a3b8))
                         .child("2. 选择运行中的 Debug 应用（双击直连）"),
                 )
-                .child({
-                    let proc_count_text = format!("{} 个可调试应用", app.processes.len());
+                .child(
                     div()
-                        .id("launcher-proc-count")
-                        .role(Role::Label)
-                        .accessibility_id("launcher-proc-count")
-                        .aria_label(proc_count_text.clone())
-                        .text_xs()
-                        .text_color(rgb(0x64748b))
-                        .child(proc_count_text)
-                }),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("launcher-toggle-release")
+                                .role(Role::Button)
+                                .accessibility_id("launcher-toggle-release")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(if app.show_release_apps {
+                                    rgb(0x78350f)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .text_xs()
+                                .text_color(if app.show_release_apps {
+                                    rgb(0xfde68a)
+                                } else {
+                                    rgb(0x94a3b8)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_show_release_apps(window, cx);
+                                }))
+                                .child(if app.show_release_apps {
+                                    "已含 Release (只读)"
+                                } else {
+                                    "显示 Release (只读)"
+                                }),
+                        )
+                        .child({
+                            let proc_count_text = format!("{} 个可调试应用", app.processes.len());
+                            div()
+                                .id("launcher-proc-count")
+                                .role(Role::Label)
+                                .accessibility_id("launcher-proc-count")
+                                .aria_label(proc_count_text.clone())
+                                .text_xs()
+                                .text_color(rgb(0x64748b))
+                                .child(proc_count_text)
+                        }),
+                ),
         )
-        .child(if app.processes.is_empty() {
-            div()
-                .p_4()
-                .rounded_md()
-                .bg(rgb(0x0f172a))
-                .border_1()
-                .border_color(rgb(0x1e293b))
-                .text_xs()
-                .text_color(rgb(0x94a3b8))
-                .child("当前设备没有运行中的 Debug 应用，请先在手机端启动调试版 App 后点击「重新扫描」。")
-                .into_any_element()
-        } else {
+        .child({
+            let sel_dev_offline = app
+                .selected_device_idx
+                .and_then(|i| app.devices.get(i))
+                .filter(|d| !d.is_online());
+            let release_count = app.all_processes.iter().filter(|p| !p.debuggable).count();
+            if let Some(dev) = sel_dev_offline {
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(rgb(0x451a03))
+                    .border_1()
+                    .border_color(rgb(0xb45309))
+                    .text_xs()
+                    .text_color(rgb(0xfde68a))
+                    .child(if dev.state == "unauthorized" {
+                        "该设备尚未完成 USB 调试授权，请在手机屏幕上点击「允许 USB 调试」（授权后会自动刷新）。"
+                    } else {
+                        "该设备当前处于离线状态，请检查 USB 线缆连接或执行 adb reconnect。"
+                    })
+                    .into_any_element()
+            } else if app.processes.is_empty() {
+                div()
+                    .p_4()
+                    .rounded_md()
+                    .bg(rgb(0x0f172a))
+                    .border_1()
+                    .border_color(rgb(0x1e293b))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("当前设备没有运行中的 Debug 应用，请先在手机端启动调试版 App。"),
+                    )
+                    .children((release_count > 0 && !app.show_release_apps).then(|| {
+                        action_btn(
+                            "launcher-show-release-empty",
+                            format!("查看 {release_count} 个 Release (只读)"),
+                            rgb(0x78350f),
+                            true,
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_show_release_apps(window, cx);
+                            }),
+                        )
+                    }))
+                    .into_any_element()
+            } else {
             div()
                 .max_h(px(210.0))
                 .id("launcher-app-list")
@@ -232,6 +336,7 @@ pub fn render(
                         )
                 }))
                 .into_any_element()
+            }
         });
 
     let current_root = app.current_project_root();

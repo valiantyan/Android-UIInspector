@@ -4,6 +4,7 @@ use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
 use inspector_protocol::{PropertyItem, PropertyValue};
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl InspectorApp {
@@ -35,11 +36,14 @@ impl InspectorApp {
 
             if same_node && let Some(existing) = self.prop_editors.get_mut(&key) {
                 existing.value_template = template;
+                let prev_snapshot = existing.snapshot_text.clone();
                 existing.snapshot_text = val_text.clone();
                 let is_focused = existing.input.read(cx).focus_handle(cx).is_focused(window);
                 if !is_focused {
                     let cur = existing.input.read(cx).value().to_string();
-                    if cur != val_text {
+                    // Preserve uncommitted user typing across background auto-refreshes
+                    let user_dirty = cur != prev_snapshot;
+                    if !user_dirty && cur != val_text {
                         existing
                             .input
                             .update(cx, |inp, cx| inp.set_value(val_text, window, cx));
@@ -82,6 +86,32 @@ impl InspectorApp {
         if same_node {
             self.prop_editors.retain(|k, _| active_keys.contains(k));
             self.invalid_prop_keys.retain(|k| active_keys.contains(k));
+        }
+    }
+
+    pub fn revert_focused_property_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut target_key: Option<(String, String)> = None;
+        for (k, entry) in &self.prop_editors {
+            if entry.input.read(cx).focus_handle(cx).is_focused(window) {
+                target_key = Some((k.clone(), entry.snapshot_text.clone()));
+                break;
+            }
+        }
+        if let Some((key, snapshot_text)) = target_key {
+            if let Some(entry) = self.prop_editors.get(&key) {
+                entry
+                    .input
+                    .update(cx, |inp, cx| inp.set_value(snapshot_text, window, cx));
+            }
+            self.invalid_prop_keys.remove(&key);
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
@@ -161,6 +191,8 @@ impl InspectorApp {
             return;
         };
         let epoch = self.session_gen;
+        let seq = self.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq_counter = self.edit_seq.clone();
         let key_display = key.clone();
         let val_display = value.display_text();
         self.status_text = format!("正在热重载 {key_display} = {val_display} ...");
@@ -168,12 +200,19 @@ impl InspectorApp {
 
         let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
+            // Skip stale edits superseded by newer rapid clicks before touching the RPC mutex
             let _ = session.set_property(node_id, &key, value)?;
+            if seq_counter.load(Ordering::Acquire) != seq {
+                return Ok::<_, std::io::Error>(None);
+            }
             // Wait briefly for Android layout/draw pass before grabbing fresh synchronized frame
             std::thread::sleep(Duration::from_millis(60));
+            if seq_counter.load(Ordering::Acquire) != seq {
+                return Ok(None);
+            }
             let (snap, png) = session.fetch_snapshot()?;
             let decoded = decode_screenshot_image(png, svg_renderer);
-            Ok::<_, std::io::Error>((snap, decoded))
+            Ok(Some((snap, decoded)))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -183,13 +222,17 @@ impl InspectorApp {
                     return;
                 }
                 match res {
-                    Ok((snap, decoded)) => {
+                    Ok(Some((snap, decoded))) => {
+                        if this.edit_seq.load(Ordering::Acquire) != seq {
+                            return;
+                        }
                         this.dirty_nodes.insert(node_id);
                         this.dirty_edits = !this.dirty_nodes.is_empty();
                         this.apply_snapshot(snap, decoded, window, cx);
                         this.status_text =
                             format!("热重载已生效（仅内存）: {key_display} = {val_display}");
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         this.status_text = format!("热改失败 ({key_display}): {e}");
                     }
@@ -298,8 +341,10 @@ fn parse_value_like(template: &PropertyValue, raw: &str) -> Result<PropertyValue
             .map_err(|_| "需要整数".to_string()),
         PropertyValue::Float(_) => raw
             .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
             .map(PropertyValue::Float)
-            .map_err(|_| "需要数字".to_string()),
+            .ok_or_else(|| "需要有限数字".to_string()),
         PropertyValue::Bool(_) => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" => Ok(PropertyValue::Bool(true)),
             "false" | "0" => Ok(PropertyValue::Bool(false)),

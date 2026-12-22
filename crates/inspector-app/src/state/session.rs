@@ -1,8 +1,9 @@
 use super::source::collect_page_badges;
 use super::{AppScreen, BusyOp, InspectorApp, PendingRefresh};
-use gpui::{Context, Image, ImageFormat, RenderImage, SvgRenderer, Window};
+use gpui::{Context, Image, ImageFormat, PathPromptOptions, RenderImage, SvgRenderer, Window};
 use inspector_adb::{
     ConnectionMode, InspectorSession, LogLevel, ProcessInfo, list_devices, list_processes,
+    set_custom_adb_path,
 };
 use inspector_protocol::{Snapshot, UiNode, WindowKind};
 use std::sync::Arc;
@@ -94,9 +95,73 @@ impl InspectorApp {
         self.screenshot_image = next;
     }
 
+    pub(super) fn set_active_session(
+        &mut self,
+        session: Option<Arc<InspectorSession>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session = session.clone();
+        if cx.has_global::<crate::ActiveSessionGlobal>() {
+            cx.global_mut::<crate::ActiveSessionGlobal>().0 = session;
+        }
+    }
+
+    pub fn toggle_show_release_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_release_apps = !self.show_release_apps;
+        self.apply_process_filter(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_process_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_pkg = self
+            .selected_process_idx
+            .and_then(|i| self.processes.get(i))
+            .map(|p| p.package_name.clone())
+            .or_else(|| self.last_connected_pkg.clone());
+        let filtered: Vec<ProcessInfo> = self
+            .all_processes
+            .iter()
+            .filter(|p| self.show_release_apps || p.debuggable)
+            .cloned()
+            .collect();
+        self.processes = filtered;
+        if self.processes.is_empty() {
+            self.selected_process_idx = None;
+        } else {
+            let next_idx = prev_pkg
+                .as_deref()
+                .and_then(|pkg| self.processes.iter().position(|p| p.package_name == pkg))
+                .unwrap_or(0);
+            self.select_launch_process(next_idx, window, cx);
+        }
+    }
+
+    pub fn pick_adb_binary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 adb 可执行文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(adb_path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    set_custom_adb_path(Some(adb_path.clone()));
+                    this.source_config.custom_adb_path = Some(adb_path);
+                    this.save_source_config(cx);
+                    this.refresh_devices(window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn clear_workspace_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session_gen = self.session_gen.wrapping_add(1);
-        self.session = None;
+        self.busy_op = BusyOp::Idle;
+        self.set_active_session(None, cx);
         self.event_rx = None;
         self.snapshot = None;
         self.cached_page_badges.clear();
@@ -140,10 +205,12 @@ impl InspectorApp {
                 this.busy_op = BusyOp::Idle;
                 match res {
                     Ok(devs) => {
+                        this.last_scan_error = None;
                         this.devices = devs;
                         if this.devices.is_empty() {
                             this.selected_device_idx = None;
                             this.selected_process_idx = None;
+                            this.all_processes.clear();
                             this.processes.clear();
                             this.stop_logcat();
                             this.status_text =
@@ -151,6 +218,7 @@ impl InspectorApp {
                         } else {
                             let idx = prev_serial
                                 .as_deref()
+                                .or(this.source_config.last_device_serial.as_deref())
                                 .and_then(|s| {
                                     this.devices
                                         .iter()
@@ -169,6 +237,7 @@ impl InspectorApp {
                             } else {
                                 this.selected_device_idx = Some(0);
                                 this.selected_process_idx = None;
+                                this.all_processes.clear();
                                 this.processes.clear();
                                 this.stop_logcat();
                                 let state = &this.devices[0].state;
@@ -184,8 +253,13 @@ impl InspectorApp {
                         }
                     }
                     Err(e) => {
-                        this.push_adb_log(LogLevel::Error, "ADB", format!("扫描设备失败: {e}"));
-                        this.status_text = format!("ADB 扫描失败: {e}");
+                        let msg = e.to_string();
+                        this.last_scan_error = Some(msg.clone());
+                        this.devices.clear();
+                        this.all_processes.clear();
+                        this.processes.clear();
+                        this.push_adb_log(LogLevel::Error, "ADB", format!("扫描设备失败: {msg}"));
+                        this.status_text = format!("ADB 扫描失败: {msg}");
                     }
                 }
                 cx.notify();
@@ -225,10 +299,6 @@ impl InspectorApp {
     ) {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         let epoch = self.scan_gen;
-        let prev_pkg = self
-            .selected_process_idx
-            .and_then(|i| self.processes.get(i))
-            .map(|p| p.package_name.clone());
 
         self.busy_op = BusyOp::ScanningProcesses;
         cx.notify();
@@ -245,29 +315,31 @@ impl InspectorApp {
                 this.busy_op = BusyOp::Idle;
                 match res {
                     Ok(procs) => {
-                        let debug_procs: Vec<ProcessInfo> =
-                            procs.into_iter().filter(|p| p.debuggable).collect();
-                        let count = debug_procs.len();
-                        this.processes = debug_procs;
+                        this.all_processes = procs;
+                        this.apply_process_filter(window, cx);
+                        let count = this.processes.len();
                         if count == 0 {
-                            this.selected_process_idx = None;
-                            this.status_text =
+                            let release_cnt = this
+                                .all_processes
+                                .iter()
+                                .filter(|p| !p.debuggable)
+                                .count();
+                            this.status_text = if release_cnt > 0 && !this.show_release_apps {
+                                format!(
+                                    "未发现运行中的 Debug 包（检测到 {release_cnt} 个 Release 应用，可展开只读检视）"
+                                )
+                            } else {
                                 "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）"
-                                    .into();
+                                    .into()
+                            };
                         } else {
-                            let next_idx = prev_pkg
-                                .as_deref()
-                                .and_then(|pkg| {
-                                    this.processes.iter().position(|p| p.package_name == pkg)
-                                })
-                                .unwrap_or(0);
-                            this.select_launch_process(next_idx, window, cx);
                             this.status_text = format!(
                                 "已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"
                             );
                         }
                     }
                     Err(e) => {
+                        this.push_adb_log(LogLevel::Error, "ADB", format!("获取进程列表失败: {e}"));
                         this.status_text = format!("获取进程列表失败: {e}");
                     }
                 }
@@ -347,7 +419,7 @@ impl InspectorApp {
                 match res {
                     Ok((proc, session, rx, snap, decoded)) => {
                         let mode = session.mode().clone();
-                        this.session = Some(session);
+                        this.set_active_session(Some(session), cx);
                         this.event_rx = Some(rx);
                         if let Some(pos) = this
                             .processes
@@ -356,9 +428,10 @@ impl InspectorApp {
                         {
                             this.processes[pos] = proc;
                             this.selected_process_idx = Some(pos);
+                        } else {
+                            this.processes.push(proc);
+                            this.selected_process_idx = Some(this.processes.len() - 1);
                         }
-                        this.dirty_edits = false;
-                        this.dirty_nodes.clear();
                         this.apply_snapshot(snap, decoded, window, cx);
                         this.status_text = match mode {
                             ConnectionMode::AgentAttached => "已重新附着探针 · 实时同步恢复".into(),
@@ -366,6 +439,7 @@ impl InspectorApp {
                         };
                     }
                     Err(e) => {
+                        this.push_adb_log(LogLevel::Error, "Session", format!("重新连接失败: {e}"));
                         this.status_text = format!("重新连接失败: {e}");
                     }
                 }
@@ -419,6 +493,7 @@ impl InspectorApp {
         };
         cx.notify();
 
+        let dev_serial = device.serial.clone();
         let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
             let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
@@ -439,10 +514,14 @@ impl InspectorApp {
                 match res {
                     Ok((session, rx, snap_res)) => {
                         let mode = session.mode().clone();
-                        this.session = Some(session);
-                        this.event_rx = Some(rx);
                         match snap_res {
                             Ok((snap, decoded)) => {
+                                this.set_active_session(Some(session), cx);
+                                this.event_rx = Some(rx);
+                                this.source_config.last_device_serial = Some(dev_serial);
+                                this.source_config.last_package_name =
+                                    Some(snap.package_name.clone());
+                                this.save_source_config(cx);
                                 this.apply_snapshot(snap, decoded, window, cx);
                                 this.screen = AppScreen::Workspace;
                                 this.root_focus_handle.focus(window, cx);
@@ -460,6 +539,8 @@ impl InspectorApp {
                                 };
                             }
                             Err(e) => {
+                                // Drop session immediately so failed initial snapshot never leaves zombie sockets
+                                drop(session);
                                 this.push_adb_log(
                                     LogLevel::Error,
                                     "Snapshot",
@@ -540,6 +621,7 @@ impl InspectorApp {
                         };
                     }
                     Err(e) => {
+                        this.push_adb_log(LogLevel::Error, "Snapshot", format!("刷新快照失败: {e}"));
                         this.status_text = format!("刷新快照失败: {e}");
                     }
                 }
@@ -603,8 +685,17 @@ impl InspectorApp {
             self.hover_node_id = None;
         }
         self.cached_page_badges = collect_page_badges(&snap);
+        if !snap.read_only_mode {
+            // Device-side PropertyMutator.ORIGINALS is the single source of truth for live dirty state
+            self.sync_dirty_from_snapshot(&snap);
+        }
         self.snapshot = Some(snap);
         self.rebuild_property_editors(window, cx);
+    }
+
+    pub(super) fn sync_dirty_from_snapshot(&mut self, snap: &Snapshot) {
+        self.dirty_nodes = snap.dirty_node_ids.iter().copied().collect();
+        self.dirty_edits = !self.dirty_nodes.is_empty();
     }
 
     pub fn select_node(&mut self, node_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,6 +705,7 @@ impl InspectorApp {
             }
         }
         self.pending_scroll_to_selected = true;
+        self.root_focus_handle.focus(window, cx);
         if self.selected_node_id == Some(node_id) {
             cx.notify();
             return;
@@ -698,6 +790,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
                 kind: WindowKind::Activity,
@@ -722,6 +815,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
                 kind: WindowKind::Activity,

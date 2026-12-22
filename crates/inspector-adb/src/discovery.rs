@@ -1,13 +1,16 @@
 use std::collections::HashSet;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_ADB_TIMEOUT: Duration = Duration::from_secs(12);
+
+static CUSTOM_ADB_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
+static CACHED_ADB_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -69,16 +72,59 @@ impl ProcessInfo {
     }
 }
 
+/// Sets an explicit user-configured `adb` executable path (invalidating cached discovery).
+pub fn set_custom_adb_path(path: Option<PathBuf>) {
+    if let Ok(mut g) = CUSTOM_ADB_PATH.write() {
+        *g = path;
+    }
+    if let Ok(mut g) = CACHED_ADB_PATH.write() {
+        *g = None;
+    }
+}
+
 /// Resolves the `adb` binary even when launched from macOS Finder/Dock where shell PATH is minimal.
-pub fn adb_binary() -> &'static Path {
-    static ADB_PATH: OnceLock<PathBuf> = OnceLock::new();
-    ADB_PATH.get_or_init(resolve_adb_binary).as_path()
+/// Only caches paths that exist on disk so installing `adb` takes effect without restarting the app.
+pub fn adb_binary() -> PathBuf {
+    if let Ok(g) = CUSTOM_ADB_PATH.read()
+        && let Some(custom) = g.as_ref()
+        && custom.is_file()
+    {
+        return custom.clone();
+    }
+    if let Ok(g) = CACHED_ADB_PATH.read()
+        && let Some(cached) = g.as_ref()
+        && cached.is_file()
+    {
+        return cached.clone();
+    }
+    let resolved = resolve_adb_binary();
+    if resolved.is_file()
+        && let Ok(mut g) = CACHED_ADB_PATH.write()
+    {
+        *g = Some(resolved.clone());
+    }
+    resolved
+}
+
+fn adb_exe_name() -> &'static str {
+    if cfg!(windows) { "adb.exe" } else { "adb" }
+}
+
+fn configure_no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 fn resolve_adb_binary() -> PathBuf {
+    let exe = adb_exe_name();
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(if cfg!(windows) { "adb.exe" } else { "adb" });
+            let candidate = dir.join(exe);
             if candidate.is_file() {
                 return candidate;
             }
@@ -87,13 +133,23 @@ fn resolve_adb_binary() -> PathBuf {
     let mut candidates = Vec::new();
     for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(sdk) = std::env::var_os(env_key) {
-            candidates.push(PathBuf::from(sdk).join("platform-tools").join("adb"));
+            candidates.push(PathBuf::from(sdk).join("platform-tools").join(exe));
         }
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join(exe),
+        );
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
-        candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+        candidates.push(home.join("Library/Android/sdk/platform-tools").join(exe));
+        candidates.push(home.join("Android/Sdk/platform-tools").join(exe));
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
     candidates.push(PathBuf::from("/usr/local/bin/adb"));
@@ -102,7 +158,7 @@ fn resolve_adb_binary() -> PathBuf {
             return c;
         }
     }
-    PathBuf::from("adb")
+    PathBuf::from(exe)
 }
 
 struct PipeCollector {
@@ -139,11 +195,26 @@ impl PipeCollector {
         Self { buf, last_rx, done }
     }
 
-    /// Waits briefly for EOF then returns collected bytes without deadlocking if an inherited FD
-    /// in a concurrent child process (e.g. `adb logcat` / `adb fork-server`) keeps the pipe open.
+    /// Waits for EOF or sliding idle window after last received byte (capped at 2s) so large
+    /// PNG/XML outputs never truncate under load while inherited FDs cannot deadlock.
     fn take_bounded(&self, drain_wait: Duration) -> Vec<u8> {
-        let deadline = Instant::now() + drain_wait;
-        while !self.done.load(Ordering::Acquire) && Instant::now() < deadline {
+        let start = Instant::now();
+        let hard_cap = drain_wait.max(Duration::from_secs(2));
+        let quiet_window = Duration::from_millis(60);
+        while !self.done.load(Ordering::Acquire) {
+            let elapsed = start.elapsed();
+            if elapsed >= hard_cap {
+                break;
+            }
+            let recent_rx = self
+                .last_rx
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|ts| ts.elapsed() < quiet_window);
+            if elapsed >= drain_wait && !recent_rx {
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
         }
         self.buf.lock().map(|b| b.clone()).unwrap_or_default()
@@ -151,7 +222,10 @@ impl PipeCollector {
 }
 
 pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> {
-    let mut child = Command::new(adb_binary())
+    let bin = adb_binary();
+    let mut cmd = Command::new(&bin);
+    configure_no_window(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -161,7 +235,7 @@ pub fn run_adb_timeout(args: &[&str], timeout: Duration) -> io::Result<Vec<u8>> 
                 e.kind(),
                 format!(
                     "无法执行 adb ({}): {e}（请确认已安装 Android Platform-Tools 并配置 ANDROID_HOME 或 PATH）",
-                    adb_binary().display()
+                    bin.display()
                 ),
             )
         })?;
@@ -318,7 +392,9 @@ pub fn list_processes(serial: &str) -> io::Result<Vec<ProcessInfo>> {
 /// while allowing up to `max_timeout` on slow wireless ADB or emulators.
 fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
     let mut pids = HashSet::new();
-    let Ok(mut child) = Command::new(adb_binary())
+    let mut cmd = Command::new(adb_binary());
+    configure_no_window(&mut cmd);
+    let Ok(mut child) = cmd
         .args(["-s", serial, "jdwp"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -364,6 +440,73 @@ fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
         }
     }
     pids
+}
+
+/// Watches `adb track-devices` in a background thread and emits `()` whenever the attached
+/// device list or authorization state changes.
+pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let mut cmd = Command::new(adb_binary());
+            configure_no_window(&mut cmd);
+            let Ok(mut child) = cmd
+                .args(["track-devices"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            };
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            };
+            let mut last_payload = String::new();
+            let mut len_buf = [0u8; 4];
+            let mut first = true;
+            while !stop.load(Ordering::Acquire) {
+                if stdout.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let Ok(len_str) = std::str::from_utf8(&len_buf) else {
+                    break;
+                };
+                let Ok(len) = usize::from_str_radix(len_str, 16) else {
+                    break;
+                };
+                if len > 256 * 1024 {
+                    break;
+                }
+                let mut payload = vec![0u8; len];
+                if len > 0 && stdout.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                if first {
+                    first = false;
+                    last_payload = text;
+                    continue;
+                }
+                if text != last_payload {
+                    last_payload = text;
+                    if tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    rx
 }
 
 fn parse_android_user_id(user: &str) -> u32 {

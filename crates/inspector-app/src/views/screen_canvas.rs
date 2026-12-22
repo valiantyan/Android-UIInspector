@@ -75,6 +75,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .overflow_hidden()
         .bg(rgb(0x020617))
         .cursor_crosshair()
+        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+            if !*hovered && this.hover_node_id.is_some() {
+                this.hover_node_id = None;
+                cx.notify();
+            }
+        }))
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
             let Some(origin) = this.screen_render_bounds.get().map(|b| b.origin) else {
                 return;
@@ -243,9 +249,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .left_0();
 
     panel_frame()
-        .w(px(370.0))
-        .min_w(px(260.0))
-        .flex_shrink_0()
+        .size_full()
         .child(
             div()
                 .flex()
