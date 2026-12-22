@@ -2,6 +2,7 @@ package dev.aui.agent;
 
 import android.content.res.ColorStateList;
 import android.content.res.Resources;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.DrawableWrapper;
@@ -9,9 +10,13 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -195,14 +200,95 @@ public final class ViewInspector {
         return item;
     }
 
-    private static String layoutModeName(int lpDim) {
+    private static String layoutModeEnum(int lpDim) {
         if (lpDim == ViewGroup.LayoutParams.MATCH_PARENT) return "MATCH_PARENT";
         if (lpDim == ViewGroup.LayoutParams.WRAP_CONTENT) return "WRAP_CONTENT";
-        return lpDim + " px";
+        return "FIXED";
+    }
+
+    private static String formatGravity(int g) {
+        if (g == Gravity.NO_GRAVITY) return "NO_GRAVITY";
+        StringBuilder sb = new StringBuilder();
+        int h = g & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;
+        int v = g & Gravity.VERTICAL_GRAVITY_MASK;
+        if (h == Gravity.START) sb.append("start");
+        else if (h == Gravity.END) sb.append("end");
+        else if (h == Gravity.LEFT) sb.append("left");
+        else if (h == Gravity.RIGHT) sb.append("right");
+        else if (h == Gravity.CENTER_HORIZONTAL) sb.append("center_horizontal");
+        if (v == Gravity.TOP) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append("top");
+        } else if (v == Gravity.BOTTOM) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append("bottom");
+        } else if (v == Gravity.CENTER_VERTICAL) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append("center_vertical");
+        }
+        return sb.length() > 0 ? sb.toString() : ("0x" + Integer.toHexString(g));
+    }
+
+    private static String extractConstraintSummary(ViewGroup.LayoutParams lp) {
+        String[] fields = new String[]{
+                "leftToLeft", "leftToRight", "rightToLeft", "rightToRight",
+                "startToStart", "startToEnd", "endToStart", "endToEnd",
+                "topToTop", "topToBottom", "bottomToTop", "bottomToBottom",
+                "baselineToBaseline"
+        };
+        StringBuilder sb = new StringBuilder();
+        for (String f : fields) {
+            Object val = ComposeInspector.readField(lp, f);
+            if (val instanceof Integer) {
+                int id = (Integer) val;
+                if (id == 0) {
+                    if (sb.length() > 0) sb.append(", ");
+                    sb.append(f).append("=parent");
+                } else if (id > 0) {
+                    if (sb.length() > 0) sb.append(", ");
+                    sb.append(f).append("=0x").append(Integer.toHexString(id));
+                }
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    private static String extractOnClickListenerClass(View view) {
+        try {
+            Object info = ComposeInspector.readField(view, "mListenerInfo");
+            if (info == null) return null;
+            Object listener = ComposeInspector.readField(info, "mOnClickListener");
+            if (listener != null) {
+                return listener.getClass().getName();
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     public static JSONArray collectProperties(View view) throws JSONException {
         JSONArray props = new JSONArray();
+
+        // Identity diagnostics: interaction flags, contentDescription, click listener
+        StringBuilder state = new StringBuilder();
+        if (view.isClickable()) state.append("clickable ");
+        if (view.isLongClickable()) state.append("longClick ");
+        if (!view.isEnabled()) state.append("disabled ");
+        if (view.isSelected()) state.append("selected ");
+        if (view.isFocusable()) state.append("focusable ");
+        if (state.length() > 0) {
+            props.put(prop("interaction_state", "State", "Identity", "String",
+                    state.toString().trim(), false, null));
+        }
+        CharSequence desc = view.getContentDescription();
+        if (desc != null && desc.length() > 0) {
+            props.put(prop("content_desc", "ContentDesc", "Identity", "String",
+                    desc.toString(), false, null));
+        }
+        String onClickCls = extractOnClickListenerClass(view);
+        if (onClickCls != null) {
+            props.put(prop("on_click_listener", "OnClick", "Identity", "String",
+                    onClickCls, false, "点击可跳转监听类"));
+        }
 
         // Layout
         ViewGroup.LayoutParams lp = view.getLayoutParams();
@@ -210,13 +296,48 @@ public final class ViewInspector {
         String sizeRoReason = canEditSize ? null : "顶层窗口根视图尺寸不可直接修改";
         int widthVal = (lp != null && lp.width >= 0) ? lp.width : view.getWidth();
         int heightVal = (lp != null && lp.height >= 0) ? lp.height : view.getHeight();
-        props.put(prop("width", "Width (px)", "Layout", "Int", widthVal, canEditSize, sizeRoReason));
-        props.put(prop("height", "Height (px)", "Layout", "Int", heightVal, canEditSize, sizeRoReason));
+        props.put(prop("width", "Width", "Layout", "Int", widthVal, canEditSize, sizeRoReason));
+        props.put(prop("height", "Height", "Layout", "Int", heightVal, canEditSize, sizeRoReason));
         if (canEditSize) {
-            props.put(prop("layout_mode", "LayoutParams", "Layout", "String",
-                    layoutModeName(lp.width) + " × " + layoutModeName(lp.height), false, "布局约束模式"));
+            props.put(prop("width_mode", "Width Mode", "Layout", "String",
+                    layoutModeEnum(lp.width), true, null));
+            props.put(prop("height_mode", "Height Mode", "Layout", "String",
+                    layoutModeEnum(lp.height), true, null));
+            if (lp instanceof LinearLayout.LayoutParams) {
+                LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
+                if (llp.weight != 0f) {
+                    props.put(prop("layout_weight", "Weight", "Layout", "Float",
+                            round2(llp.weight), false, null));
+                }
+                if (llp.gravity != Gravity.NO_GRAVITY) {
+                    props.put(prop("layout_gravity", "LayoutGravity", "Layout", "String",
+                            formatGravity(llp.gravity), false, null));
+                }
+            } else if (lp instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) lp;
+                if (flp.gravity != Gravity.NO_GRAVITY) {
+                    props.put(prop("layout_gravity", "LayoutGravity", "Layout", "String",
+                            formatGravity(flp.gravity), false, null));
+                }
+            } else if (lp.getClass().getName().contains("ConstraintLayout$LayoutParams")) {
+                String summary = extractConstraintSummary(lp);
+                if (summary != null) {
+                    props.put(prop("layout_constraints", "Constraints", "Layout", "String",
+                            summary, false, null));
+                }
+            }
         }
         props.put(prop("visibility", "Visibility", "Layout", "String", visibilityName(view.getVisibility()), true, null));
+        if (view instanceof LinearLayout) {
+            LinearLayout ll = (LinearLayout) view;
+            props.put(prop("ll_orientation", "Orientation", "Layout", "String",
+                    ll.getOrientation() == LinearLayout.HORIZONTAL ? "HORIZONTAL" : "VERTICAL", false, null));
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            props.put(prop("clip_children", "Clip Children", "Layout", "Bool", vg.getClipChildren(), true, null));
+            props.put(prop("clip_to_padding", "Clip To Padding", "Layout", "Bool", vg.getClipToPadding(), true, null));
+        }
 
         // Spacing: Padding & Margin
         props.put(prop("padding_left", "Padding Left", "Spacing", "Int", view.getPaddingLeft(), true, null));
@@ -233,10 +354,40 @@ public final class ViewInspector {
         }
 
         // Appearance
+        Drawable rawBg = view.getBackground();
         Integer bg = extractBackgroundColor(view);
+        if (rawBg != null && !(rawBg instanceof ColorDrawable)) {
+            props.put(prop("bg_drawable", "Bg Drawable", "Appearance", "String",
+                    rawBg.getClass().getSimpleName() + (bg != null ? (" (" + formatColor(bg) + ")") : ""),
+                    false, "非纯色背景（热改 Bg Color 将替换为纯色）"));
+        }
         props.put(prop("bg_color", "Background", "Appearance", "Color",
                 bg != null ? formatColor(bg) : "#00000000", true, null));
         props.put(prop("alpha", "Alpha", "Appearance", "Float", round2(view.getAlpha()), true, null));
+        props.put(prop("elevation", "Elevation (px)", "Appearance", "Float", round2(view.getElevation()), true, null));
+        props.put(prop("z_order", "Z", "Appearance", "Float", round2(view.getZ()), false, null));
+
+        // ImageView diagnostics
+        if (view instanceof ImageView) {
+            ImageView iv = (ImageView) view;
+            props.put(prop("scale_type", "ScaleType", "Appearance", "String",
+                    iv.getScaleType().name(), true, null));
+            Drawable d = iv.getDrawable();
+            if (d != null) {
+                int iw = d.getIntrinsicWidth();
+                int ih = d.getIntrinsicHeight();
+                String info = d.getClass().getSimpleName() + " (" + iw + "×" + ih + ")";
+                if (iw > 0 && view.getWidth() > 0 && iw > view.getWidth() * 2) {
+                    info += " ⚠大图";
+                }
+                props.put(prop("drawable_info", "Drawable", "Appearance", "String", info, false, null));
+            }
+            ColorStateList tint = iv.getImageTintList();
+            if (tint != null) {
+                props.put(prop("image_tint", "Image Tint", "Appearance", "Color",
+                        formatColor(tint.getDefaultColor()), false, null));
+            }
+        }
 
         // Typography
         if (view instanceof TextView) {
@@ -246,6 +397,21 @@ public final class ViewInspector {
             props.put(prop("text_color", "Text Color", "Typography", "Color", formatColor(tv.getCurrentTextColor()), true, null));
             float sp = pxToSp(view, tv.getTextSize());
             props.put(prop("text_size_sp", "Text Size (sp)", "Typography", "Float", round2(sp), true, null));
+            props.put(prop("tv_gravity", "Gravity", "Typography", "String", formatGravity(tv.getGravity()), false, null));
+            props.put(prop("max_lines", "MaxLines", "Typography", "Int", tv.getMaxLines(), true, null));
+            props.put(prop("line_count", "LineCount", "Typography", "Int", tv.getLineCount(), false, null));
+            if (tv.getEllipsize() != null) {
+                props.put(prop("ellipsize", "Ellipsize", "Typography", "String", tv.getEllipsize().name(), false, null));
+            }
+            props.put(prop("line_spacing_extra", "LineSpacing", "Typography", "Float", round2(tv.getLineSpacingExtra()), false, null));
+            props.put(prop("include_font_padding", "FontPadding", "Typography", "Bool", tv.getIncludeFontPadding(), true, null));
+            Typeface tf = tv.getTypeface();
+            if (tf != null) {
+                String style = tf.isBold() && tf.isItalic() ? "BOLD_ITALIC"
+                        : tf.isBold() ? "BOLD"
+                        : tf.isItalic() ? "ITALIC" : "NORMAL";
+                props.put(prop("typeface_style", "Typeface", "Typography", "String", style, false, null));
+            }
         }
 
         // Transform

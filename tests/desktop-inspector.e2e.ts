@@ -373,7 +373,12 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     // Arrange
     await connectWorkspace(app, desktop, screen, truth);
 
-    // Act
+    // Act & Assert 2: returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app
+    await screen.getByTestId('btn-toggle-unit').tap();
+    await expect(screen.getByTestId('btn-toggle-unit')).toContainText('px | dp');
+    await screen.getByTestId('btn-toggle-unit').tap();
+    await expect(screen.getByTestId('btn-toggle-unit')).toContainText('dp | px');
+
     await screen.getByTestId('btn-back-launcher').tap();
     await expect(screen.getByTestId('launcher-start-btn')).toContainText('开始调试', {
       timeout: 15_000,

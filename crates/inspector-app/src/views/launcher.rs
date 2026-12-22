@@ -98,14 +98,14 @@ pub fn render(
                     let bg = if !online {
                         rgb(0x451a03)
                     } else if active {
-                        rgb(0x1d4ed8)
+                        rgb(0x172554)
                     } else {
                         rgb(0x0f172a)
                     };
                     let border = if !online {
                         rgb(0xb45309)
                     } else if active {
-                        rgb(0x60a5fa)
+                        rgb(0x38bdf8)
                     } else {
                         rgb(0x334155)
                     };
@@ -340,9 +340,16 @@ pub fn render(
         });
 
     let current_root = app.current_project_root();
+    let root_missing = current_root.as_ref().is_some_and(|p| !p.is_dir());
     let root_text = current_root
         .as_ref()
-        .map(|p| p.display().to_string())
+        .map(|p| {
+            if root_missing {
+                format!("⚠ 目录不存在：{}", p.display())
+            } else {
+                p.display().to_string()
+            }
+        })
         .unwrap_or_else(|| "未关联源码文件夹（可选，用于点击直跳代码行）".to_string());
 
     let ide_path_text = app
@@ -391,7 +398,9 @@ pub fn render(
                                 .border_color(rgb(0x1e293b))
                                 .text_xs()
                                 .truncate()
-                                .text_color(if current_root.is_some() {
+                                .text_color(if root_missing {
+                                    rgb(0xfca5a5)
+                                } else if current_root.is_some() {
                                     rgb(0xf8fafc)
                                 } else {
                                     rgb(0x64748b)
@@ -510,11 +519,12 @@ pub fn render(
         .size_full()
         .overflow_y_scroll()
         .flex()
+        .flex_col()
         .items_center()
-        .justify_center()
         .p_6()
         .child(
             div()
+                .my_auto()
                 .w(px(680.0))
                 .max_w_full()
                 .p_6()

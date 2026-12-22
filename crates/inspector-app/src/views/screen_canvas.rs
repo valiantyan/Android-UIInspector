@@ -32,6 +32,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     let disp_w = (screen_w * scale).round().max(1.0);
     let disp_h = (screen_h * scale).round().max(1.0);
 
+    let density = app
+        .snapshot
+        .as_ref()
+        .map(|s| s.density)
+        .filter(|&d| d > 0.0)
+        .unwrap_or(3.0);
+
     let selected_bounds = app
         .selected_node()
         .map(|n| (n.bounds, n.simple_name.clone()));
@@ -40,6 +47,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .filter(|&hid| Some(hid) != app.selected_node_id)
         .and_then(|hid| app.snapshot.as_ref()?.find_node(hid))
         .map(|n| (n.bounds, n.simple_name.clone()));
+
+    let ruler_guides = match (selected_bounds.as_ref(), hover_bounds.as_ref()) {
+        (Some((sel, _)), Some((hov, _))) => compute_spacing_guides(*sel, *hov, density),
+        _ => Vec::new(),
+    };
 
     let mut overlay_rects: Vec<Rect> = Vec::new();
     if app.show_all_bounds
@@ -103,8 +115,34 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             }
         }))
         .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                let Some(origin) = this.screen_render_bounds.get().map(|b| b.origin) else {
+                    return;
+                };
+                let local_x: f32 = (ev.position.x - origin.x).into();
+                let local_y: f32 = (ev.position.y - origin.y).into();
+                let dev_x = (local_x / scale).round() as i32;
+                let dev_y = (local_y / scale).round() as i32;
+                if let Some(stack) = this
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.hit_test_stack(dev_x, dev_y))
+                    .filter(|st| !st.is_empty())
+                {
+                    let menu_x = local_x.clamp(4.0, (disp_w - 190.0).max(4.0));
+                    let menu_y = local_y.clamp(4.0, (disp_h - 140.0).max(4.0));
+                    this.canvas_hit_menu = Some((menu_x, menu_y, stack));
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                if this.canvas_hit_menu.is_some() {
+                    this.canvas_hit_menu = None;
+                }
                 let Some(origin) = this.screen_render_bounds.get().map(|b| b.origin) else {
                     return;
                 };
@@ -180,6 +218,130 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .child(badge.child(name)),
             )
         }))
+        .children(ruler_guides.into_iter().map(|guide| {
+            let x1 = guide.x1 * scale;
+            let y1 = guide.y1 * scale;
+            let x2 = guide.x2 * scale;
+            let y2 = guide.y2 * scale;
+            let is_horiz = (y2 - y1).abs() < 0.5;
+            let len = if is_horiz {
+                (x2 - x1).abs().max(1.0)
+            } else {
+                (y2 - y1).abs().max(1.0)
+            };
+            let lx = x1.min(x2);
+            let ly = y1.min(y2);
+            div()
+                .absolute()
+                .left(px(lx))
+                .top(px(ly))
+                .w(px(if is_horiz { len } else { 1.5 }))
+                .h(px(if is_horiz { 1.5 } else { len }))
+                .bg(rgb(0xf43f5e))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(if is_horiz {
+                            (len * 0.5 - 14.0).max(0.0)
+                        } else {
+                            3.0
+                        }))
+                        .top(px(if is_horiz {
+                            -15.0
+                        } else {
+                            (len * 0.5 - 8.0).max(0.0)
+                        }))
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgb(0xe11d48))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .child(guide.label),
+                )
+        }))
+        .children(app.canvas_hit_menu.as_ref().and_then(|(mx, my, ids)| {
+            let snap = app.snapshot.as_ref()?;
+            let items: Vec<_> = ids
+                .iter()
+                .take(10)
+                .filter_map(|&nid| {
+                    let n = snap.find_node(nid)?;
+                    let label = n
+                        .res_id_name
+                        .as_deref()
+                        .map(|id| format!("{} @id/{id}", n.simple_name))
+                        .unwrap_or_else(|| n.simple_name.clone());
+                    Some(
+                        div()
+                            .id(gpui::SharedString::from(format!("hit-stack-item-{nid}")))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .hover(|s| s.bg(rgb(0x1d4ed8)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.select_node_from_canvas(nid, window, cx);
+                            }))
+                            .child(div().min_w_0().truncate().child(label))
+                            .child(
+                                div()
+                                    .id(gpui::SharedString::from(format!("hit-stack-hide-{nid}")))
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(rgb(0x334155))
+                                    .hover(|s| s.bg(rgb(0x9a3412)))
+                                    .text_color(rgb(0xfde68a))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.canvas_hit_menu = None;
+                                        this.apply_property_edit(
+                                            nid,
+                                            "visibility".into(),
+                                            inspector_protocol::PropertyValue::String(
+                                                "GONE".into(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("隐藏"),
+                            ),
+                    )
+                })
+                .collect();
+            Some(
+                div()
+                    .absolute()
+                    .left(px(*mx))
+                    .top(px(*my))
+                    .w(px(210.0))
+                    .p_1()
+                    .rounded_md()
+                    .bg(rgba(0x0f172af0))
+                    .border_1()
+                    .border_color(rgb(0x38bdf8))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .text_color(rgb(0x94a3b8))
+                            .child("重叠控件（顶→底）"),
+                    )
+                    .children(items),
+            )
+        }))
         .children(selected_bounds.and_then(|(r, name)| {
             let (x, y, w, h) = clip_rect_to_stage(r, screen_w, screen_h, scale)?;
             let coverage = (w * h) / (disp_w * disp_h).max(1.0);
@@ -225,7 +387,16 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 box_el.bg(rgba(0x22c55e24))
             };
 
-            Some(box_el.child(label_el.child(format!("{name} {}×{}", r.width(), r.height()))))
+            let badge_size_text = if app.use_dp_unit {
+                format!(
+                    "{name} {}×{}dp",
+                    (r.width() as f32 / density).round() as i32,
+                    (r.height() as f32 / density).round() as i32
+                )
+            } else {
+                format!("{name} {}×{}", r.width(), r.height())
+            };
+            Some(box_el.child(label_el.child(badge_size_text)))
         }));
 
     // Place the 2px frame border outside `stage` so stage's inner content area equals disp_w × disp_h
@@ -286,6 +457,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .text_xs()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.show_all_bounds = !this.show_all_bounds;
+                            this.source_config.show_all_bounds = this.show_all_bounds;
+                            this.save_source_config(cx);
                             cx.notify();
                         }))
                         .child("全部边框"),
@@ -344,4 +517,61 @@ fn collect_visible_rects(node: &UiNode, out: &mut Vec<Rect>, depth: usize) {
     for c in &node.children {
         collect_visible_rects(c, out, depth + 1);
     }
+}
+
+struct RulerGuide {
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    label: String,
+}
+
+fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
+    let mut guides = Vec::new();
+    let d = if density > 0.0 { density } else { 3.0 };
+    let fmt_dp = |px_dist: i32| format!("{}dp", (px_dist.abs() as f32 / d).round() as i32);
+
+    // Non-overlapping horizontal gap
+    if a.right < b.left {
+        let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
+        guides.push(RulerGuide {
+            x1: a.right as f32,
+            y1: mid_y,
+            x2: b.left as f32,
+            y2: mid_y,
+            label: fmt_dp(b.left - a.right),
+        });
+    } else if b.right < a.left {
+        let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
+        guides.push(RulerGuide {
+            x1: b.right as f32,
+            y1: mid_y,
+            x2: a.left as f32,
+            y2: mid_y,
+            label: fmt_dp(a.left - b.right),
+        });
+    }
+
+    // Non-overlapping vertical gap
+    if a.bottom < b.top {
+        let mid_x = ((a.left.max(b.left) + a.right.min(b.right)) / 2) as f32;
+        guides.push(RulerGuide {
+            x1: mid_x,
+            y1: a.bottom as f32,
+            x2: mid_x,
+            y2: b.top as f32,
+            label: fmt_dp(b.top - a.bottom),
+        });
+    } else if b.bottom < a.top {
+        let mid_x = ((a.left.max(b.left) + a.right.min(b.right)) / 2) as f32;
+        guides.push(RulerGuide {
+            x1: mid_x,
+            y1: b.bottom as f32,
+            x2: mid_x,
+            y2: a.top as f32,
+            label: fmt_dp(a.top - b.bottom),
+        });
+    }
+    guides
 }
