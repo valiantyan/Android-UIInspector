@@ -569,7 +569,7 @@ impl InspectorApp {
     }
 }
 
-fn format_editor_value(key: &str, value: &PropertyValue, density: f32, use_dp: bool) -> String {
+pub fn format_editor_value(key: &str, value: &PropertyValue, density: f32, use_dp: bool) -> String {
     if use_dp && is_pixel_dimension_key(key) {
         let d = if density > 0.0 { density } else { 3.0 };
         match value {
@@ -697,6 +697,14 @@ mod tests {
         assert_eq!(
             format_editor_value("padding_left", &PropertyValue::Int(48), 3.0, true),
             "16"
+        );
+        assert_eq!(
+            format_editor_value("width", &PropertyValue::Int(1080), 3.0, true),
+            "360"
+        );
+        assert_eq!(
+            format_editor_value("width", &PropertyValue::Int(1080), 3.0, false),
+            "1080"
         );
         let mut diffs = HashMap::new();
         diffs.insert(

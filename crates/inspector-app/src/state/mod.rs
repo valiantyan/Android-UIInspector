@@ -12,8 +12,8 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
-    AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher, ProcessInfo,
-    SessionEvent, set_custom_adb_path, watch_device_changes,
+    AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher,
+    ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
 };
 use inspector_protocol::{PropertyValue, Snapshot};
 use inspector_source::{SourceConfig, SourceIndex};
@@ -58,6 +58,7 @@ pub struct EditDiffRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
+    SetupGuide,
     Launcher,
     Workspace,
 }
@@ -101,6 +102,9 @@ pub struct InspectorApp {
     pub selected_process_idx: Option<usize>,
     pub last_connected_pkg: Option<String>,
     pub last_scan_error: Option<String>,
+    pub adb_health: Option<AdbHealthReport>,
+    pub adb_health_checking: bool,
+    pub adb_gate_blocked: bool,
     pub(crate) device_watch_stop: Arc<AtomicBool>,
     pub(crate) device_watch_rx: Option<mpsc::Receiver<()>>,
 
@@ -239,6 +243,11 @@ impl InspectorApp {
                 AppScreen::Launcher => {
                     if !self.is_busy() {
                         self.refresh_devices(window, cx);
+                    }
+                }
+                AppScreen::SetupGuide => {
+                    if !self.adb_health_checking {
+                        self.run_adb_health_check(window, cx, self.adb_gate_blocked);
                     }
                 }
             }
@@ -459,6 +468,9 @@ impl InspectorApp {
             selected_process_idx: None,
             last_connected_pkg: source_config.last_package_name.clone(),
             last_scan_error: None,
+            adb_health: None,
+            adb_health_checking: true,
+            adb_gate_blocked: false,
             device_watch_stop,
             device_watch_rx,
             session: None,
@@ -521,7 +533,7 @@ impl InspectorApp {
         };
 
         app.root_focus_handle.focus(window, cx);
-        app.refresh_devices(window, cx);
+        app.run_adb_health_check(window, cx, true);
         app.start_event_pump(window, cx);
         app
     }
@@ -550,6 +562,9 @@ impl Render for InspectorApp {
 
         let body =
             match self.screen {
+                AppScreen::SetupGuide => {
+                    views::setup_guide::render(self, window, cx).into_any_element()
+                }
                 AppScreen::Launcher => views::launcher::render(self, window, cx).into_any_element(),
                 AppScreen::Workspace => div()
                     .flex_1()
@@ -670,6 +685,12 @@ impl Render for InspectorApp {
                             .child({
                                 let hint_text = if self.dirty_edits {
                                     "● 存在内存热修改"
+                                } else if self.screen == AppScreen::SetupGuide {
+                                    if cfg!(target_os = "macos") {
+                                        "⌘R 重新检测 ADB 环境"
+                                    } else {
+                                        "Ctrl+R 重新检测 ADB 环境"
+                                    }
                                 } else if self.screen == AppScreen::Launcher {
                                     if cfg!(target_os = "macos") {
                                         "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"

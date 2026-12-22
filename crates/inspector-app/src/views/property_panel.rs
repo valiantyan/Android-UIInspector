@@ -581,7 +581,7 @@ fn render_property_row(
                     rgb(0x94a3b8)
                 })
                 .child(if app.use_dp_unit && is_pixel_dimension_key(&item.key) {
-                    format!("{} (dp)", item.label)
+                    format!("{} (dp)", item.label.trim_end_matches(" (px)"))
                 } else {
                     item.label.clone()
                 }),
@@ -589,6 +589,16 @@ fn render_property_row(
         .children(dp_hint.map(|dp| div().flex_shrink_0().text_color(rgb(0x64748b)).child(dp)));
 
     if !item.editable {
+        let display_val = if is_pixel_dimension_key(&item.key) {
+            crate::state::properties::format_editor_value(
+                &item.key,
+                &item.value,
+                density,
+                app.use_dp_unit,
+            )
+        } else {
+            item.value.display_text()
+        };
         return div()
             .flex()
             .flex_col()
@@ -613,7 +623,7 @@ fn render_property_row(
                                     .min_w_0()
                                     .truncate()
                                     .text_color(rgb(0x64748b))
-                                    .child(item.value.display_text()),
+                                    .child(display_val),
                             )
                             .child(
                                 div()

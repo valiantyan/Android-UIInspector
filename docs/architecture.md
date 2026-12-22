@@ -28,20 +28,33 @@
   - `source.rs`：源码目录/IDE 配置持久化、页面徽标归属计算与 IDE 跳转
   - `events.rs`：后台事件泵（`PageChanged` / `Disconnected`）与实时 logcat 日志聚合
 - `src/views/`（界面渲染层）：
-  - `launcher.rs`：设备列表、可调试进程选择与源码目录配置启动页
-  - `toolbar.rs`：顶部工具栏（刷新、自动刷新、边框叠加、页面跳转徽标、一键还原等）
-  - `screen_canvas.rs`：设备截屏画布、选中/全量边界框渲染与点击坐标拾取
-  - `hierarchy_tree.rs`：多窗口视图树、搜索过滤、折叠展开与定位滚动
-  - `property_panel.rs`：属性分组展示、可编辑输入框、数值微调与只读原因标注
+  - `setup_guide.rs`：内置 ADB 健康检查门禁与配置说明页（仅校验 `adb` 可用与服务响应）
+  - `launcher.rs`：设备列表、可调试进程选择、源码目录/IDE 配置启动页与「环境体检」入口
+  - `toolbar.rs`：顶部工具栏（刷新、自动同步、页面跳转徽标、行内进程/IDE/源码切换菜单、一键还原等）
+  - `screen_canvas.rs`：设备截屏画布、缩放（`-` / `适应` / `+`）、BGRA 取色器、间距标尺、右键 Hit Stack 弹窗与点击坐标拾取
+  - `hierarchy_tree.rs`：多窗口视图树、搜索/筛选 Chips（`Custom`/`Compose`/`0×0`）、面包屑与定位滚动
+  - `property_panel.rs`：属性分组展示、`dp | px` 切换、可编辑输入框、数值微调与只读原因标注
+  - `spacing_grid.rs`：紧凑 2×2 `padding` / `margin` 盒模型编辑网格
+  - `diff_drawer.rs`：可折叠热改 `Diff` 抽屉（XML/Compose 复制与单项/全部还原）
   - `log_panel.rs`：底部可折叠实时 ADB / 崩溃日志抽屉
+- `crates/inspector-source/src/`（源码索引与跳转层）：
+  - `lib.rs`：对外导出与编排入口
+  - `config.rs`：`SourceConfig` 持久化与 `config.json` 原子写入
+  - `index.rs`：并行目录遍历与 XML `@+id` 倒排索引
+  - `resolve.rs`：XML / 类 / Compose 文件与行号解析
+  - `ide.rs`：跨平台 IDE 自动探测与唤起
 - `examples/`：实机端到端验证脚本（`e2e.rs`）；自动化 E2E 测试执行规范见 `docs/e2e-testing.md`。
 
-## 3. 端侧构建与运行时布局
+## 3. 端侧构建、图标与发布产物
 
 | 路径 | 角色 | 说明 |
 | --- | --- | --- |
 | `assets/agent/aui_agent.dex` | 构建产物（gitignored） | 由 `./scripts/build-agent.sh` 编译生成，通过 `include_bytes!` 嵌入 `inspector-adb` |
 | `assets/agent/libaui_loader_{arm64-v8a,armeabi-v7a,x86_64}.so` | 构建产物（gitignored） | 三架构零 PLT / 16KB 页对齐 JVMTI Native 加载器 |
-| `~/Library/Application Support/Android-UIInspector/config.json` | 本地配置 | 记录用户选择的 IDE 路径与按包名记忆的本地 Android 源码根目录 |
+| `assets/icon/{app_icon.png,AppIcon.icns}` | 应用图标资源 | 透明背景超椭圆 macOS 应用图标，随 `.app` bundle 打包 |
+| `scripts/build-desktop-app.sh` | 本地应用打包 | 编译并组装 `Android UI Inspector.app` |
+| `scripts/build-release-dmg.sh` | 发布包构建 | 生成 `target/release-dist/Android-UI-Inspector-<ver>-macos-arm64.dmg` 与 `SHA256SUMS` |
+| `.github/workflows/release.yml` | 自动发版工作流 | 推 `v*` tag 时校验 `main` 与 `CHANGELOG.md`，自动构建并发布 GitHub Release |
+| `~/Library/Application Support/Android-UIInspector/config.json` | 本地配置 | 记录用户选择的 IDE 路径、自定义 `adb` 路径与按包名记忆的本地 Android 源码根目录 |
 | `$TMPDIR/android_ui_inspector_stage/` | 宿主机暂存目录 | 按 FNV-1a 内容哈希缓存待 `adb push` 的探针文件 |
 | `/data/local/tmp/` → `run-as <pkg> code_cache/` | 设备端部署路径 | 推送至临时目录后原子拷贝至目标 Debug App 的 `code_cache`，不触碰目标 APK |

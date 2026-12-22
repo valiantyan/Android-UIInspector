@@ -120,25 +120,53 @@ fn configure_no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn resolve_adb_binary() -> PathBuf {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdbHealthReport {
+    pub binary_path: Option<PathBuf>,
+    pub binary_ok: bool,
+    pub version_text: Option<String>,
+    pub server_ok: bool,
+    pub searched_paths: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl AdbHealthReport {
+    pub fn is_ready(&self) -> bool {
+        self.binary_ok && self.server_ok
+    }
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+fn adb_search_candidates() -> Vec<PathBuf> {
     let exe = adb_exe_name();
+    let mut candidates = Vec::new();
+    if let Ok(g) = CUSTOM_ADB_PATH.read()
+        && let Some(custom) = g.as_ref()
+    {
+        push_unique_path(&mut candidates, custom.clone());
+    }
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(exe);
-            if candidate.is_file() {
-                return candidate;
-            }
+            push_unique_path(&mut candidates, dir.join(exe));
         }
     }
-    let mut candidates = Vec::new();
     for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(sdk) = std::env::var_os(env_key) {
-            candidates.push(PathBuf::from(sdk).join("platform-tools").join(exe));
+            push_unique_path(
+                &mut candidates,
+                PathBuf::from(sdk).join("platform-tools").join(exe),
+            );
         }
     }
     #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(
+        push_unique_path(
+            &mut candidates,
             PathBuf::from(local_app_data)
                 .join("Android")
                 .join("Sdk")
@@ -148,17 +176,80 @@ fn resolve_adb_binary() -> PathBuf {
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        candidates.push(home.join("Library/Android/sdk/platform-tools").join(exe));
-        candidates.push(home.join("Android/Sdk/platform-tools").join(exe));
+        push_unique_path(
+            &mut candidates,
+            home.join("Library/Android/sdk/platform-tools").join(exe),
+        );
+        push_unique_path(
+            &mut candidates,
+            home.join("Android/Sdk/platform-tools").join(exe),
+        );
     }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
-    candidates.push(PathBuf::from("/usr/local/bin/adb"));
-    for c in candidates {
+    push_unique_path(&mut candidates, PathBuf::from("/opt/homebrew/bin/adb"));
+    push_unique_path(&mut candidates, PathBuf::from("/usr/local/bin/adb"));
+    candidates
+}
+
+fn parse_adb_version_line(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_adb_binary() -> PathBuf {
+    for c in adb_search_candidates() {
         if c.is_file() {
             return c;
         }
     }
-    PathBuf::from(exe)
+    PathBuf::from(adb_exe_name())
+}
+
+/// Verifies that `adb` is runnable (`adb version`) and its daemon responds (`adb devices`).
+pub fn check_adb_health() -> AdbHealthReport {
+    let searched_paths = adb_search_candidates();
+    let bin = adb_binary();
+    let binary_path = if bin.is_file() {
+        Some(bin.clone())
+    } else {
+        None
+    };
+
+    let version_out = match run_adb_text_timeout(&["version"], Duration::from_secs(5)) {
+        Ok(out) => out,
+        Err(err) => {
+            return AdbHealthReport {
+                binary_path,
+                binary_ok: false,
+                version_text: None,
+                server_ok: false,
+                searched_paths,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+    let version_text = parse_adb_version_line(&version_out);
+
+    match run_adb_text_timeout(&["devices"], Duration::from_secs(8)) {
+        Ok(_) => AdbHealthReport {
+            binary_path: binary_path.or(Some(bin)),
+            binary_ok: true,
+            version_text,
+            server_ok: true,
+            searched_paths,
+            error: None,
+        },
+        Err(err) => AdbHealthReport {
+            binary_path: binary_path.or(Some(bin)),
+            binary_ok: true,
+            version_text,
+            server_ok: false,
+            searched_paths,
+            error: Some(err.to_string()),
+        },
+    }
 }
 
 struct PipeCollector {
@@ -632,5 +723,44 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(String::from_utf8_lossy(&bytes).trim(), "12345");
+    }
+
+    #[test]
+    fn adb_health_report_and_version_parsing() {
+        let sample = "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\n";
+        assert_eq!(
+            parse_adb_version_line(sample).as_deref(),
+            Some("Android Debug Bridge version 1.0.41")
+        );
+        assert_eq!(parse_adb_version_line("  \n\t\n"), None);
+
+        let candidates = adb_search_candidates();
+        assert!(!candidates.is_empty());
+        let unique: HashSet<&PathBuf> = candidates.iter().collect();
+        assert_eq!(unique.len(), candidates.len());
+
+        let ready = AdbHealthReport {
+            binary_path: Some(PathBuf::from("/opt/homebrew/bin/adb")),
+            binary_ok: true,
+            version_text: Some("1.0.41".into()),
+            server_ok: true,
+            searched_paths: vec![],
+            error: None,
+        };
+        assert!(ready.is_ready());
+
+        let missing_bin = AdbHealthReport {
+            binary_ok: false,
+            server_ok: true,
+            ..ready.clone()
+        };
+        assert!(!missing_bin.is_ready());
+
+        let dead_server = AdbHealthReport {
+            binary_ok: true,
+            server_ok: false,
+            ..ready
+        };
+        assert!(!dead_server.is_ready());
     }
 }
