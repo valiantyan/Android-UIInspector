@@ -1,44 +1,119 @@
 use crate::state::InspectorApp;
+use crate::views::panel_frame;
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgb,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_component::input::Input;
 use inspector_protocol::{PropertyGroup, PropertyItem, PropertyValue};
 
-pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
+pub fn render(
+    app: &InspectorApp,
+    _window: &mut Window,
+    cx: &mut Context<InspectorApp>,
+) -> impl IntoElement {
     let Some(node) = app.selected_node() else {
-        return div()
-            .w(px(444.0))
-            .h_full()
-            .bg(rgb(0x111827))
-            .border_1()
-            .border_color(rgb(0x1e293b))
-            .rounded_lg()
-            .p_3()
-            .text_xs()
-            .text_color(rgb(0x64748b))
-            .child("请选择一个控件以查看或热修改其属性。");
+        return panel_frame()
+            .w(px(430.0))
+            .min_w(px(340.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x64748b))
+                    .child("在左侧手机画面或控件树中选择任意控件，查看并热改其属性。"),
+            );
     };
 
-    let id_display = node
-        .res_id_name
+    let density = app
+        .snapshot
+        .as_ref()
+        .map(|s| s.density)
+        .filter(|&d| d > 0.0)
+        .unwrap_or(3.0);
+
+    let id_raw = node.res_id_name.clone();
+    let id_display = id_raw
         .as_deref()
-        .map(|s| format!("@+id/{s} (只读)"))
+        .map(|id| format!("@id/{id}"))
         .unwrap_or_else(|| "无资源 ID".into());
 
-    let source_hint = node
-        .compose_source
-        .clone()
-        .or_else(|| {
-            node.source_layout_res
-                .as_ref()
-                .map(|l| format!("res/layout/{l}.xml"))
-        })
-        .or_else(|| node.fragment_name.clone())
-        .unwrap_or_else(|| node.class_name.clone());
+    let w_px = node.bounds.width();
+    let h_px = node.bounds.height();
+    let w_dp = (w_px as f32 / density).round() as i32;
+    let h_dp = (h_px as f32 / density).round() as i32;
+    let bounds_display = format!(
+        "{w_dp}×{h_dp} dp ({w_px}×{h_px} px @{density:.1}x · [{}, {}])",
+        node.bounds.left, node.bounds.top
+    );
+    let bounds_copy = bounds_display.clone();
 
+    let source_hint = if let Some(cs) = &node.compose_source {
+        Some(format!("Compose: {cs}"))
+    } else if let Some(layout) = &node.source_layout_res {
+        Some(format!("Layout: {layout}.xml"))
+    } else {
+        node.fragment_name
+            .as_ref()
+            .map(|frag| format!("Fragment: {frag}"))
+    };
+
+    let class_name_full = node.class_name.clone();
+    let class_name_copy = class_name_full.clone();
+    let is_node_dirty = app.dirty_nodes.contains(&node.node_id) && app.session.is_some();
     let owner_page = app.selected_owner_page();
+
+    let id_value_el = if let Some(raw_id) = id_raw {
+        let copy_id = format!("@id/{raw_id}");
+        div()
+            .id("copy-node-id")
+            .min_w_0()
+            .truncate()
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xe2e8f0))
+            .hover(|s| s.text_color(rgb(0x38bdf8)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.copy_to_clipboard(&copy_id, "控件 ID", cx);
+            }))
+            .child(id_display)
+            .into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(rgb(0x64748b))
+            .child(id_display)
+            .into_any_element()
+    };
+
+    let reset_node_btn = {
+        let base = div()
+            .id("btn-reset-node")
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(if is_node_dirty {
+                rgb(0x9a3412)
+            } else {
+                rgb(0x1e293b)
+            })
+            .text_color(if is_node_dirty {
+                rgb(0xffffff)
+            } else {
+                rgb(0x64748b)
+            });
+        if is_node_dirty {
+            base.hover(|s| s.bg(rgb(0xc2410c)))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.reset_selected_node(window, cx);
+                }))
+                .child("还原节点")
+        } else {
+            base.child("还原节点")
+        }
+    };
 
     let identity_card = div()
         .p_2p5()
@@ -65,19 +140,21 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .gap_2()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_color(rgb(0x94a3b8))
                         .child(format!("所属 {page_kind}")),
                 )
                 .child(
                     div()
                         .id("btn-jump-owner-page")
+                        .min_w_0()
                         .truncate()
                         .cursor_pointer()
                         .text_color(rgb(0x38bdf8))
                         .hover(|s| s.text_color(rgb(0x7dd3fc)))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.jump_to_fqcn(&jump_fqcn, &jump_kind, cx);
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_fqcn(&jump_fqcn, &jump_kind, window, cx);
                         }))
                         .child(format!("{short_page} ↗")),
                 )
@@ -88,12 +165,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_color(rgb(0x94a3b8)).child("控件 ID"))
                 .child(
                     div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(id_display),
-                ),
+                        .flex_shrink_0()
+                        .text_color(rgb(0x94a3b8))
+                        .child("控件 ID"),
+                )
+                .child(id_value_el),
         )
         .child(
             div()
@@ -101,34 +179,66 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().text_color(rgb(0x94a3b8)).child("坐标 / 尺寸"))
-                .child(div().child(format!(
-                    "[{}, {}] · {} × {} px",
-                    node.bounds.left,
-                    node.bounds.top,
-                    node.bounds.width(),
-                    node.bounds.height()
-                ))),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(0x94a3b8))
+                        .child("尺寸 / 坐标"),
+                )
+                .child(
+                    div()
+                        .id("copy-node-bounds")
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(0x38bdf8)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_to_clipboard(&bounds_copy, "尺寸坐标", cx);
+                        }))
+                        .child(bounds_display),
+                ),
         )
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1p5()
+                .gap_1()
                 .pt_1()
                 .border_t_1()
                 .border_color(rgb(0x1e293b))
                 .child(
                     div()
+                        .id("copy-node-class")
+                        .min_w_0()
                         .truncate()
+                        .cursor_pointer()
                         .text_color(rgb(0x38bdf8))
-                        .child(source_hint),
+                        .hover(|s| s.text_color(rgb(0x7dd3fc)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_to_clipboard(&class_name_copy, "类名", cx);
+                        }))
+                        .child(class_name_full),
                 )
+                .children(source_hint.map(|hint| {
+                    let hint_copy = hint.clone();
+                    div()
+                        .id("copy-source-hint")
+                        .min_w_0()
+                        .truncate()
+                        .cursor_pointer()
+                        .text_color(rgb(0x94a3b8))
+                        .hover(|s| s.text_color(rgb(0xe2e8f0)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_to_clipboard(&hint_copy, "源码线索", cx);
+                        }))
+                        .child(hint)
+                }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .pt_0p5()
                         .child(
                             div()
                                 .id("btn-jump-code")
@@ -139,7 +249,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .hover(|s| s.bg(rgb(0x3b82f6)))
                                 .cursor_pointer()
                                 .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, _, cx| this.jump_to_code(cx)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_to_code(window, cx);
+                                }))
                                 .child("跳转源码 ↗"),
                         )
                         .child(
@@ -152,47 +264,44 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .hover(|s| s.bg(rgb(0x4f46e5)))
                                 .cursor_pointer()
                                 .text_color(rgb(0xffffff))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.jump_to_class_definition(cx)),
-                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.jump_to_class_definition(window, cx);
+                                }))
                                 .child("跳转类 ↗"),
                         )
-                        .child(
-                            div()
-                                .id("btn-reset-node")
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(rgb(0x334155))
-                                .hover(|s| s.bg(rgb(0x475569)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reset_selected_node(window, cx)
-                                }))
-                                .child("还原节点"),
-                        ),
+                        .child(reset_node_btn),
                 ),
         );
 
     let groups = [
+        (PropertyGroup::Identity, "说明 / 标识"),
         (PropertyGroup::Layout, "布局尺寸 (Layout)"),
         (PropertyGroup::Spacing, "间距 (Padding / Margin)"),
         (PropertyGroup::Appearance, "外观与颜色 (Appearance)"),
         (PropertyGroup::Typography, "文字与字号 (Typography)"),
         (PropertyGroup::Transform, "缩放与旋转 (Transform)"),
-        (PropertyGroup::Custom, "自定义控件反射属性 (CustomView)"),
-        (PropertyGroup::Compose, "Compose 节点属性"),
+        (PropertyGroup::Custom, "自定义控件属性 (CustomView)"),
+        (PropertyGroup::Compose, "Compose 属性"),
     ];
 
     let mut group_blocks = Vec::new();
     for (grp, title) in groups {
-        let items: Vec<&PropertyItem> = node.properties.iter().filter(|p| p.group == grp).collect();
+        let items: Vec<&PropertyItem> = node
+            .properties
+            .iter()
+            .filter(|p| {
+                p.group == grp
+                    // res_id & class_name are already prominently displayed in identity_card
+                    && !(grp == PropertyGroup::Identity
+                        && matches!(p.key.as_str(), "res_id" | "class_name"))
+            })
+            .collect();
         if items.is_empty() {
             continue;
         }
         let mut rows = Vec::with_capacity(items.len());
         for item in items {
-            rows.push(render_property_row(app, item, cx));
+            rows.push(render_property_row(app, node.node_id, item, density, cx));
         }
         group_blocks.push(
             div()
@@ -207,7 +316,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0x94a3b8))
                         .child(title),
                 )
@@ -215,31 +324,36 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         );
     }
 
-    div()
-        .w(px(444.0))
-        .h_full()
-        .bg(rgb(0x111827))
-        .border_1()
-        .border_color(rgb(0x1e293b))
-        .rounded_lg()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_2()
+    panel_frame()
+        .w(px(430.0))
+        .min_w(px(340.0))
+        .flex_shrink_0()
         .child(
             div()
                 .pb_1()
                 .border_b_1()
                 .border_color(rgb(0x1e293b))
+                .flex()
+                .items_center()
+                .justify_between()
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("属性检查器 & 实时热重载（回车或点击应用立即生效）"),
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("属性与热重载"),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x64748b))
+                        .child("点击 ID/类名可复制 · 回车生效"),
+                ),
         )
         .child(identity_card)
         .child(
             div()
                 .id("props-scroll")
                 .flex_1()
+                .min_h(px(0.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -250,7 +364,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
 
 fn render_property_row(
     app: &InspectorApp,
+    node_id: u64,
     item: &PropertyItem,
+    density: f32,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement + use<> {
     let color_preview = if let PropertyValue::Color(hex) = &item.value {
@@ -258,6 +374,7 @@ fn render_property_row(
             div()
                 .w(px(18.0))
                 .h(px(18.0))
+                .flex_shrink_0()
                 .rounded_sm()
                 .border_1()
                 .border_color(rgb(0x64748b))
@@ -266,6 +383,51 @@ fn render_property_row(
     } else {
         None
     };
+
+    // Show dp hint next to pixel-based Layout/Spacing properties
+    let dp_hint = if matches!(
+        item.key.as_str(),
+        "width"
+            | "height"
+            | "padding_left"
+            | "padding_top"
+            | "padding_right"
+            | "padding_bottom"
+            | "margin_left"
+            | "margin_top"
+            | "margin_right"
+            | "margin_bottom"
+    ) {
+        if let PropertyValue::Int(px_val) = item.value {
+            if px_val != 0 {
+                let dp = (px_val as f32 / density).round() as i64;
+                Some(format!("{dp}dp"))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let label_el = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .truncate()
+                .text_color(if item.editable {
+                    rgb(0xcbd5e1)
+                } else {
+                    rgb(0x94a3b8)
+                })
+                .child(item.label.clone()),
+        )
+        .children(dp_hint.map(|dp| div().flex_shrink_0().text_color(rgb(0x64748b)).child(dp)));
 
     if !item.editable {
         return div()
@@ -279,23 +441,27 @@ fn render_property_row(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_color(rgb(0x94a3b8)).child(item.label.clone()))
+                    .child(label_el)
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .children(color_preview)
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_color(rgb(0x64748b))
                                     .child(item.value.display_text()),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_1()
                                     .rounded_sm()
-                                    .bg(rgb(0x334155))
+                                    .bg(rgb(0x1e293b))
                                     .text_color(rgb(0xfbbf24))
                                     .child("只读"),
                             ),
@@ -305,6 +471,98 @@ fn render_property_row(
                 item.readonly_reason
                     .clone()
                     .map(|reason| div().text_color(rgb(0x64748b)).child(reason)),
+            );
+    }
+
+    // Ergonomic segmented control for View visibility (V | I | G) instead of typing uppercase strings
+    if item.key == "visibility" {
+        let cur = item.value.display_text();
+        let options = [
+            ("VISIBLE", "VISIBLE"),
+            ("INVISIBLE", "INVISIBLE"),
+            ("GONE", "GONE"),
+        ];
+        return div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .child(label_el)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(options.into_iter().map(|(val, text)| {
+                        let active = cur.eq_ignore_ascii_case(val);
+                        let val_owned = val.to_string();
+                        div()
+                            .id(SharedString::from(format!("vis-opt-{val}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(if active { rgb(0x0f766e) } else { rgb(0x1e293b) })
+                            .border_1()
+                            .border_color(if active { rgb(0x14b8a6) } else { rgb(0x334155) })
+                            .hover(|s| s.border_color(rgb(0x38bdf8)))
+                            .cursor_pointer()
+                            .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_property_edit(
+                                    node_id,
+                                    "visibility".into(),
+                                    PropertyValue::String(val_owned.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(text)
+                    })),
+            );
+    }
+
+    // One-click toggle for Bool properties
+    if let PropertyValue::Bool(cur_bool) = item.value {
+        let key_owned = item.key.clone();
+        return div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .child(label_el)
+            .child(
+                div()
+                    .id(SharedString::from(format!("bool-toggle-{}", item.key)))
+                    .px_3()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(if cur_bool {
+                        rgb(0x0f766e)
+                    } else {
+                        rgb(0x1e293b)
+                    })
+                    .border_1()
+                    .border_color(if cur_bool {
+                        rgb(0x14b8a6)
+                    } else {
+                        rgb(0x334155)
+                    })
+                    .hover(|s| s.border_color(rgb(0x38bdf8)))
+                    .cursor_pointer()
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_property_edit(
+                            node_id,
+                            key_owned.clone(),
+                            PropertyValue::Bool(!cur_bool),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(if cur_bool { "true" } else { "false" }),
             );
     }
 
@@ -320,11 +578,21 @@ fn render_property_row(
     let item_dec = item.clone();
     let item_inc = item.clone();
     let key_apply = key.clone();
+    let is_invalid = app.invalid_prop_keys.contains(&key);
 
-    let editor_widget = app
-        .prop_editors
-        .get(&item.key)
-        .map(|entry| div().w(px(114.0)).child(Input::new(&entry.input)));
+    let (is_dirty, editor_widget) = match app.prop_editors.get(&item.key) {
+        Some(entry) => {
+            let cur_text = entry.input.read(cx).value().trim().to_string();
+            let dirty = cur_text != entry.snapshot_text.trim();
+            let input_w = if is_numeric { px(110.0) } else { px(142.0) };
+            let mut wrap = div().w(input_w).rounded_sm();
+            if is_invalid {
+                wrap = wrap.border_1().border_color(rgb(0xef4444));
+            }
+            (dirty, Some(wrap.child(Input::new(&entry.input))))
+        }
+        None => (false, None),
+    };
 
     div()
         .flex()
@@ -332,64 +600,81 @@ fn render_property_row(
         .justify_between()
         .gap_2()
         .text_xs()
-        .child(div().text_color(rgb(0xcbd5e1)).child(item.label.clone()))
+        .child(label_el)
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1()
                 .children(color_preview)
-                .children(if is_numeric {
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("dec-{key}")))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x1e293b))
-                            .hover(|s| s.bg(rgb(0x334155)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.nudge_numeric_property(&item_dec, -step, window, cx);
-                            }))
-                            .child("-"),
-                    )
-                } else {
-                    None
-                })
-                .children(editor_widget)
-                .children(if is_numeric {
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("inc-{key}")))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgb(0x1e293b))
-                            .hover(|s| s.bg(rgb(0x334155)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.nudge_numeric_property(&item_inc, step, window, cx);
-                            }))
-                            .child("+"),
-                    )
-                } else {
-                    None
-                })
-                .child(
+                .children(is_numeric.then(|| {
                     div()
-                        .id(SharedString::from(format!("apply-{key}")))
-                        .px_1p5()
+                        .id(SharedString::from(format!("dec-{key}")))
+                        .w(px(22.0))
                         .py_0p5()
                         .rounded_sm()
-                        .bg(rgb(0x0f766e))
-                        .hover(|s| s.bg(rgb(0x0d9488)))
+                        .bg(rgb(0x1e293b))
+                        .hover(|s| s.bg(rgb(0x334155)))
                         .cursor_pointer()
-                        .text_color(rgb(0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.nudge_numeric_property(&item_dec, -step, window, cx);
+                        }))
+                        .child("-")
+                }))
+                .children(editor_widget)
+                .children(is_numeric.then(|| {
+                    div()
+                        .id(SharedString::from(format!("inc-{key}")))
+                        .w(px(22.0))
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(rgb(0x1e293b))
+                        .hover(|s| s.bg(rgb(0x334155)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.nudge_numeric_property(&item_inc, step, window, cx);
+                        }))
+                        .child("+")
+                }))
+                .child(
+                    // Highlight Apply in teal only when user modified the input; otherwise stay calm
+                    div()
+                        .id(SharedString::from(format!("apply-{key}")))
+                        .w(px(36.0))
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(if is_dirty {
+                            rgb(0x0f766e)
+                        } else {
+                            rgb(0x1e293b)
+                        })
+                        .hover(|s| {
+                            s.bg(if is_dirty {
+                                rgb(0x0d9488)
+                            } else {
+                                rgb(0x334155)
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(if is_dirty {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x64748b)
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.commit_property_editor(&key_apply, window, cx);
                         }))
-                        .child("应用"),
+                        .child(if is_dirty { "应用" } else { "↵" }),
                 ),
         )
 }

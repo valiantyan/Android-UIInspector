@@ -5,9 +5,9 @@ mod source;
 
 use crate::views;
 use gpui::{
-    AppContext as _, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, RenderImage, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, px, rgb,
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
 };
 use gpui_component::input::{InputEvent, InputState};
 use inspector_adb::{
@@ -16,9 +16,11 @@ use inspector_adb::{
 };
 use inspector_protocol::{PropertyValue, Snapshot};
 use inspector_source::SourceConfig;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::rc::Rc;
+use std::sync::{Arc, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -50,6 +52,7 @@ pub struct PageBadge {
 
 pub struct PropertyEditorEntry {
     pub value_template: PropertyValue,
+    pub snapshot_text: String,
     pub input: Entity<InputState>,
     pub _sub: Subscription,
 }
@@ -60,6 +63,7 @@ pub struct InspectorApp {
     pub selected_device_idx: Option<usize>,
     pub processes: Vec<ProcessInfo>,
     pub selected_process_idx: Option<usize>,
+    pub last_connected_pkg: Option<String>,
 
     pub session: Option<Arc<InspectorSession>>,
     pub(crate) event_rx: Option<mpsc::Receiver<SessionEvent>>,
@@ -72,9 +76,13 @@ pub struct InspectorApp {
     pub show_log_panel: bool,
 
     pub snapshot: Option<Snapshot>,
+    pub cached_page_badges: Vec<PageBadge>,
     pub screenshot_image: Option<Arc<RenderImage>>,
     pub selected_node_id: Option<u64>,
+    pub hover_node_id: Option<u64>,
     pub collapsed_nodes: HashSet<u64>,
+    pub compact_system_tree: bool,
+    pub hide_invisible_nodes: bool,
     pub tree_scroll_handle: ScrollHandle,
     pub pending_scroll_to_selected: bool,
     pub show_all_bounds: bool,
@@ -87,7 +95,9 @@ pub struct InspectorApp {
     pub(crate) session_gen: u64,
     pub status_text: String,
 
-    pub screen_render_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub screen_render_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub canvas_container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub root_focus_handle: FocusHandle,
 
     pub tree_search_input: Entity<InputState>,
     pub(crate) _tree_search_sub: Subscription,
@@ -98,6 +108,7 @@ pub struct InspectorApp {
 
     pub prop_editors: HashMap<String, PropertyEditorEntry>,
     pub prop_editor_node_id: Option<u64>,
+    pub invalid_prop_keys: HashSet<String>,
 }
 
 impl InspectorApp {
@@ -109,6 +120,146 @@ impl InspectorApp {
         self.session.as_deref().map(InspectorSession::mode)
     }
 
+    pub fn copy_to_clipboard(&mut self, text: &str, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.status_text = format!("已复制{label}: {text}");
+        cx.notify();
+    }
+
+    pub fn clear_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_filter_text.is_empty() {
+            return;
+        }
+        self.tree_filter_text.clear();
+        self.tree_search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self
+            .tree_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return true;
+        }
+        self.prop_editors
+            .values()
+            .any(|e| e.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let cmd_or_ctrl = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+
+        if cmd_or_ctrl && key.eq_ignore_ascii_case("r") {
+            match self.screen {
+                AppScreen::Workspace => self.refresh_snapshot(None, window, cx),
+                AppScreen::Launcher => {
+                    if !self.is_busy() {
+                        self.refresh_devices(window, cx);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if cmd_or_ctrl && key.eq_ignore_ascii_case("f") && self.screen == AppScreen::Workspace {
+            self.tree_search_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "escape" {
+            if !self.tree_filter_text.is_empty() {
+                self.clear_tree_filter(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.show_log_panel {
+                self.show_log_panel = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // Do not hijack arrow/Enter keys while typing in an input box
+        if self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+
+        if self.screen == AppScreen::Launcher && key == "enter" {
+            if !self.is_busy()
+                && self.selected_device_idx.is_some()
+                && self.selected_process_idx.is_some()
+            {
+                self.start_debugging(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.screen != AppScreen::Workspace {
+            return;
+        }
+
+        match key {
+            "up" | "down" => {
+                let ids = views::hierarchy_tree::visible_node_ids(self);
+                if ids.is_empty() {
+                    return;
+                }
+                let next_id = match self
+                    .selected_node_id
+                    .and_then(|cur| ids.iter().position(|&id| id == cur))
+                {
+                    Some(idx) if key == "up" => ids[idx.saturating_sub(1)],
+                    Some(idx) => ids[(idx + 1).min(ids.len() - 1)],
+                    None => ids[0],
+                };
+                self.select_node(next_id, window, cx);
+                cx.stop_propagation();
+            }
+            "left" => {
+                if let Some(id) = self.selected_node_id {
+                    let has_children = self.selected_node().is_some_and(|n| !n.children.is_empty());
+                    if has_children && !self.collapsed_nodes.contains(&id) {
+                        self.collapsed_nodes.insert(id);
+                        cx.notify();
+                    } else if let Some(parent_id) = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.ancestor_ids(id).first().copied())
+                    {
+                        self.select_node(parent_id, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }
+            "right" => {
+                if let Some(id) = self.selected_node_id {
+                    if self.collapsed_nodes.remove(&id) {
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if let Some(first_child) = self
+                        .selected_node()
+                        .and_then(|n| n.children.first())
+                        .map(|c| c.node_id)
+                    {
+                        self.select_node(first_child, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config_path = SourceConfig::default_config_path();
         let source_config = config_path
@@ -117,7 +268,7 @@ impl InspectorApp {
             .unwrap_or_default();
 
         let tree_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案 (⌘F)"));
         let tree_search_sub = cx.subscribe(&tree_search_input, |this, state, ev, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.tree_filter_text = state.read(cx).value().to_string();
@@ -125,12 +276,15 @@ impl InspectorApp {
             }
         });
 
+        let root_focus_handle = cx.focus_handle();
+
         let mut app = Self {
             screen: AppScreen::Launcher,
             devices: Vec::new(),
             selected_device_idx: None,
             processes: Vec::new(),
             selected_process_idx: None,
+            last_connected_pkg: None,
             session: None,
             event_rx: None,
             logcat_watcher: None,
@@ -140,9 +294,13 @@ impl InspectorApp {
             unread_error_count: 0,
             show_log_panel: false,
             snapshot: None,
+            cached_page_badges: Vec::new(),
             screenshot_image: None,
             selected_node_id: None,
+            hover_node_id: None,
             collapsed_nodes: HashSet::new(),
+            compact_system_tree: true,
+            hide_invisible_nodes: false,
             tree_scroll_handle: ScrollHandle::new(),
             pending_scroll_to_selected: false,
             show_all_bounds: false,
@@ -154,7 +312,9 @@ impl InspectorApp {
             scan_gen: 0,
             session_gen: 0,
             status_text: "正在扫描已连接的 Android 设备...".to_string(),
-            screen_render_bounds: Arc::new(Mutex::new(None)),
+            screen_render_bounds: Rc::new(Cell::new(None)),
+            canvas_container_bounds: Rc::new(Cell::new(None)),
+            root_focus_handle,
             tree_search_input,
             _tree_search_sub: tree_search_sub,
             tree_filter_text: String::new(),
@@ -162,6 +322,7 @@ impl InspectorApp {
             config_path,
             prop_editors: HashMap::new(),
             prop_editor_node_id: None,
+            invalid_prop_keys: HashSet::new(),
         };
 
         app.refresh_devices(window, cx);
@@ -197,18 +358,24 @@ impl Render for InspectorApp {
                     div()
                         .flex_1()
                         .min_h(px(0.0))
+                        .min_w(px(0.0))
                         .flex()
                         .flex_row()
                         .gap_2()
                         .p_2()
                         .child(views::screen_canvas::render(self, cx))
                         .child(views::hierarchy_tree::render(self, cx))
-                        .child(views::property_panel::render(self, cx)),
+                        .child(views::property_panel::render(self, window, cx)),
                 )
                 .into_any_element(),
         };
 
         div()
+            .id("inspector-root")
+            .track_focus(&self.root_focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -227,21 +394,23 @@ impl Render for InspectorApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .bg(rgb(0x020617))
                     .border_t_1()
                     .border_color(rgb(0x1e293b))
                     .text_xs()
                     .text_color(rgb(0x94a3b8))
-                    .child(div().truncate().child(self.status_text.clone()))
+                    .child(div().min_w_0().truncate().child(self.status_text.clone()))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
                             .child(if self.dirty_edits {
-                                "● 存在内存热修改（未改动源码）"
+                                "● 存在内存热修改"
                             } else {
-                                "就绪"
+                                "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
                             })
                             .child(
                                 div()

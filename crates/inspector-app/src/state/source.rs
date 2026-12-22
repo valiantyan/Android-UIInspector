@@ -37,6 +37,11 @@ impl InspectorApp {
     }
 
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_pkg) = self.current_package_name() else {
+            self.status_text = "请先选择一个 Debug App 再关联源码目录".into();
+            cx.notify();
+            return;
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -48,15 +53,11 @@ impl InspectorApp {
                 && let Some(dir) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
-                    if let Some(pkg) = this.current_package_name() {
-                        this.source_config
-                            .package_roots
-                            .insert(pkg.clone(), dir.clone());
-                        this.save_source_config();
-                        this.status_text = format!("已为 {pkg} 关联源码目录: {}", dir.display());
-                    } else {
-                        this.status_text = "请先选择一个 Debug App 再关联源码目录".into();
-                    }
+                    this.source_config
+                        .package_roots
+                        .insert(target_pkg.clone(), dir.clone());
+                    this.save_source_config();
+                    this.status_text = format!("已为 {target_pkg} 关联源码目录: {}", dir.display());
                     cx.notify();
                 });
             }
@@ -98,13 +99,6 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn current_page_badges(&self) -> Vec<PageBadge> {
-        self.snapshot
-            .as_ref()
-            .map(collect_page_badges)
-            .unwrap_or_default()
-    }
-
     pub fn selected_owner_page(&self) -> Option<(String, String)> {
         let id = self.selected_node_id?;
         let snap = self.snapshot.as_ref()?;
@@ -126,10 +120,16 @@ impl InspectorApp {
             })
     }
 
-    pub fn jump_to_fqcn(&mut self, fqcn: &str, label: &str, cx: &mut Context<Self>) {
+    pub fn jump_to_fqcn(
+        &mut self,
+        fqcn: &str,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(root) = self.current_project_root() else {
-            self.status_text = "请先在顶部输入并关联当前 App 的本地 Android 源码目录".into();
-            cx.notify();
+            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
+            self.pick_project_root(window, cx);
             return;
         };
         let clean = fqcn.rsplit('/').next().unwrap_or(fqcn);
@@ -150,13 +150,13 @@ impl InspectorApp {
             .map(|w| w.title.clone())
     }
 
-    pub fn jump_to_code(&mut self, cx: &mut Context<Self>) {
+    pub fn jump_to_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
         let Some(root) = self.current_project_root() else {
-            self.status_text = "请先在顶部输入并关联当前 App 的本地 Android 源码目录".into();
-            cx.notify();
+            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
+            self.pick_project_root(window, cx);
             return;
         };
 
@@ -178,13 +178,13 @@ impl InspectorApp {
         self.launch_ide_at(&loc, cx);
     }
 
-    pub fn jump_to_class_definition(&mut self, cx: &mut Context<Self>) {
+    pub fn jump_to_class_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
         let Some(root) = self.current_project_root() else {
-            self.status_text = "请先在顶部输入并关联当前 App 的本地 Android 源码目录".into();
-            cx.notify();
+            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
+            self.pick_project_root(window, cx);
             return;
         };
 
@@ -263,7 +263,7 @@ fn window_kind_label(kind: WindowKind) -> &'static str {
     }
 }
 
-fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
+pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
     let mut badges = Vec::new();
     let mut seen = HashSet::new();
     let mut frag_badges = Vec::new();
