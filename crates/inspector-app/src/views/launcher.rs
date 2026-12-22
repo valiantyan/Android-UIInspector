@@ -364,7 +364,7 @@ pub fn render(
                 p.display().to_string()
             }
         })
-        .unwrap_or_else(|| "未关联源码文件夹（可选，用于点击直跳代码行）".to_string());
+        .unwrap_or_else(|| "未选择源码目录（不选也可正常使用，仅详情页无法跳转代码）".to_string());
 
     let ide_path_text = app
         .source_config
@@ -437,6 +437,12 @@ pub fn render(
                                 cx.listener(|this, _, _, cx| this.clear_project_root(cx)),
                             )
                         })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("仅本地只读索引用于定位文件行号，不修改源码、不上传网络；自动拦截家目录与系统目录防误扫。"),
                 ),
         )
         .child(

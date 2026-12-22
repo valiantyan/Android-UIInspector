@@ -42,7 +42,9 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                 .text_xs()
                 .font_family("Menlo")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(fqcn) = &jump_hint {
+                    if let Some(fqcn) = &jump_hint
+                        && this.has_valid_source_root()
+                    {
                         this.jump_to_fqcn(fqcn, "Stack", window, cx);
                     } else {
                         this.copy_to_clipboard(&line_copy, "日志行", cx);
