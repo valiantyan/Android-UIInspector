@@ -115,7 +115,7 @@ async function openNetworkWindowWithTraffic(
 }
 
 describe('Network cURL standalone window E2E', () => {
-  test('renders multiline cURL cards, copies formatted cURL, and toggles hidden response on click', async ({
+  test('pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click', async ({
     app,
     desktop,
     screen,
@@ -125,15 +125,27 @@ describe('Network cURL standalone window E2E', () => {
     const capturedCount = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 1);
     expect(capturedCount).toBeGreaterThanOrEqual(1);
 
-    const firstTrigger = screen.getByRole('button', /^https?:\/\/|^(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\//i).first();
-    await expect(firstTrigger).toBeVisible({ timeout: 10_000 });
+    // Act 1: Pin the top card while live capture is still running so incoming requests cannot push cards off screen
+    const firstPinBtn = screen.getByRole('button', '固定').first();
+    await expect(firstPinBtn).toBeVisible({ timeout: 10_000 });
+    await firstPinBtn.tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByRole('button', '已固定').first()).toBeVisible();
+
+    const firstUrlCard = screen
+      .getByRole('button', /^(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\//i)
+      .first();
+    await expect(firstUrlCard).toBeVisible({ timeout: 10_000 });
     const firstCopyBtn = screen.getByRole('button', '复制 cURL').first();
     await expect(firstCopyBtn).toBeVisible();
+    const firstRespBtn = screen.getByRole('button', '查看结果').first();
+    await expect(firstRespBtn).toBeVisible();
 
-    // Assert default hidden response before clicking cURL
+    // Default state: full cURL group and response panel are both collapsed/hidden
+    await expect(screen.getByRole('group', '完整 cURL')).toBeHidden();
     await expect(screen.getByText('响应结果')).toBeHidden();
 
-    // Act 1: Copy cURL without expanding response
+    // Act 2: Copy cURL while URL card is still collapsed -> clipboard still contains full multi-line cURL
     await firstCopyBtn.tap();
     await expect(screen.getByTestId('net-status-toast')).toContainText('已复制 cURL', {
       timeout: 10_000,
@@ -141,13 +153,37 @@ describe('Network cURL standalone window E2E', () => {
     const copiedCurl = readClipboard();
     expect(copiedCurl).toContain('curl --request ');
     expect(copiedCurl).toMatch(/https?:\/\//);
-    await expect(screen.getByText('响应结果')).toBeHidden();
+    await expect(screen.getByRole('group', '完整 cURL')).toBeHidden();
 
-    // Act 2: Click cURL card to expand response result, then click again to collapse
-    await firstTrigger.tap();
+    // Act 3: Click URL card to expand full cURL, then click again to collapse back to URL-only
+    await firstUrlCard.tap();
+    await expect(screen.getByRole('group', '完整 cURL')).toBeVisible({ timeout: 10_000 });
+    await firstUrlCard.tap();
+    await expect(screen.getByRole('group', '完整 cURL')).toBeHidden({ timeout: 10_000 });
+
+    // Act 4: Filter to a JSON API endpoint while pinned and verify JSON tree starts collapsed and expands on node click
+    const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
+    await searchBox.fill('api/');
+    await screen.getByTestId('btn-net-only-matches').tap();
+    const apiRespBtn = screen.getByRole('button', '查看结果').first();
+    await expect(apiRespBtn).toBeVisible({ timeout: 10_000 });
+    await apiRespBtn.tap();
     await expect(screen.getByText('响应结果')).toBeVisible({ timeout: 10_000 });
-    await firstTrigger.tap();
+
+    const rootJsonNode = screen.getByRole('button', /^JSON 节点 /).first();
+    await expect(rootJsonNode).toBeVisible({ timeout: 10_000 });
+    await expect(rootJsonNode).toContainText(/keys|items/);
+    await rootJsonNode.tap();
+    await expect(screen.getByRole('button', '全部收起').first()).toBeVisible();
+    await screen.getByRole('button', '全部收起').first().tap();
+    await expect(rootJsonNode).toContainText(/keys|items/, { timeout: 10_000 });
+    await screen.getByRole('button', '收起结果').first().tap();
     await expect(screen.getByText('响应结果')).toBeHidden({ timeout: 10_000 });
+
+    // Act 5: Clear search and unpin via top banner restores live sync
+    await screen.getByTestId('btn-net-clear-search').tap();
+    await screen.getByTestId('btn-net-unpin-banner').tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
 
     // Target app remains alive
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
@@ -167,7 +203,7 @@ describe('Network cURL standalone window E2E', () => {
       timeout: 10_000,
     });
 
-    // Derive an independent URL query segment from a captured card's URL label
+    // Derive space-separated URL path tokens from the top card so URLs with `//` still match reliably
     const firstTrigger = screen
       .getByRole('button', /^(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\//i)
       .first();
@@ -180,7 +216,7 @@ describe('Network cURL standalone window E2E', () => {
       .filter((s) => s.length > 0);
     const urlQuery =
       pathSegments.length >= 2
-        ? `${pathSegments[pathSegments.length - 2]}/${pathSegments[pathSegments.length - 1]}`
+        ? `${pathSegments[pathSegments.length - 2]} ${pathSegments[pathSegments.length - 1]}`
         : pathSegments[0] ?? 'api';
     expect(urlQuery.length).toBeGreaterThan(0);
 
@@ -192,13 +228,13 @@ describe('Network cURL standalone window E2E', () => {
     await expect(screen.getByTestId('net-search-match-count')).toContainText('0 命中', {
       timeout: 10_000,
     });
-    await expect(screen.getByText('★ 当前定位')).toBeHidden();
+    await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
 
     // Act & Assert 2: URL substring matches and highlights the target card with quick-jump controls
     await searchBox.fill(urlQuery);
     const matchCountBadge = screen.getByTestId('net-search-match-count');
     await expect(matchCountBadge).toContainText('1 / ', { timeout: 10_000 });
-    await expect(screen.getByText('★ 当前定位')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByRole('status', /^🔍 匹配 1\//)).toBeVisible({ timeout: 10_000 });
     await expect(screen.getByTestId('btn-net-jump-match')).toBeVisible();
     await expect(screen.getByTestId('btn-net-prev-match')).toBeVisible();
     await expect(screen.getByTestId('btn-net-next-match')).toBeVisible();
@@ -217,7 +253,7 @@ describe('Network cURL standalone window E2E', () => {
       await expect(matchCountBadge).toContainText(`1 / ${matchTotal}`, { timeout: 10_000 });
     }
     await screen.getByTestId('btn-net-jump-match').tap();
-    await expect(screen.getByText('★ 当前定位')).toBeVisible();
+    await expect(screen.getByRole('status', /^🔍 匹配 1\//)).toBeVisible();
 
     // Act & Assert 4: Toggle "仅看匹配" filters displayed rows to exactly matchTotal
     await screen.getByTestId('btn-net-only-matches').tap();
@@ -228,7 +264,7 @@ describe('Network cURL standalone window E2E', () => {
     // Act & Assert 5: Clear search restores full timeline, removes highlights, and resume capture works
     await screen.getByTestId('btn-net-clear-search').tap();
     await expect(matchCountBadge).toBeHidden({ timeout: 10_000 });
-    await expect(screen.getByText('★ 当前定位')).toBeHidden();
+    await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
     await screen.getByTestId('btn-net-pause').tap();
     await expect(screen.getByTestId('net-capture-status')).toContainText('采集中', {
       timeout: 10_000,
