@@ -1,18 +1,22 @@
 use crate::state::InspectorApp;
 use crate::views::action_btn;
-use crate::views::theme::{GlassBtnKind, GlassPalette, macos_traffic_light_gutter};
+use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode, macos_traffic_light_gutter};
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowControlArea, div, prelude::FluentBuilder as _, px,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListState, ParentElement, Pixels,
+    Point, Render, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, UniformListScrollHandle, Window, WindowControlArea, div, list, point,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{CurlDisplayLine, NetworkRecord, NetworkState, format_byte_size};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 const MONO_FONT: &str = "Menlo";
@@ -20,10 +24,20 @@ const MONO_FONT: &str = "Menlo";
 const MONO_FONT: &str = "monospace";
 
 /// Caps rendered JSON tree rows so expanding a multi-megabyte payload stays responsive on the UI thread.
-const MAX_JSON_TREE_ROWS: usize = 4_000;
+const MAX_JSON_TREE_ROWS: usize = 20_000;
 /// Caps paths collected by "全部展开" so pathological payloads cannot freeze the window.
 const MAX_EXPAND_ALL_PATHS: usize = 2_000;
-const RESP_SCROLL_MAX_H: f32 = 420.0;
+/// Caps non-JSON / truncated plain-text response lines rendered in the virtualized viewer.
+const MAX_PLAIN_DISPLAY_LINES: usize = 20_000;
+/// Soft-wrap threshold for single plain-text lines (e.g. minified 2MB truncated JSON).
+const PLAIN_LINE_WRAP_CHARS: usize = 240;
+/// Display cap for a single JSON string literal row so huge base64 values never stall text shaping.
+const MAX_JSON_STRING_DISPLAY_CHARS: usize = 4_096;
+const JSON_ROW_HEIGHT: f32 = 22.0;
+const RESP_SCROLL_MAX_H: f32 = 380.0;
+const RESP_BOX_VPAD: f32 = 16.0;
+const COLLAPSED_CARD_ESTIMATE_H: f32 = 108.0;
+const LIST_OVERDRAW_PX: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MethodFilter {
@@ -92,9 +106,92 @@ struct JsonTreeRow {
     trailing_comma: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedAppState {
+    network_version: u64,
+    network_capturing: bool,
+    is_connected: bool,
+    is_read_only: bool,
+    session_gen: u64,
+    glass_theme: GlassThemeMode,
+    selected_process_idx: Option<usize>,
+    has_snapshot: bool,
+}
+
+impl ObservedAppState {
+    fn from_app(app: &InspectorApp) -> Self {
+        Self {
+            network_version: app.network_version,
+            network_capturing: app.network_capturing,
+            is_connected: app.session.is_some(),
+            is_read_only: matches!(
+                app.connection_mode(),
+                Some(ConnectionMode::ReadOnlyFallback { .. })
+            ),
+            session_gen: app.session_gen,
+            glass_theme: app.glass_theme,
+            selected_process_idx: app.selected_process_idx,
+            has_snapshot: app.snapshot.is_some(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedCurlEntry {
+    record: Arc<NetworkRecord>,
+    lines: Arc<Vec<CurlDisplayLine>>,
+}
+
+#[derive(Clone)]
+enum CachedResponseBody {
+    Json {
+        parsed: Arc<JsonValue>,
+        expand_gen: u64,
+        rows: Arc<Vec<JsonTreeRow>>,
+        truncated: bool,
+        widest_idx: usize,
+    },
+    Plain {
+        lines: Arc<Vec<String>>,
+        truncated: bool,
+        widest_idx: usize,
+    },
+    Empty,
+}
+
+#[derive(Clone)]
+struct CachedResponseEntry {
+    record: Arc<NetworkRecord>,
+    body: CachedResponseBody,
+}
+
+struct DisplayRow {
+    rec: Arc<NetworkRecord>,
+    is_match: bool,
+    match_ordinal: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListSyncAction {
+    NoChange,
+    Patch {
+        drop_tail_from: Option<usize>,
+        prepend_count: usize,
+        append_count: usize,
+    },
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NestedScrollDecision {
+    consume: bool,
+    clamped_offset: Option<Point<Pixels>>,
+}
+
 pub struct NetworkWindowView {
     app: Entity<InspectorApp>,
     _app_obs: Subscription,
+    observed_app: ObservedAppState,
     search_input: Entity<InputState>,
     _search_sub: Subscription,
     search_text: String,
@@ -110,17 +207,31 @@ pub struct NetworkWindowView {
     expanded_header_ids: HashSet<u64>,
     /// Per-request expanded JSON node paths (default: empty = all collapsed).
     expanded_json_paths: HashMap<u64, HashSet<String>>,
+    /// Per-request generation counter bumped whenever JSON expand/collapse changes.
+    json_expand_gens: HashMap<u64, u64>,
     /// When set, the visible request list is frozen to `frozen_records` so live incoming
     /// requests never shift or flicker the user's current position.
     pinned_request_id: Option<u64>,
-    frozen_records: Vec<NetworkRecord>,
-    list_scroll_handle: ScrollHandle,
+    frozen_records: Vec<Arc<NetworkRecord>>,
+    list_state: ListState,
+    rendered_row_ids: Vec<u64>,
+    dirty_list_ids: HashSet<u64>,
+    resp_scroll_handles: HashMap<u64, UniformListScrollHandle>,
+    resp_cache: HashMap<u64, CachedResponseEntry>,
+    curl_cache: HashMap<u64, CachedCurlEntry>,
     toast_text: Option<String>,
 }
 
 impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let app_obs = cx.observe(&app, |_, _, cx| cx.notify());
+        let initial_observed = ObservedAppState::from_app(app.read(cx));
+        let app_obs = cx.observe(&app, |this, app, cx| {
+            let next = ObservedAppState::from_app(app.read(cx));
+            if next != this.observed_app {
+                this.observed_app = next;
+                cx.notify();
+            }
+        });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("模糊搜索接口 URL（如 messages/unread）...")
         });
@@ -142,6 +253,7 @@ impl NetworkWindowView {
         Self {
             app,
             _app_obs: app_obs,
+            observed_app: initial_observed,
             search_input,
             _search_sub: search_sub,
             search_text: String::new(),
@@ -153,9 +265,15 @@ impl NetworkWindowView {
             expanded_resp_ids: HashSet::new(),
             expanded_header_ids: HashSet::new(),
             expanded_json_paths: HashMap::new(),
+            json_expand_gens: HashMap::new(),
             pinned_request_id: None,
             frozen_records: Vec::new(),
-            list_scroll_handle: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
+            rendered_row_ids: Vec::new(),
+            dirty_list_ids: HashSet::new(),
+            resp_scroll_handles: HashMap::new(),
+            resp_cache: HashMap::new(),
+            curl_cache: HashMap::new(),
             toast_text: None,
         }
     }
@@ -169,14 +287,21 @@ impl NetworkWindowView {
     fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
         if !self.expanded_curl_ids.remove(&request_id) {
             self.expanded_curl_ids.insert(request_id);
+        } else {
+            self.curl_cache.remove(&request_id);
         }
+        self.dirty_list_ids.insert(request_id);
         cx.notify();
     }
 
     fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
         if !self.expanded_resp_ids.remove(&request_id) {
             self.expanded_resp_ids.insert(request_id);
+        } else {
+            self.resp_scroll_handles.remove(&request_id);
+            self.resp_cache.remove(&request_id);
         }
+        self.dirty_list_ids.insert(request_id);
         cx.notify();
     }
 
@@ -184,7 +309,14 @@ impl NetworkWindowView {
         if !self.expanded_header_ids.remove(&request_id) {
             self.expanded_header_ids.insert(request_id);
         }
+        self.dirty_list_ids.insert(request_id);
         cx.notify();
+    }
+
+    fn bump_json_expand_gen(&mut self, request_id: u64) {
+        let entry = self.json_expand_gens.entry(request_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        self.dirty_list_ids.insert(request_id);
     }
 
     fn toggle_json_node(&mut self, request_id: u64, path: String, cx: &mut Context<Self>) {
@@ -192,13 +324,35 @@ impl NetworkWindowView {
         if !set.remove(&path) {
             set.insert(path);
         }
+        self.bump_json_expand_gen(request_id);
         cx.notify();
     }
 
-    fn expand_all_json(&mut self, request_id: u64, raw_body: &str, cx: &mut Context<Self>) {
-        if let Some(val) = parse_response_json(raw_body) {
+    fn expand_all_json(
+        &mut self,
+        request_id: u64,
+        rec: &Arc<NetworkRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        let parsed = self
+            .resp_cache
+            .get(&request_id)
+            .and_then(|entry| match &entry.body {
+                CachedResponseBody::Json { parsed, .. } if Arc::ptr_eq(&entry.record, rec) => {
+                    Some(parsed.clone())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                rec.response_body
+                    .as_deref()
+                    .and_then(parse_response_json)
+                    .map(Arc::new)
+            });
+        if let Some(val) = parsed {
             let paths = collect_expandable_json_paths(&val, MAX_EXPAND_ALL_PATHS);
             self.expanded_json_paths.insert(request_id, paths);
+            self.bump_json_expand_gen(request_id);
             cx.notify();
         }
     }
@@ -207,6 +361,7 @@ impl NetworkWindowView {
         if let Some(set) = self.expanded_json_paths.get_mut(&request_id) {
             set.clear();
         }
+        self.bump_json_expand_gen(request_id);
         cx.notify();
     }
 
@@ -235,8 +390,114 @@ impl NetworkWindowView {
         self.expanded_resp_ids.clear();
         self.expanded_header_ids.clear();
         self.expanded_json_paths.clear();
+        self.json_expand_gens.clear();
         self.pinned_request_id = None;
         self.frozen_records.clear();
+        self.rendered_row_ids.clear();
+        self.dirty_list_ids.clear();
+        self.resp_scroll_handles.clear();
+        self.resp_cache.clear();
+        self.curl_cache.clear();
+        self.list_state.reset(0);
+    }
+
+    fn ensure_cached_curl(&mut self, rec: &Arc<NetworkRecord>) -> Arc<Vec<CurlDisplayLine>> {
+        let req_id = rec.request_id;
+        if let Some(entry) = self.curl_cache.get(&req_id)
+            && Arc::ptr_eq(&entry.record, rec)
+        {
+            return entry.lines.clone();
+        }
+        let lines = Arc::new(rec.curl_lines());
+        self.curl_cache.insert(
+            req_id,
+            CachedCurlEntry {
+                record: rec.clone(),
+                lines: lines.clone(),
+            },
+        );
+        self.dirty_list_ids.insert(req_id);
+        lines
+    }
+
+    fn ensure_cached_response(&mut self, rec: &Arc<NetworkRecord>) -> CachedResponseBody {
+        let req_id = rec.request_id;
+        let expand_gen = self.json_expand_gens.get(&req_id).copied().unwrap_or(0);
+        if let Some(entry) = self.resp_cache.get(&req_id)
+            && Arc::ptr_eq(&entry.record, rec)
+        {
+            match &entry.body {
+                CachedResponseBody::Json {
+                    parsed,
+                    expand_gen: cached_gen,
+                    ..
+                } if *cached_gen != expand_gen => {
+                    let parsed = parsed.clone();
+                    let empty_set = HashSet::new();
+                    let expanded_set = self.expanded_json_paths.get(&req_id).unwrap_or(&empty_set);
+                    let (rows, truncated) =
+                        flatten_json_tree(&parsed, expanded_set, MAX_JSON_TREE_ROWS);
+                    let widest_idx = find_widest_json_row(&rows);
+                    let body = CachedResponseBody::Json {
+                        parsed,
+                        expand_gen,
+                        rows: Arc::new(rows),
+                        truncated,
+                        widest_idx,
+                    };
+                    self.resp_cache.insert(
+                        req_id,
+                        CachedResponseEntry {
+                            record: rec.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                    self.dirty_list_ids.insert(req_id);
+                    return body;
+                }
+                other => return other.clone(),
+            }
+        }
+
+        let body = if rec.response_body_binary {
+            CachedResponseBody::Empty
+        } else if let Some(raw) = rec.response_body.as_deref() {
+            if let Some(json_val) = parse_response_json(raw) {
+                let parsed = Arc::new(json_val);
+                let empty_set = HashSet::new();
+                let expanded_set = self.expanded_json_paths.get(&req_id).unwrap_or(&empty_set);
+                let (rows, truncated) =
+                    flatten_json_tree(&parsed, expanded_set, MAX_JSON_TREE_ROWS);
+                let widest_idx = find_widest_json_row(&rows);
+                CachedResponseBody::Json {
+                    parsed,
+                    expand_gen,
+                    rows: Arc::new(rows),
+                    truncated,
+                    widest_idx,
+                }
+            } else {
+                let (lines, truncated, widest_idx) =
+                    split_plain_display_lines(raw, MAX_PLAIN_DISPLAY_LINES, PLAIN_LINE_WRAP_CHARS);
+                CachedResponseBody::Plain {
+                    lines: Arc::new(lines),
+                    truncated,
+                    widest_idx,
+                }
+            }
+        } else {
+            CachedResponseBody::Empty
+        };
+
+        self.resp_cache.insert(
+            req_id,
+            CachedResponseEntry {
+                record: rec.clone(),
+                body: body.clone(),
+            },
+        );
+        self.dirty_list_ids.insert(req_id);
+        body
     }
 }
 
@@ -244,15 +505,16 @@ impl NetworkWindowView {
 /// While pinned, keeps the frozen snapshot order untouched (zero list shift) while refreshing any
 /// in-flight record whose response completed after pinning.
 fn resolve_source_records(
-    live: &VecDeque<NetworkRecord>,
-    frozen: Option<&[NetworkRecord]>,
-) -> (Vec<NetworkRecord>, usize) {
+    live: &VecDeque<Arc<NetworkRecord>>,
+    frozen: Option<&[Arc<NetworkRecord>]>,
+) -> (Vec<Arc<NetworkRecord>>, usize) {
     let Some(frozen_slice) = frozen else {
         return (live.iter().cloned().collect(), 0);
     };
-    let live_by_id: HashMap<u64, &NetworkRecord> = live.iter().map(|r| (r.request_id, r)).collect();
+    let live_by_id: HashMap<u64, &Arc<NetworkRecord>> =
+        live.iter().map(|r| (r.request_id, r)).collect();
     let mut frozen_ids = HashSet::with_capacity(frozen_slice.len());
-    let resolved: Vec<NetworkRecord> = frozen_slice
+    let resolved: Vec<Arc<NetworkRecord>> = frozen_slice
         .iter()
         .map(|snap| {
             frozen_ids.insert(snap.request_id);
@@ -267,6 +529,115 @@ fn resolve_source_records(
         .filter(|r| !frozen_ids.contains(&r.request_id))
         .count();
     (resolved, hidden_new_count)
+}
+
+fn compute_list_sync_action(prev_ids: &[u64], new_ids: &[u64]) -> ListSyncAction {
+    if prev_ids == new_ids {
+        return ListSyncAction::NoChange;
+    }
+    if prev_ids.is_empty() || new_ids.is_empty() {
+        return ListSyncAction::Reset;
+    }
+    if let Some(prepend_count) = new_ids.iter().position(|&id| id == prev_ids[0]) {
+        let remaining_new = new_ids.len() - prepend_count;
+        let common = prev_ids.len().min(remaining_new);
+        if common > 0 && prev_ids[..common] == new_ids[prepend_count..prepend_count + common] {
+            return ListSyncAction::Patch {
+                drop_tail_from: (common < prev_ids.len()).then_some(common),
+                prepend_count,
+                append_count: remaining_new - common,
+            };
+        }
+    }
+    ListSyncAction::Reset
+}
+
+fn compute_nested_scroll_decision(
+    cur: Point<Pixels>,
+    max: Point<Pixels>,
+    delta: Point<Pixels>,
+) -> NestedScrollDecision {
+    let is_horizontal = delta.x.abs() > delta.y.abs();
+    if is_horizontal {
+        let clamped_x = cur.x.clamp(-max.x, px(0.0));
+        let clamped_offset = (clamped_x != cur.x).then_some(point(clamped_x, cur.y));
+        return NestedScrollDecision {
+            consume: max.x > px(0.5),
+            clamped_offset,
+        };
+    }
+
+    if max.y <= px(0.5) {
+        let clamped_offset = (cur.y != px(0.0)).then_some(point(cur.x, px(0.0)));
+        return NestedScrollDecision {
+            consume: false,
+            clamped_offset,
+        };
+    }
+
+    let old_y = cur.y - delta.y;
+    let clamped_y = cur.y.clamp(-max.y, px(0.0));
+    let clamped_offset = (clamped_y != cur.y).then_some(point(cur.x, clamped_y));
+
+    let consume = if delta.y < px(0.0) {
+        old_y > -max.y + px(0.5)
+    } else if delta.y > px(0.0) {
+        old_y < px(-0.5)
+    } else {
+        true
+    };
+
+    NestedScrollDecision {
+        consume,
+        clamped_offset,
+    }
+}
+
+fn handle_nested_scroll_event(
+    handle: &UniformListScrollHandle,
+    event: &ScrollEvent,
+    window: &Window,
+) -> bool {
+    let base = handle.0.borrow().base_handle.clone();
+    let max = base.max_offset();
+    let cur = base.offset();
+    let delta = event.delta.pixel_delta(window.line_height());
+    let decision = compute_nested_scroll_decision(cur, max, delta);
+    if let Some(clamped) = decision.clamped_offset {
+        base.set_offset(clamped);
+    }
+    decision.consume
+}
+
+fn compute_response_viewport_height(total_rows: usize) -> f32 {
+    ((total_rows as f32) * JSON_ROW_HEIGHT + RESP_BOX_VPAD)
+        .clamp(JSON_ROW_HEIGHT + RESP_BOX_VPAD, RESP_SCROLL_MAX_H)
+}
+
+fn find_widest_json_row(rows: &[JsonTreeRow]) -> usize {
+    let mut best_idx = 0usize;
+    let mut best_score = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        let key_len = row.key.as_ref().map_or(0, |k| k.len() + 4);
+        let val_len = match &row.kind {
+            JsonRowKind::CollapsedContainer { summary, .. } => summary.len() + 6,
+            JsonRowKind::OpenContainer { .. }
+            | JsonRowKind::CloseContainer { .. }
+            | JsonRowKind::EmptyContainer { .. } => 3,
+            JsonRowKind::Primitive(JsonPrimitive::Null) => 4,
+            JsonRowKind::Primitive(JsonPrimitive::Bool(_)) => 5,
+            JsonRowKind::Primitive(JsonPrimitive::Number(n)) => n.len(),
+            JsonRowKind::Primitive(JsonPrimitive::StringLiteral(s)) => {
+                s.len().min(MAX_JSON_STRING_DISPLAY_CHARS)
+            }
+        };
+        let score = row.depth * 2 + key_len + val_len + 4;
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    best_idx
 }
 
 fn parse_response_json(raw: &str) -> Option<JsonValue> {
@@ -558,32 +929,80 @@ fn status_badge(
     }
 }
 
-/// Splits long non-JSON text into ~40-line chunks so GPUI renders large bodies smoothly.
-fn split_display_chunks(text: &str) -> Vec<String> {
-    const LINES_PER_CHUNK: usize = 40;
-    const MAX_CHUNK_BYTES: usize = 16 * 1024;
-    let mut chunks = Vec::new();
-    let mut cur = String::new();
-    let mut lines = 0usize;
-    for line in text.lines() {
-        if !cur.is_empty() && (lines >= LINES_PER_CHUNK || cur.len() + line.len() > MAX_CHUNK_BYTES)
-        {
-            chunks.push(std::mem::take(&mut cur));
-            lines = 0;
+/// Splits non-JSON or truncated plain-text responses into fixed-height single lines for `uniform_list`,
+/// soft-wrapping ultra-long single lines (e.g. minified 2MB payloads) so text shaping stays instant.
+fn split_plain_display_lines(
+    text: &str,
+    max_lines: usize,
+    wrap_chars: usize,
+) -> (Vec<String>, bool, usize) {
+    let wrap_limit = wrap_chars.max(32);
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut widest_idx = 0usize;
+    let mut widest_len = 0usize;
+
+    'outer: for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if out.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            out.push(String::new());
+            continue;
         }
-        if !cur.is_empty() {
-            cur.push('\n');
+        let mut start = 0usize;
+        let mut char_count = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            if char_count == wrap_limit {
+                if out.len() >= max_lines {
+                    truncated = true;
+                    break 'outer;
+                }
+                let slice = &line[start..byte_idx];
+                if slice.len() > widest_len {
+                    widest_len = slice.len();
+                    widest_idx = out.len();
+                }
+                out.push(slice.to_string());
+                start = byte_idx;
+                char_count = 0;
+            }
+            let _ = ch;
+            char_count += 1;
         }
-        cur.push_str(line);
-        lines += 1;
+        if start < line.len() {
+            if out.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            let slice = &line[start..];
+            if slice.len() > widest_len {
+                widest_len = slice.len();
+                widest_idx = out.len();
+            }
+            out.push(slice.to_string());
+        }
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
+
+    if out.is_empty() {
+        out.push(String::new());
     }
-    if chunks.is_empty() {
-        chunks.push(String::new());
+    (out, truncated, widest_idx)
+}
+
+fn format_json_string_display(literal: &str) -> String {
+    let mut iter = literal.char_indices();
+    if let Some((cut_byte, _)) = iter.nth(MAX_JSON_STRING_DISPLAY_CHARS) {
+        let total_chars = MAX_JSON_STRING_DISPLAY_CHARS + 1 + iter.count();
+        format!(
+            "{}… (共 {total_chars} 字符，点击「复制结果」获取完整内容)",
+            &literal[..cut_byte]
+        )
+    } else {
+        literal.to_string()
     }
-    chunks
 }
 
 /// Case-insensitive fuzzy search strictly against the request URL (supports space-separated tokens).
@@ -602,7 +1021,7 @@ fn matches_network_url(rec: &NetworkRecord, query: &str) -> bool {
 
 fn render_curl_syntax_block(
     p: GlassPalette,
-    lines: Vec<CurlDisplayLine>,
+    lines: &[CurlDisplayLine],
     req_id: u64,
     highlight_card: bool,
 ) -> impl IntoElement {
@@ -619,7 +1038,7 @@ fn render_curl_syntax_block(
         .flex()
         .flex_col()
         .gap_0p5()
-        .children(lines.into_iter().enumerate().map(|(line_idx, line)| {
+        .children(lines.iter().enumerate().map(|(line_idx, line)| {
             let indent_px = if line.indent { px(14.0) } else { px(0.0) };
             let slash = line.trailing_slash;
             let line_bg = if highlight_card && line_idx == 0 {
@@ -654,7 +1073,7 @@ fn render_curl_syntax_block(
                                 div()
                                     .flex_shrink_0()
                                     .text_color(p.purple_text)
-                                    .child(line.keyword),
+                                    .child(line.keyword.clone()),
                             )
                             .child(div().min_w_0().text_color(p.green_text).child(first_val)),
                     )
@@ -683,9 +1102,14 @@ fn render_curl_syntax_block(
                         div()
                             .flex_shrink_0()
                             .text_color(p.purple_text)
-                            .child(line.keyword),
+                            .child(line.keyword.clone()),
                     )
-                    .child(div().min_w_0().text_color(p.green_text).child(line.value))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(p.green_text)
+                            .child(line.value.clone()),
+                    )
                     .children(slash.then(|| {
                         div()
                             .flex_shrink_0()
@@ -701,8 +1125,8 @@ fn render_json_tree_row(
     p: GlassPalette,
     req_id: u64,
     row_idx: usize,
-    row: JsonTreeRow,
-    cx: &mut Context<NetworkWindowView>,
+    row: &JsonTreeRow,
+    view: Entity<NetworkWindowView>,
 ) -> gpui::AnyElement {
     let indent_px = px((row.depth as f32) * 16.0);
     let comma_el = row.trailing_comma.then(|| {
@@ -725,7 +1149,7 @@ fn render_json_tree_row(
         )
     });
 
-    match row.kind {
+    match &row.kind {
         JsonRowKind::CollapsedContainer {
             open_delim,
             close_delim,
@@ -743,23 +1167,24 @@ fn render_json_tree_row(
                 .accessibility_id(node_id)
                 .aria_label(aria_name)
                 .aria_expanded(false)
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
+                .h(px(JSON_ROW_HEIGHT))
+                .min_w_full()
                 .pl(indent_px)
-                .py_0p5()
                 .px_1()
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.row_hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    this.toggle_json_node(req_id, toggle_path.clone(), cx);
-                }))
+                    let path = toggle_path.clone();
+                    view.update(cx, |this, cx| {
+                        this.toggle_json_node(req_id, path, cx);
+                    });
+                })
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_1()
+                .whitespace_nowrap()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -774,7 +1199,7 @@ fn render_json_tree_row(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(open_delim),
+                        .child(*open_delim),
                 )
                 .child(
                     div()
@@ -785,13 +1210,13 @@ fn render_json_tree_row(
                         .border_1()
                         .border_color(p.border_hairline)
                         .text_color(p.text_secondary)
-                        .child(summary),
+                        .child(summary.clone()),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(close_delim),
+                        .child(*close_delim),
                 )
                 .children(comma_el)
                 .into_any_element()
@@ -809,23 +1234,24 @@ fn render_json_tree_row(
                 .accessibility_id(node_id)
                 .aria_label(aria_name)
                 .aria_expanded(true)
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
+                .h(px(JSON_ROW_HEIGHT))
+                .min_w_full()
                 .pl(indent_px)
-                .py_0p5()
                 .px_1()
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(p.row_hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    this.toggle_json_node(req_id, toggle_path.clone(), cx);
-                }))
+                    let path = toggle_path.clone();
+                    view.update(cx, |this, cx| {
+                        this.toggle_json_node(req_id, path, cx);
+                    });
+                })
                 .flex()
-                .flex_wrap()
                 .items_center()
                 .gap_1()
+                .whitespace_nowrap()
                 .child(
                     div()
                         .flex_shrink_0()
@@ -840,35 +1266,32 @@ fn render_json_tree_row(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(open_delim),
+                        .child(*open_delim),
                 )
                 .into_any_element()
         }
         JsonRowKind::CloseContainer { close_delim } => div()
-            .flex_shrink_0()
-            .w_full()
-            .min_w_0()
+            .h(px(JSON_ROW_HEIGHT))
+            .min_w_full()
             .pl(indent_px + px(16.0))
-            .py_0p5()
             .flex()
             .items_center()
+            .whitespace_nowrap()
             .child(
                 div()
                     .flex_shrink_0()
                     .text_color(p.text_secondary)
-                    .child(close_delim),
+                    .child(*close_delim),
             )
             .children(comma_el)
             .into_any_element(),
         JsonRowKind::EmptyContainer { delims } => div()
-            .flex_shrink_0()
-            .w_full()
-            .min_w_0()
+            .h(px(JSON_ROW_HEIGHT))
+            .min_w_full()
             .pl(indent_px + px(16.0))
-            .py_0p5()
             .flex()
-            .flex_wrap()
             .items_center()
+            .whitespace_nowrap()
             .when_some(key_pair, |d, (k_el, colon_el)| {
                 d.child(k_el).child(colon_el)
             })
@@ -876,42 +1299,40 @@ fn render_json_tree_row(
                 div()
                     .flex_shrink_0()
                     .text_color(p.text_secondary)
-                    .child(delims),
+                    .child(*delims),
             )
             .children(comma_el)
             .into_any_element(),
         JsonRowKind::Primitive(prim) => {
             let val_el = match prim {
                 JsonPrimitive::Null => div()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .text_color(p.text_tertiary)
                     .child("null")
                     .into_any_element(),
                 JsonPrimitive::Bool(b) => div()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .text_color(p.amber_text)
-                    .child(if b { "true" } else { "false" })
+                    .child(if *b { "true" } else { "false" })
                     .into_any_element(),
                 JsonPrimitive::Number(n) => div()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .text_color(p.accent_text)
-                    .child(n)
+                    .child(n.clone())
                     .into_any_element(),
                 JsonPrimitive::StringLiteral(s) => div()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .text_color(p.green_text)
-                    .child(s)
+                    .child(format_json_string_display(s))
                     .into_any_element(),
             };
             div()
-                .flex_shrink_0()
-                .w_full()
-                .min_w_0()
+                .h(px(JSON_ROW_HEIGHT))
+                .min_w_full()
                 .pl(indent_px + px(16.0))
-                .py_0p5()
                 .flex()
-                .flex_wrap()
-                .items_start()
+                .items_center()
+                .whitespace_nowrap()
                 .when_some(key_pair, |d, (k_el, colon_el)| {
                     d.child(k_el).child(colon_el)
                 })
@@ -961,14 +1382,13 @@ impl Render for NetworkWindowView {
         let only_matches = self.only_matches;
 
         // Keep chronological order so surrounding context stays visible by default,
-        // highlighting every URL-matched card and allowing instant jump via ScrollHandle.
-        let mut display_rows: Vec<(NetworkRecord, String, bool, Option<usize>)> = Vec::new();
+        // highlighting every URL-matched card and allowing instant jump via ListState.
+        let mut display_rows: Vec<DisplayRow> = Vec::with_capacity(source_records.len());
         let mut match_row_indices: Vec<usize> = Vec::new();
         for rec in source_records {
             if !method_filter.matches(&rec.method) {
                 continue;
             }
-            let curl = rec.format_curl();
             let matched = search_active && matches_network_url(&rec, &query);
             if search_active && only_matches && !matched {
                 continue;
@@ -981,8 +1401,75 @@ impl Render for NetworkWindowView {
             } else {
                 None
             };
-            display_rows.push((rec, curl, matched, match_ordinal));
+            display_rows.push(DisplayRow {
+                rec,
+                is_match: matched,
+                match_ordinal,
+            });
         }
+
+        // Lazily populate caches ONLY for currently expanded cards (typically 0-2 cards).
+        let mut open_curl_map: HashMap<u64, Arc<Vec<CurlDisplayLine>>> = HashMap::new();
+        let mut open_resp_map: HashMap<u64, CachedResponseBody> = HashMap::new();
+        let mut open_resp_handles: HashMap<u64, UniformListScrollHandle> = HashMap::new();
+        for row in &display_rows {
+            let req_id = row.rec.request_id;
+            if self.expanded_curl_ids.contains(&req_id) {
+                let lines = self.ensure_cached_curl(&row.rec);
+                open_curl_map.insert(req_id, lines);
+            }
+            if self.expanded_resp_ids.contains(&req_id) {
+                let body = self.ensure_cached_response(&row.rec);
+                open_resp_map.insert(req_id, body);
+                let handle = self.resp_scroll_handles.entry(req_id).or_default().clone();
+                open_resp_handles.insert(req_id, handle);
+            }
+        }
+
+        // Sync virtualized ListState incrementally so scroll position & measured heights survive.
+        let new_row_ids: Vec<u64> = display_rows.iter().map(|r| r.rec.request_id).collect();
+        let sync_action = compute_list_sync_action(&self.rendered_row_ids, &new_row_ids);
+        let dirty_ids = std::mem::take(&mut self.dirty_list_ids);
+        match sync_action {
+            ListSyncAction::NoChange => {
+                if !dirty_ids.is_empty() {
+                    for (ix, &id) in new_row_ids.iter().enumerate() {
+                        if dirty_ids.contains(&id) {
+                            self.list_state.remeasure_items(ix..ix + 1);
+                        }
+                    }
+                }
+            }
+            ListSyncAction::Patch {
+                drop_tail_from,
+                prepend_count,
+                append_count,
+            } => {
+                let prev_len = self.rendered_row_ids.len();
+                if let Some(tail_start) = drop_tail_from {
+                    self.list_state.splice(tail_start..prev_len, 0);
+                }
+                if prepend_count > 0 {
+                    self.list_state.splice(0..0, prepend_count);
+                }
+                if append_count > 0 {
+                    let cur_len = self.list_state.item_count();
+                    self.list_state.splice(cur_len..cur_len, append_count);
+                }
+                if !dirty_ids.is_empty() {
+                    for (ix, &id) in new_row_ids.iter().enumerate() {
+                        if dirty_ids.contains(&id) {
+                            self.list_state.remeasure_items(ix..ix + 1);
+                        }
+                    }
+                }
+            }
+            ListSyncAction::Reset => {
+                self.list_state
+                    .reset_with_uniform_height(new_row_ids.len(), px(COLLAPSED_CARD_ESTIMATE_H));
+            }
+        }
+        self.rendered_row_ids = new_row_ids;
 
         let match_count = match_row_indices.len();
         let current_match_pos = if match_count > 0 {
@@ -997,7 +1484,10 @@ impl Render for NetworkWindowView {
         if self.pending_scroll_to_match {
             self.pending_scroll_to_match = false;
             if let Some(target_idx) = active_row_idx {
-                self.list_scroll_handle.scroll_to_item(target_idx);
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: target_idx,
+                    offset_in_item: px(0.0),
+                });
             }
         }
 
@@ -1524,816 +2014,1082 @@ impl Render for NetworkWindowView {
                 )
                 .into_any_element()
         } else {
+            let rows_rc = Rc::new(display_rows);
+            let open_curl_rc = Rc::new(open_curl_map);
+            let open_resp_rc = Rc::new(open_resp_map);
+            let open_handles_rc = Rc::new(open_resp_handles);
+            let expanded_header_ids = self.expanded_header_ids.clone();
+            let view_entity = cx.entity();
+
             div()
                 .id("network-request-scroll-list")
-                .track_scroll(&self.list_scroll_handle)
+                .accessibility_id("network-request-scroll-list")
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .overflow_y_scroll()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .children(display_rows.into_iter().enumerate().map(
-                    |(row_idx, (rec, curl, is_match, match_ordinal))| {
-                    let req_id = rec.request_id;
-                    let is_curl_open = self.expanded_curl_ids.contains(&req_id);
-                    let is_resp_open = self.expanded_resp_ids.contains(&req_id);
-                    let headers_open = self.expanded_header_ids.contains(&req_id);
-                    let is_pinned = pinned_request_id == Some(req_id);
-                    let is_active_match = active_row_idx == Some(row_idx);
-                    let (m_bg, m_border, m_fg) = method_badge_style(p, &rec.method);
-                    let (st_text, st_bg, st_border, st_fg) = status_badge(p, &rec);
-                    let dur_text = rec
-                        .duration_ms
-                        .map(|ms| format!("{ms}ms"))
-                        .unwrap_or_else(|| "请求中...".into());
-                    let time_text = format_timestamp_hms(rec.started_at_ms, rec.tz_offset_ms);
-                    let has_resp = rec.has_response();
+                .overflow_hidden()
+                .child(
+                    list(self.list_state.clone(), move |row_idx, _window, _cx| {
+                        let Some(row) = rows_rc.get(row_idx) else {
+                            return div().into_any_element();
+                        };
+                        let rec = &row.rec;
+                        let is_match = row.is_match;
+                        let match_ordinal = row.match_ordinal;
+                        let req_id = rec.request_id;
+                        let curl_lines = open_curl_rc.get(&req_id);
+                        let is_curl_open = curl_lines.is_some();
+                        let cached_resp = open_resp_rc.get(&req_id);
+                        let is_resp_open = cached_resp.is_some();
+                        let headers_open = expanded_header_ids.contains(&req_id);
+                        let is_pinned = pinned_request_id == Some(req_id);
+                        let is_active_match = active_row_idx == Some(row_idx);
+                        let (m_bg, m_border, m_fg) = method_badge_style(p, &rec.method);
+                        let (st_text, st_bg, st_border, st_fg) = status_badge(p, rec);
+                        let dur_text = rec
+                            .duration_ms
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "请求中...".into());
+                        let time_text = format_timestamp_hms(rec.started_at_ms, rec.tz_offset_ms);
+                        let has_resp = rec.has_response();
+                        let req_header_count = rec.request_headers.len();
+                        let resp_header_count = rec.response_headers.len();
+                        let has_copyable_resp =
+                            !rec.response_body_binary && rec.response_body.is_some();
 
-                    let curl_lines = rec.curl_lines();
-                    let req_header_count = rec.request_headers.len();
-                    let curl_for_copy = curl;
-                    let resp_pretty = rec.pretty_response_body();
-                    let resp_for_copy = resp_pretty.clone();
-                    let binary_summary = rec.binary_response_summary();
-                    let resp_header_count = rec.response_headers.len();
-                    let raw_body_for_json = if rec.response_body_binary {
-                        None
-                    } else {
-                        rec.response_body.clone()
-                    };
-                    let parsed_json = raw_body_for_json
-                        .as_deref()
-                        .and_then(parse_response_json);
+                        let card_bg = if is_match {
+                            gpui::Background::from(p.amber_soft_bg)
+                        } else {
+                            p.surface_bg()
+                        };
+                        let card_border = if is_pinned {
+                            p.border_accent
+                        } else if is_active_match {
+                            p.amber_text
+                        } else if is_match {
+                            p.amber_soft_border
+                        } else if is_curl_open || is_resp_open {
+                            p.border_strong
+                        } else {
+                            p.border_hairline
+                        };
 
-                    let card_bg = if is_match {
-                        gpui::Background::from(p.amber_soft_bg)
-                    } else {
-                        p.surface_bg()
-                    };
-                    let card_border = if is_pinned {
-                        p.border_accent
-                    } else if is_active_match {
-                        p.amber_text
-                    } else if is_match {
-                        p.amber_soft_border
-                    } else if is_curl_open || is_resp_open {
-                        p.border_strong
-                    } else {
-                        p.border_hairline
-                    };
+                        let resp_btn_label = if !has_resp {
+                            "等待响应"
+                        } else if is_resp_open {
+                            "▾ 收起结果"
+                        } else {
+                            "▸ 查看结果"
+                        };
+                        let resp_btn_aria = if !has_resp {
+                            "等待响应"
+                        } else if is_resp_open {
+                            "收起结果"
+                        } else {
+                            "查看结果"
+                        };
 
-                    let resp_btn_label = if !has_resp {
-                        "等待响应"
-                    } else if is_resp_open {
-                        "▾ 收起结果"
-                    } else {
-                        "▸ 查看结果"
-                    };
-                    let resp_btn_aria = if !has_resp {
-                        "等待响应"
-                    } else if is_resp_open {
-                        "收起结果"
-                    } else {
-                        "查看结果"
-                    };
+                        let view_pin = view_entity.clone();
+                        let view_resp = view_entity.clone();
+                        let view_copy_curl = view_entity.clone();
+                        let view_curl_toggle = view_entity.clone();
+                        let rec_for_copy_curl = rec.clone();
 
-                    div()
-                        .id(SharedString::from(format!("net-card-{req_id}")))
-                        .flex_shrink_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .rounded(px(12.0))
-                        .bg(card_bg)
-                        .border_2()
-                        .border_color(card_border)
-                        .shadow(p.panel_shadows())
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w_full()
-                                .p_3()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    // Top meta & actions bar
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .when(row_idx == 0, |d| d.pt_3())
+                            .pb_2p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("net-card-{req_id}")))
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .rounded(px(12.0))
+                                    .bg(card_bg)
+                                    .border_2()
+                                    .border_color(card_border)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .p_3()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                // Top meta & actions bar
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(6.0))
+                                                                    .bg(m_bg)
+                                                                    .border_1()
+                                                                    .border_color(m_border)
+                                                                    .text_color(m_fg)
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child(rec.method.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(6.0))
+                                                                    .bg(st_bg)
+                                                                    .border_1()
+                                                                    .border_color(st_border)
+                                                                    .text_color(st_fg)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child(st_text),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(p.text_secondary)
+                                                                    .child(dur_text),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(p.text_tertiary)
+                                                                    .child(time_text),
+                                                            )
+                                                            .children((!rec.stack.is_empty()).then(
+                                                                || {
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded(px(6.0))
+                                                                        .bg(p.subcard_bg)
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            p.border_hairline,
+                                                                        )
+                                                                        .text_color(p.text_tertiary)
+                                                                        .child(rec.stack.clone())
+                                                                },
+                                                            ))
+                                                            .children(is_match.then(|| {
+                                                                let badge_text = if is_active_match {
+                                                                    format!(
+                                                                        "🔍 匹配 {}/{}",
+                                                                        match_ordinal.unwrap_or(0)
+                                                                            + 1,
+                                                                        match_count
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "🔍 匹配 #{}",
+                                                                        match_ordinal.unwrap_or(0)
+                                                                            + 1
+                                                                    )
+                                                                };
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "net-match-badge-{req_id}"
+                                                                    )))
+                                                                    .role(Role::Status)
+                                                                    .accessibility_id(
+                                                                        SharedString::from(format!(
+                                                                            "net-match-badge-{req_id}"
+                                                                        )),
+                                                                    )
+                                                                    .aria_label(badge_text.clone())
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(6.0))
+                                                                    .bg(p.amber_soft_bg)
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        if is_active_match {
+                                                                            p.amber_text
+                                                                        } else {
+                                                                            p.amber_soft_border
+                                                                        },
+                                                                    )
+                                                                    .text_color(p.amber_text)
+                                                                    .font_weight(
+                                                                        if is_active_match {
+                                                                            FontWeight::SEMIBOLD
+                                                                        } else {
+                                                                            FontWeight::MEDIUM
+                                                                        },
+                                                                    )
+                                                                    .child(badge_text)
+                                                            }))
+                                                            .children(
+                                                                rec.response_body_truncated.then(
+                                                                    || {
+                                                                        div()
+                                                                            .px_1p5()
+                                                                            .py_0p5()
+                                                                            .rounded(px(6.0))
+                                                                            .bg(p.amber_soft_bg)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                p.amber_soft_border,
+                                                                            )
+                                                                            .text_color(
+                                                                                p.amber_text,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "已截断 2MB (原始 {})",
+                                                                                format_byte_size(
+                                                                                    rec.response_body_bytes
+                                                                                )
+                                                                            ))
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                // Pin/freeze button preventing list jump/flicker
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "btn-net-pin-{req_id}"
+                                                                    )))
+                                                                    .role(Role::Button)
+                                                                    .accessibility_id(
+                                                                        SharedString::from(format!(
+                                                                            "btn-net-pin-{req_id}"
+                                                                        )),
+                                                                    )
+                                                                    .aria_label(if is_pinned {
+                                                                        "已固定"
+                                                                    } else {
+                                                                        "固定"
+                                                                    })
+                                                                    .px_2p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(if is_pinned {
+                                                                        gpui::Background::from(
+                                                                            p.accent_soft_bg,
+                                                                        )
+                                                                    } else {
+                                                                        p.pill_bg()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if is_pinned {
+                                                                        p.border_accent
+                                                                    } else {
+                                                                        p.border_hairline
+                                                                    })
+                                                                    .hover(move |s| {
+                                                                        s.border_color(
+                                                                            p.border_accent,
+                                                                        )
+                                                                    })
+                                                                    .text_color(if is_pinned {
+                                                                        p.accent_text
+                                                                    } else {
+                                                                        p.text_primary
+                                                                    })
+                                                                    .font_weight(if is_pinned {
+                                                                        FontWeight::SEMIBOLD
+                                                                    } else {
+                                                                        FontWeight::MEDIUM
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        view_pin.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.toggle_pin(
+                                                                                    req_id, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child(if is_pinned {
+                                                                        "📌 已固定"
+                                                                    } else {
+                                                                        "📌 固定"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                // Independent response toggle button
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "btn-net-resp-{req_id}"
+                                                                    )))
+                                                                    .role(Role::Button)
+                                                                    .accessibility_id(
+                                                                        SharedString::from(format!(
+                                                                            "btn-net-resp-{req_id}"
+                                                                        )),
+                                                                    )
+                                                                    .aria_label(resp_btn_aria)
+                                                                    .aria_expanded(is_resp_open)
+                                                                    .px_2p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(if is_resp_open {
+                                                                        gpui::Background::from(
+                                                                            p.accent_soft_bg,
+                                                                        )
+                                                                    } else {
+                                                                        p.pill_bg()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if is_resp_open {
+                                                                        p.accent_soft_border
+                                                                    } else {
+                                                                        p.border_hairline
+                                                                    })
+                                                                    .text_color(if !has_resp {
+                                                                        p.text_tertiary
+                                                                    } else if is_resp_open {
+                                                                        p.accent_text
+                                                                    } else {
+                                                                        p.text_primary
+                                                                    })
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .cursor_pointer()
+                                                                    .hover(move |s| {
+                                                                        s.border_color(
+                                                                            p.border_accent,
+                                                                        )
+                                                                    })
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        view_resp.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.toggle_response(
+                                                                                    req_id, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child(resp_btn_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "btn-copy-curl-{req_id}"
+                                                                    )))
+                                                                    .role(Role::Button)
+                                                                    .accessibility_id(
+                                                                        SharedString::from(format!(
+                                                                            "btn-copy-curl-{req_id}"
+                                                                        )),
+                                                                    )
+                                                                    .aria_label("复制 cURL")
+                                                                    .px_2p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(p.pill_bg())
+                                                                    .border_1()
+                                                                    .border_color(p.border_hairline)
+                                                                    .hover(move |s| {
+                                                                        s.bg(p.pill_hover_bg())
+                                                                            .border_color(
+                                                                                p.border_accent,
+                                                                            )
+                                                                    })
+                                                                    .text_color(p.text_primary)
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let curl_text =
+                                                                            rec_for_copy_curl
+                                                                                .format_curl();
+                                                                        view_copy_curl.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.copy_text(
+                                                                                    curl_text,
+                                                                                    " cURL ",
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .child("复制 cURL"),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                // URL-only card by default; click to expand/collapse full cURL
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "net-curl-trigger-{req_id}"
+                                                    )))
+                                                    .role(Role::Button)
+                                                    .accessibility_id(SharedString::from(format!(
+                                                        "net-curl-trigger-{req_id}"
+                                                    )))
+                                                    .aria_label(format!("{} {}", rec.method, rec.url))
+                                                    .aria_expanded(is_curl_open)
+                                                    .flex_shrink_0()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(8.0))
+                                                    .bg(if is_match {
+                                                        p.amber_soft_bg
+                                                    } else {
+                                                        p.input_bg
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_match {
+                                                        p.amber_soft_border
+                                                    } else if is_curl_open {
+                                                        p.border_accent
+                                                    } else {
+                                                        p.border_hairline
+                                                    })
+                                                    .hover(move |s| s.border_color(p.border_accent))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .on_click(move |_, _, cx| {
+                                                        view_curl_toggle.update(cx, |this, cx| {
+                                                            this.toggle_curl(req_id, cx);
+                                                        });
+                                                    })
+                                                    .child(if let Some(lines) = curl_lines {
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .pb_1()
+                                                                    .border_b_1()
+                                                                    .border_color(p.divider)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_tertiary)
+                                                                    .child("▾ 完整 cURL（点击收起为 URL）")
+                                                                    .child(format!(
+                                                                        "{req_header_count} Headers"
+                                                                    )),
+                                                            )
+                                                            .child(render_curl_syntax_block(
+                                                                p,
+                                                                lines,
+                                                                req_id,
+                                                                is_match,
+                                                            ))
+                                                            .into_any_element()
+                                                    } else {
+                                                        let hint = if req_header_count > 0 {
+                                                            format!(
+                                                                "展开 cURL ({req_header_count} Headers)"
+                                                            )
+                                                        } else {
+                                                            "展开 cURL".to_string()
+                                                        };
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                p.text_tertiary,
+                                                                            )
+                                                                            .child("▸"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                p.green_text,
+                                                                            )
+                                                                            .truncate()
+                                                                            .child(rec.url.clone()),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_xs()
+                                                                    .text_color(p.text_tertiary)
+                                                                    .child(hint),
+                                                            )
+                                                            .into_any_element()
+                                                    }),
+                                            ),
+                                    )
+                                    .children(cached_resp.map(|resp_body| {
+                                        let headers_text: String = if headers_open {
+                                            rec.response_headers
+                                                .iter()
+                                                .map(|h| format!("{}: {}", h.name, h.value))
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        } else {
+                                            String::new()
+                                        };
+                                        let has_json_tree =
+                                            matches!(resp_body, CachedResponseBody::Json { .. });
+                                        let binary_summary = rec.binary_response_summary();
+                                        let view_headers = view_entity.clone();
+                                        let view_expand_all = view_entity.clone();
+                                        let view_collapse_all = view_entity.clone();
+                                        let view_copy_resp = view_entity.clone();
+                                        let rec_for_expand_all = rec.clone();
+                                        let rec_for_copy_resp = rec.clone();
+
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "net-resp-panel-{req_id}"
+                                            )))
+                                            .role(Role::Region)
+                                            .accessibility_id(SharedString::from(format!(
+                                                "net-resp-panel-{req_id}"
+                                            )))
+                                            .aria_label("响应结果")
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .px_3()
+                                            .pb_3()
+                                            .pt_2p5()
+                                            .bg(p.drawer_bg)
+                                            .border_t_1()
+                                            .border_color(p.divider)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "net-resp-heading-{req_id}"
+                                                                    )))
+                                                                    .role(Role::Heading)
+                                                                    .accessibility_id(
+                                                                        SharedString::from(format!(
+                                                                            "net-resp-heading-{req_id}"
+                                                                        )),
+                                                                    )
+                                                                    .aria_label("响应结果")
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.text_primary)
+                                                                    .child("响应结果"),
+                                                            )
+                                                            .children((resp_header_count > 0).then(
+                                                                || {
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "btn-net-headers-{req_id}"
+                                                                            ),
+                                                                        ))
+                                                                        .cursor_pointer()
+                                                                        .text_color(p.accent_text)
+                                                                        .hover(move |s| {
+                                                                            s.text_color(
+                                                                                p.text_primary,
+                                                                            )
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            view_headers.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.toggle_headers(
+                                                                                        req_id, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                        .child(if headers_open {
+                                                                            "隐藏响应 Headers"
+                                                                                .to_string()
+                                                                        } else {
+                                                                            format!(
+                                                                                "查看响应 Headers ({resp_header_count})"
+                                                                            )
+                                                                        })
+                                                                },
+                                                            ))
+                                                            .children(has_json_tree.then(|| {
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(
+                                                                                format!(
+                                                                                    "btn-net-json-expand-all-{req_id}"
+                                                                                ),
+                                                                            ))
+                                                                            .role(Role::Button)
+                                                                            .accessibility_id(
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "btn-net-json-expand-all-{req_id}"
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .aria_label("全部展开")
+                                                                            .cursor_pointer()
+                                                                            .text_color(
+                                                                                p.text_secondary,
+                                                                            )
+                                                                            .hover(move |s| {
+                                                                                s.text_color(
+                                                                                    p.text_primary,
+                                                                                )
+                                                                            })
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    let rec_ref =
+                                                                                        rec_for_expand_all
+                                                                                            .clone();
+                                                                                    view_expand_all.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.expand_all_json(
+                                                                                                req_id,
+                                                                                                &rec_ref,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            )
+                                                                            .child("全部展开"),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id(SharedString::from(
+                                                                                format!(
+                                                                                    "btn-net-json-collapse-all-{req_id}"
+                                                                                ),
+                                                                            ))
+                                                                            .role(Role::Button)
+                                                                            .accessibility_id(
+                                                                                SharedString::from(
+                                                                                    format!(
+                                                                                        "btn-net-json-collapse-all-{req_id}"
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .aria_label("全部收起")
+                                                                            .cursor_pointer()
+                                                                            .text_color(
+                                                                                p.text_secondary,
+                                                                            )
+                                                                            .hover(move |s| {
+                                                                                s.text_color(
+                                                                                    p.text_primary,
+                                                                                )
+                                                                            })
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    view_collapse_all.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.collapse_all_json(
+                                                                                                req_id,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            )
+                                                                            .child("全部收起"),
+                                                                    )
+                                                            })),
+                                                    )
+                                                    .children(has_copyable_resp.then(|| {
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "btn-copy-resp-{req_id}"
+                                                            )))
+                                                            .role(Role::Button)
+                                                            .accessibility_id(SharedString::from(
+                                                                format!("btn-copy-resp-{req_id}"),
+                                                            ))
+                                                            .aria_label("复制结果")
+                                                            .px_2p5()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(p.pill_bg())
+                                                            .border_1()
+                                                            .border_color(p.border_hairline)
+                                                            .hover(move |s| {
+                                                                s.bg(p.pill_hover_bg())
+                                                                    .border_color(p.border_accent)
+                                                            })
+                                                            .text_color(p.text_primary)
+                                                            .cursor_pointer()
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(pretty) =
+                                                                    rec_for_copy_resp
+                                                                        .pretty_response_body()
+                                                                {
+                                                                    view_copy_resp.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.copy_text(
+                                                                                pretty,
+                                                                                "响应结果",
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }
+                                                            })
+                                                            .child("复制结果")
+                                                    })),
+                                            )
+                                            .children((headers_open && !headers_text.is_empty()).then(
+                                                || {
                                                     div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(px(6.0))
-                                                        .bg(m_bg)
-                                                        .border_1()
-                                                        .border_color(m_border)
-                                                        .text_color(m_fg)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(rec.method.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(px(6.0))
-                                                        .bg(st_bg)
-                                                        .border_1()
-                                                        .border_color(st_border)
-                                                        .text_color(st_fg)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .child(st_text),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(p.text_secondary)
-                                                        .child(dur_text),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(p.text_tertiary)
-                                                        .child(time_text),
-                                                )
-                                                .children((!rec.stack.is_empty()).then(|| {
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .w_full()
+                                                        .p_2p5()
+                                                        .rounded(px(8.0))
                                                         .bg(p.subcard_bg)
                                                         .border_1()
                                                         .border_color(p.border_hairline)
-                                                        .text_color(p.text_tertiary)
-                                                        .child(rec.stack.clone())
-                                                }))
-                                                .children(is_match.then(|| {
-                                                    let badge_text = if is_active_match {
-                                                        format!(
-                                                            "🔍 匹配 {}/{}",
-                                                            match_ordinal.unwrap_or(0) + 1,
-                                                            match_count
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "🔍 匹配 #{}",
-                                                            match_ordinal.unwrap_or(0) + 1
-                                                        )
-                                                    };
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "net-match-badge-{req_id}"
-                                                        )))
-                                                        .role(Role::Status)
-                                                        .accessibility_id(SharedString::from(
-                                                            format!("net-match-badge-{req_id}"),
-                                                        ))
-                                                        .aria_label(badge_text.clone())
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(px(6.0))
-                                                        .bg(p.amber_soft_bg)
-                                                        .border_1()
-                                                        .border_color(if is_active_match {
-                                                            p.amber_text
-                                                        } else {
-                                                            p.amber_soft_border
-                                                        })
-                                                        .text_color(p.amber_text)
-                                                        .font_weight(if is_active_match {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .child(badge_text)
-                                                }))
-                                                .children(rec.response_body_truncated.then(|| {
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded(px(6.0))
-                                                        .bg(p.amber_soft_bg)
-                                                        .border_1()
-                                                        .border_color(p.amber_soft_border)
-                                                        .text_color(p.amber_text)
-                                                        .child(format!(
-                                                            "已截断 2MB (原始 {})",
-                                                            format_byte_size(
-                                                                rec.response_body_bytes
-                                                            )
-                                                        ))
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .child(
-                                                    // Pin/freeze button preventing list jump/flicker
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "btn-net-pin-{req_id}"
-                                                        )))
-                                                        .role(Role::Button)
-                                                        .accessibility_id(SharedString::from(
-                                                            format!("btn-net-pin-{req_id}"),
-                                                        ))
-                                                        .aria_label(if is_pinned {
-                                                            "已固定"
-                                                        } else {
-                                                            "固定"
-                                                        })
-                                                        .px_2p5()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(if is_pinned {
-                                                            gpui::Background::from(p.accent_soft_bg)
-                                                        } else {
-                                                            p.pill_bg()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if is_pinned {
-                                                            p.border_accent
-                                                        } else {
-                                                            p.border_hairline
-                                                        })
-                                                        .hover(move |s| {
-                                                            s.border_color(p.border_accent)
-                                                        })
-                                                        .text_color(if is_pinned {
-                                                            p.accent_text
-                                                        } else {
-                                                            p.text_primary
-                                                        })
-                                                        .font_weight(if is_pinned {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_pin(req_id, cx);
-                                                            },
-                                                        ))
-                                                        .child(if is_pinned {
-                                                            "📌 已固定"
-                                                        } else {
-                                                            "📌 固定"
-                                                        }),
-                                                )
-                                                .child(
-                                                    // Independent response toggle button
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "btn-net-resp-{req_id}"
-                                                        )))
-                                                        .role(Role::Button)
-                                                        .accessibility_id(SharedString::from(
-                                                            format!("btn-net-resp-{req_id}"),
-                                                        ))
-                                                        .aria_label(resp_btn_aria)
-                                                        .aria_expanded(is_resp_open)
-                                                        .px_2p5()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(if is_resp_open {
-                                                            gpui::Background::from(p.accent_soft_bg)
-                                                        } else {
-                                                            p.pill_bg()
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if is_resp_open {
-                                                            p.accent_soft_border
-                                                        } else {
-                                                            p.border_hairline
-                                                        })
-                                                        .text_color(if !has_resp {
-                                                            p.text_tertiary
-                                                        } else if is_resp_open {
-                                                            p.accent_text
-                                                        } else {
-                                                            p.text_primary
-                                                        })
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .cursor_pointer()
-                                                        .hover(move |s| {
-                                                            s.border_color(p.border_accent)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_response(req_id, cx);
-                                                            },
-                                                        ))
-                                                        .child(resp_btn_label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "btn-copy-curl-{req_id}"
-                                                        )))
-                                                        .role(Role::Button)
-                                                        .accessibility_id(SharedString::from(
-                                                            format!("btn-copy-curl-{req_id}"),
-                                                        ))
-                                                        .aria_label("复制 cURL")
-                                                        .px_2p5()
-                                                        .py_0p5()
-                                                        .rounded_full()
-                                                        .bg(p.pill_bg())
-                                                        .border_1()
-                                                        .border_color(p.border_hairline)
-                                                        .hover(move |s| {
-                                                            s.bg(p.pill_hover_bg())
-                                                                .border_color(p.border_accent)
-                                                        })
-                                                        .text_color(p.text_primary)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.copy_text(
-                                                                    curl_for_copy.clone(),
-                                                                    " cURL ",
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("复制 cURL"),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    // Optimization 1: URL-only card by default; click to expand/collapse full cURL
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "net-curl-trigger-{req_id}"
-                                        )))
-                                        .role(Role::Button)
-                                        .accessibility_id(SharedString::from(format!(
-                                            "net-curl-trigger-{req_id}"
-                                        )))
-                                        .aria_label(format!("{} {}", rec.method, rec.url))
-                                        .aria_expanded(is_curl_open)
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(8.0))
-                                        .bg(if is_match {
-                                            p.amber_soft_bg
-                                        } else {
-                                            p.input_bg
-                                        })
-                                        .border_1()
-                                        .border_color(if is_match {
-                                            p.amber_soft_border
-                                        } else if is_curl_open {
-                                            p.border_accent
-                                        } else {
-                                            p.border_hairline
-                                        })
-                                        .hover(move |s| s.border_color(p.border_accent))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_curl(req_id, cx);
-                                        }))
-                                        .child(if !is_curl_open {
-                                            let hint = if req_header_count > 0 {
-                                                format!("展开 cURL ({req_header_count} Headers)")
+                                                        .font_family(MONO_FONT)
+                                                        .text_color(p.text_secondary)
+                                                        .child(headers_text)
+                                                },
+                                            ))
+                                            .child(if let Some(err_msg) = &rec.error {
+                                                div()
+                                                    .w_full()
+                                                    .p_2p5()
+                                                    .rounded(px(8.0))
+                                                    .bg(p.red_soft_bg)
+                                                    .border_1()
+                                                    .border_color(p.red_soft_border)
+                                                    .text_color(p.red_text)
+                                                    .child(format!("请求失败: {err_msg}"))
+                                                    .into_any_element()
+                                            } else if !has_resp {
+                                                div()
+                                                    .py_1()
+                                                    .text_color(p.text_tertiary)
+                                                    .child("请求尚未返回响应结果…")
+                                                    .into_any_element()
+                                            } else if let Some(summary) = binary_summary {
+                                                div()
+                                                    .w_full()
+                                                    .p_2p5()
+                                                    .rounded(px(8.0))
+                                                    .bg(p.subcard_bg)
+                                                    .border_1()
+                                                    .border_color(p.border_hairline)
+                                                    .text_color(p.text_secondary)
+                                                    .child(summary)
+                                                    .into_any_element()
                                             } else {
-                                                "展开 cURL".to_string()
-                                            };
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_xs()
-                                                                .text_color(p.text_tertiary)
-                                                                .child("▸"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
+                                                let resp_handle = open_handles_rc
+                                                    .get(&req_id)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                match resp_body {
+                                                    CachedResponseBody::Json {
+                                                        rows,
+                                                        truncated,
+                                                        widest_idx,
+                                                        ..
+                                                    } => {
+                                                        let row_len = rows.len();
+                                                        let total_rows =
+                                                            row_len + usize::from(*truncated);
+                                                        let viewport_h =
+                                                            compute_response_viewport_height(
+                                                                total_rows,
+                                                            );
+                                                        let rows_for_list = rows.clone();
+                                                        let view_for_rows = view_entity.clone();
+                                                        let scroll_handle_for_wheel =
+                                                            resp_handle.clone();
+                                                        let widest = *widest_idx;
+
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "net-resp-body-wrap-{req_id}"
+                                                            )))
+                                                            .role(Role::Region)
+                                                            .accessibility_id(SharedString::from(
+                                                                format!(
+                                                                    "net-resp-body-wrap-{req_id}"
+                                                                ),
+                                                            ))
+                                                            .aria_label("响应内容滚动区")
+                                                            .relative()
+                                                            .flex_shrink_0()
+                                                            .w_full()
+                                                            .h(px(viewport_h))
+                                                            .rounded(px(8.0))
+                                                            .bg(p.input_bg)
+                                                            .border_1()
+                                                            .border_color(p.border_hairline)
+                                                            .overflow_hidden()
+                                                            .on_scroll(move |ev, window, cx| {
+                                                                if handle_nested_scroll_event(
+                                                                    &scroll_handle_for_wheel,
+                                                                    ev,
+                                                                    window,
+                                                                ) {
+                                                                    cx.stop_propagation();
+                                                                }
+                                                            })
+                                                            .child(
+                                                                uniform_list(
+                                                                    SharedString::from(format!(
+                                                                        "net-resp-scroll-{req_id}"
+                                                                    )),
+                                                                    total_rows,
+                                                                    move |range, _window, _cx| {
+                                                                        range
+                                                                            .map(|idx| {
+                                                                                if let Some(row) =
+                                                                                    rows_for_list
+                                                                                        .get(idx)
+                                                                                {
+                                                                                    render_json_tree_row(
+                                                                                        p,
+                                                                                        req_id,
+                                                                                        idx,
+                                                                                        row,
+                                                                                        view_for_rows
+                                                                                            .clone(),
+                                                                                    )
+                                                                                } else {
+                                                                                    div()
+                                                                                        .h(px(
+                                                                                            JSON_ROW_HEIGHT,
+                                                                                        ))
+                                                                                        .min_w_full()
+                                                                                        .px_1()
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .whitespace_nowrap()
+                                                                                        .text_color(
+                                                                                            p.amber_text,
+                                                                                        )
+                                                                                        .child(format!(
+                                                                                            "… 已展开前 {MAX_JSON_TREE_ROWS} 行（为保障流畅已截断，可收起部分分支或点击「复制结果」查看完整 JSON）"
+                                                                                        ))
+                                                                                        .into_any_element()
+                                                                                }
+                                                                            })
+                                                                            .collect()
+                                                                    },
+                                                                )
+                                                                .size_full()
+                                                                .py_2()
+                                                                .pl_2p5()
+                                                                .pr_4()
+                                                                .with_horizontal_sizing_behavior(
+                                                                    ListHorizontalSizingBehavior::Unconstrained,
+                                                                )
+                                                                .with_width_from_item(Some(widest))
+                                                                .track_scroll(&resp_handle)
                                                                 .font_family(MONO_FONT)
                                                                 .text_xs()
-                                                                .text_color(p.green_text)
-                                                                .truncate()
-                                                                .child(rec.url.clone()),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_xs()
-                                                        .text_color(p.text_tertiary)
-                                                        .child(hint),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .pb_1()
-                                                        .border_b_1()
-                                                        .border_color(p.divider)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .text_xs()
-                                                        .text_color(p.text_tertiary)
-                                                        .child("▾ 完整 cURL（点击收起为 URL）")
-                                                        .child(format!(
-                                                            "{req_header_count} Headers"
-                                                        )),
-                                                )
-                                                .child(render_curl_syntax_block(
-                                                    p,
-                                                    curl_lines,
-                                                    req_id,
-                                                    is_match,
-                                                ))
-                                                .into_any_element()
-                                        }),
-                                ),
-                        )
-                        .children(is_resp_open.then(|| {
-                            let headers_text: String = rec
-                                .response_headers
-                                .iter()
-                                .map(|h| format!("{}: {}", h.name, h.value))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            let has_json_tree = parsed_json.is_some();
-                            let raw_for_expand_all = raw_body_for_json.clone();
-
-                            div()
-                                .id(SharedString::from(format!("net-resp-panel-{req_id}")))
-                                .role(Role::Region)
-                                .accessibility_id(SharedString::from(format!(
-                                    "net-resp-panel-{req_id}"
-                                )))
-                                .aria_label("响应结果")
-                                .flex_shrink_0()
-                                .w_full()
-                                .px_3()
-                                .pb_3()
-                                .pt_2p5()
-                                .bg(p.drawer_bg)
-                                .border_t_1()
-                                .border_color(p.divider)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_3()
-                                                .child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "net-resp-heading-{req_id}"
-                                                        )))
-                                                        .role(Role::Heading)
-                                                        .accessibility_id(SharedString::from(
-                                                            format!("net-resp-heading-{req_id}"),
-                                                        ))
-                                                        .aria_label("响应结果")
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(p.text_primary)
-                                                        .child("响应结果"),
-                                                )
-                                                .children((resp_header_count > 0).then(|| {
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "btn-net-headers-{req_id}"
-                                                        )))
-                                                        .cursor_pointer()
-                                                        .text_color(p.accent_text)
-                                                        .hover(move |s| {
-                                                            s.text_color(p.text_primary)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_headers(req_id, cx);
-                                                            },
-                                                        ))
-                                                        .child(if headers_open {
-                                                            "隐藏响应 Headers".to_string()
-                                                        } else {
-                                                            format!(
-                                                                "查看响应 Headers ({resp_header_count})"
+                                                                .text_color(p.text_primary),
                                                             )
-                                                        })
-                                                }))
-                                                .children(has_json_tree.then(|| {
-                                                    let raw_clone = raw_for_expand_all
-                                                        .clone()
-                                                        .unwrap_or_default();
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "btn-net-json-expand-all-{req_id}"
-                                                                )))
-                                                                .role(Role::Button)
-                                                                .accessibility_id(
-                                                                    SharedString::from(format!(
-                                                                        "btn-net-json-expand-all-{req_id}"
-                                                                    )),
-                                                                )
-                                                                .aria_label("全部展开")
-                                                                .cursor_pointer()
-                                                                .text_color(p.text_secondary)
-                                                                .hover(move |s| {
-                                                                    s.text_color(p.text_primary)
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.expand_all_json(
-                                                                            req_id,
-                                                                            &raw_clone,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child("全部展开"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id(SharedString::from(format!(
-                                                                    "btn-net-json-collapse-all-{req_id}"
-                                                                )))
-                                                                .role(Role::Button)
-                                                                .accessibility_id(
-                                                                    SharedString::from(format!(
-                                                                        "btn-net-json-collapse-all-{req_id}"
-                                                                    )),
-                                                                )
-                                                                .aria_label("全部收起")
-                                                                .cursor_pointer()
-                                                                .text_color(p.text_secondary)
-                                                                .hover(move |s| {
-                                                                    s.text_color(p.text_primary)
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.collapse_all_json(
-                                                                            req_id, cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child("全部收起"),
-                                                        )
-                                                })),
-                                        )
-                                        .children(resp_for_copy.map(|body_copy| {
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "btn-copy-resp-{req_id}"
-                                                )))
-                                                .role(Role::Button)
-                                                .accessibility_id(SharedString::from(format!(
-                                                    "btn-copy-resp-{req_id}"
-                                                )))
-                                                .aria_label("复制结果")
-                                                .px_2p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(p.pill_bg())
-                                                .border_1()
-                                                .border_color(p.border_hairline)
-                                                .hover(move |s| {
-                                                    s.bg(p.pill_hover_bg())
-                                                        .border_color(p.border_accent)
-                                                })
-                                                .text_color(p.text_primary)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.copy_text(
-                                                        body_copy.clone(),
-                                                        "响应结果",
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("复制结果")
-                                        })),
-                                )
-                                .children((headers_open && !headers_text.is_empty()).then(|| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .p_2p5()
-                                        .rounded(px(8.0))
-                                        .bg(p.subcard_bg)
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .font_family(MONO_FONT)
-                                        .text_color(p.text_secondary)
-                                        .child(headers_text)
-                                }))
-                                .child(if let Some(err_msg) = &rec.error {
-                                    div()
-                                        .w_full()
-                                        .p_2p5()
-                                        .rounded(px(8.0))
-                                        .bg(p.red_soft_bg)
-                                        .border_1()
-                                        .border_color(p.red_soft_border)
-                                        .text_color(p.red_text)
-                                        .child(format!("请求失败: {err_msg}"))
-                                        .into_any_element()
-                                } else if !has_resp {
-                                    div()
-                                        .py_1()
-                                        .text_color(p.text_tertiary)
-                                        .child("请求尚未返回响应结果…")
-                                        .into_any_element()
-                                } else if let Some(summary) = binary_summary {
-                                    div()
-                                        .w_full()
-                                        .p_2p5()
-                                        .rounded(px(8.0))
-                                        .bg(p.subcard_bg)
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .text_color(p.text_secondary)
-                                        .child(summary)
-                                        .into_any_element()
-                                } else if let Some(json_val) = parsed_json {
-                                    let empty_set = HashSet::new();
-                                    let expanded_set = self
-                                        .expanded_json_paths
-                                        .get(&req_id)
-                                        .unwrap_or(&empty_set);
-                                    let (rows, truncated) = flatten_json_tree(
-                                        &json_val,
-                                        expanded_set,
-                                        MAX_JSON_TREE_ROWS,
-                                    );
-                                    let rendered_rows: Vec<gpui::AnyElement> = rows
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(idx, row)| {
-                                            render_json_tree_row(p, req_id, idx, row, cx)
-                                        })
-                                        .collect();
+                                                            .scrollbar(
+                                                                &resp_handle,
+                                                                ScrollbarAxis::Both,
+                                                            )
+                                                            .into_any_element()
+                                                    }
+                                                    CachedResponseBody::Plain {
+                                                        lines,
+                                                        truncated,
+                                                        widest_idx,
+                                                    } => {
+                                                        let line_len = lines.len();
+                                                        let total_rows =
+                                                            line_len + usize::from(*truncated);
+                                                        let viewport_h =
+                                                            compute_response_viewport_height(
+                                                                total_rows,
+                                                            );
+                                                        let lines_for_list = lines.clone();
+                                                        let scroll_handle_for_wheel =
+                                                            resp_handle.clone();
+                                                        let widest = *widest_idx;
 
-                                    // `.occlude()` blocks scroll wheel bleed-through to the outer
-                                    // request list; `overflow_y_scrollbar()` gives a real vertical
-                                    // scrollbar and proper `max_h` viewport clamping.
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "net-resp-body-wrap-{req_id}"
-                                        )))
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .rounded(px(8.0))
-                                        .bg(p.input_bg)
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .overflow_hidden()
-                                        .occlude()
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "net-resp-body-{req_id}"
-                                                )))
-                                                .w_full()
-                                                .max_h(px(RESP_SCROLL_MAX_H))
-                                                .p_2p5()
-                                                .pr_4()
-                                                .font_family(MONO_FONT)
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .text_color(p.text_primary)
-                                                .overflow_y_scrollbar()
-                                                .id(SharedString::from(format!(
-                                                    "net-resp-scroll-{req_id}"
-                                                )))
-                                                .children(rendered_rows)
-                                                .children(truncated.then(|| {
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .pt_1p5()
-                                                        .text_color(p.amber_text)
-                                                        .child(format!(
-                                                            "… 已展开前 {MAX_JSON_TREE_ROWS} 行（为保障流畅已截断，可收起部分分支或点击「复制结果」查看完整 JSON）"
-                                                        ))
-                                                })),
-                                        )
-                                        .into_any_element()
-                                } else if let Some(pretty) = resp_pretty {
-                                    let chunks = split_display_chunks(&pretty);
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "net-resp-body-wrap-{req_id}"
-                                        )))
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .rounded(px(8.0))
-                                        .bg(p.input_bg)
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .overflow_hidden()
-                                        .occlude()
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "net-resp-body-{req_id}"
-                                                )))
-                                                .w_full()
-                                                .max_h(px(RESP_SCROLL_MAX_H))
-                                                .p_2p5()
-                                                .pr_4()
-                                                .font_family(MONO_FONT)
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .text_color(p.text_primary)
-                                                .overflow_y_scrollbar()
-                                                .id(SharedString::from(format!(
-                                                    "net-resp-scroll-{req_id}"
-                                                )))
-                                                .children(chunks.into_iter().map(|chunk| {
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .child(chunk)
-                                                })),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .py_1()
-                                        .text_color(p.text_tertiary)
-                                        .child("(空响应体)")
-                                        .into_any_element()
-                                })
-                        }))
-                }))
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "net-resp-body-wrap-{req_id}"
+                                                            )))
+                                                            .role(Role::Region)
+                                                            .accessibility_id(SharedString::from(
+                                                                format!(
+                                                                    "net-resp-body-wrap-{req_id}"
+                                                                ),
+                                                            ))
+                                                            .aria_label("响应内容滚动区")
+                                                            .relative()
+                                                            .flex_shrink_0()
+                                                            .w_full()
+                                                            .h(px(viewport_h))
+                                                            .rounded(px(8.0))
+                                                            .bg(p.input_bg)
+                                                            .border_1()
+                                                            .border_color(p.border_hairline)
+                                                            .overflow_hidden()
+                                                            .on_scroll(move |ev, window, cx| {
+                                                                if handle_nested_scroll_event(
+                                                                    &scroll_handle_for_wheel,
+                                                                    ev,
+                                                                    window,
+                                                                ) {
+                                                                    cx.stop_propagation();
+                                                                }
+                                                            })
+                                                            .child(
+                                                                uniform_list(
+                                                                    SharedString::from(format!(
+                                                                        "net-resp-scroll-{req_id}"
+                                                                    )),
+                                                                    total_rows,
+                                                                    move |range, _window, _cx| {
+                                                                        range
+                                                                            .map(|idx| {
+                                                                                if let Some(line) =
+                                                                                    lines_for_list
+                                                                                        .get(idx)
+                                                                                {
+                                                                                    div()
+                                                                                        .h(px(
+                                                                                            JSON_ROW_HEIGHT,
+                                                                                        ))
+                                                                                        .min_w_full()
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .whitespace_nowrap()
+                                                                                        .child(
+                                                                                            line.clone(),
+                                                                                        )
+                                                                                        .into_any_element()
+                                                                                } else {
+                                                                                    div()
+                                                                                        .h(px(
+                                                                                            JSON_ROW_HEIGHT,
+                                                                                        ))
+                                                                                        .min_w_full()
+                                                                                        .flex()
+                                                                                        .items_center()
+                                                                                        .whitespace_nowrap()
+                                                                                        .text_color(
+                                                                                            p.amber_text,
+                                                                                        )
+                                                                                        .child(format!(
+                                                                                            "… 已展示前 {MAX_PLAIN_DISPLAY_LINES} 行（为保障流畅已截断，请点击「复制结果」查看完整内容）"
+                                                                                        ))
+                                                                                        .into_any_element()
+                                                                                }
+                                                                            })
+                                                                            .collect()
+                                                                    },
+                                                                )
+                                                                .size_full()
+                                                                .py_2()
+                                                                .pl_2p5()
+                                                                .pr_4()
+                                                                .with_horizontal_sizing_behavior(
+                                                                    ListHorizontalSizingBehavior::Unconstrained,
+                                                                )
+                                                                .with_width_from_item(Some(widest))
+                                                                .track_scroll(&resp_handle)
+                                                                .font_family(MONO_FONT)
+                                                                .text_xs()
+                                                                .text_color(p.text_primary),
+                                                            )
+                                                            .scrollbar(
+                                                                &resp_handle,
+                                                                ScrollbarAxis::Both,
+                                                            )
+                                                            .into_any_element()
+                                                    }
+                                                    CachedResponseBody::Empty => div()
+                                                        .py_1()
+                                                        .text_color(p.text_tertiary)
+                                                        .child("(空响应体)")
+                                                        .into_any_element(),
+                                                }
+                                            })
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                    .size_full(),
+                )
+                .vertical_scrollbar(&self.list_state)
                 .into_any_element()
         };
 
@@ -2525,25 +3281,33 @@ mod tests {
 
     #[test]
     fn pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place() {
-        let mut live = VecDeque::new();
+        let mut live: VecDeque<Arc<NetworkRecord>> = VecDeque::new();
         let mut r2 = sample_rec_with_id(2, "https://api.example.com/v2");
         r2.state = NetworkState::Pending;
         r2.status_code = None;
         r2.response_body = None;
         let r1 = sample_rec_with_id(1, "https://api.example.com/v1");
-        live.push_front(r1);
-        live.push_front(r2);
+        live.push_front(Arc::new(r1));
+        live.push_front(Arc::new(r2));
 
         // User pins while seeing [id=2 (pending), id=1]
-        let frozen: Vec<NetworkRecord> = live.iter().cloned().collect();
+        let frozen: Vec<Arc<NetworkRecord>> = live.iter().cloned().collect();
 
         // Two new requests arrive at the front AND id=2 finishes in place
-        live.push_front(sample_rec_with_id(3, "https://api.example.com/v3"));
-        live.push_front(sample_rec_with_id(4, "https://api.example.com/v4"));
+        live.push_front(Arc::new(sample_rec_with_id(
+            3,
+            "https://api.example.com/v3",
+        )));
+        live.push_front(Arc::new(sample_rec_with_id(
+            4,
+            "https://api.example.com/v4",
+        )));
         if let Some(rec2) = live.iter_mut().find(|r| r.request_id == 2) {
-            rec2.state = NetworkState::Completed;
-            rec2.status_code = Some(200);
-            rec2.response_body = Some(r#"{"ok":true}"#.into());
+            let mut updated = (**rec2).clone();
+            updated.state = NetworkState::Completed;
+            updated.status_code = Some(200);
+            updated.response_body = Some(r#"{"ok":true}"#.into());
+            *rec2 = Arc::new(updated);
         }
 
         let (resolved, hidden_new) = resolve_source_records(&live, Some(&frozen));
@@ -2556,5 +3320,111 @@ mod tests {
         // In-flight record #2 received its completed response in place
         assert_eq!(resolved[0].status_code, Some(200));
         assert_eq!(resolved[0].response_body.as_deref(), Some(r#"{"ok":true}"#));
+    }
+
+    #[test]
+    fn list_sync_action_patches_prepend_and_eviction_without_full_reset() {
+        assert_eq!(
+            compute_list_sync_action(&[3, 2, 1], &[3, 2, 1]),
+            ListSyncAction::NoChange
+        );
+        // Pure prepend of 2 new requests
+        assert_eq!(
+            compute_list_sync_action(&[3, 2, 1], &[5, 4, 3, 2, 1]),
+            ListSyncAction::Patch {
+                drop_tail_from: None,
+                prepend_count: 2,
+                append_count: 0,
+            }
+        );
+        // Prepend 2 + evict oldest 1 at tail (ring-buffer cap)
+        assert_eq!(
+            compute_list_sync_action(&[3, 2, 1], &[5, 4, 3, 2]),
+            ListSyncAction::Patch {
+                drop_tail_from: Some(2),
+                prepend_count: 2,
+                append_count: 0,
+            }
+        );
+        // Filter/reorder triggers clean reset
+        assert_eq!(
+            compute_list_sync_action(&[3, 2, 1], &[2]),
+            ListSyncAction::Reset
+        );
+        assert_eq!(compute_list_sync_action(&[], &[1]), ListSyncAction::Reset);
+    }
+
+    #[test]
+    fn nested_scroll_decision_consumes_inside_bounds_and_hands_off_at_edges() {
+        let max = point(px(100.0), px(500.0));
+
+        // Scrolling down in the middle: inner consumes, outer does not move
+        let mid_down = compute_nested_scroll_decision(
+            point(px(0.0), px(-120.0)),
+            max,
+            point(px(0.0), px(-20.0)),
+        );
+        assert!(mid_down.consume);
+        assert_eq!(mid_down.clamped_offset, None);
+
+        // Already at bottom (old_y == -500) and scrolling down further -> clamp & hand off to outer list
+        let at_bottom_down = compute_nested_scroll_decision(
+            point(px(0.0), px(-520.0)),
+            max,
+            point(px(0.0), px(-20.0)),
+        );
+        assert!(!at_bottom_down.consume);
+        assert_eq!(
+            at_bottom_down.clamped_offset,
+            Some(point(px(0.0), px(-500.0)))
+        );
+
+        // Already at top (old_y == 0) and scrolling up -> clamp & hand off to outer list
+        let at_top_up =
+            compute_nested_scroll_decision(point(px(0.0), px(20.0)), max, point(px(0.0), px(20.0)));
+        assert!(!at_top_up.consume);
+        assert_eq!(at_top_up.clamped_offset, Some(point(px(0.0), px(0.0))));
+
+        // Non-overflowing box (max.y == 0) -> always hand off vertical scroll to outer list
+        let no_overflow = compute_nested_scroll_decision(
+            point(px(0.0), px(-10.0)),
+            point(px(0.0), px(0.0)),
+            point(px(0.0), px(-10.0)),
+        );
+        assert!(!no_overflow.consume);
+        assert_eq!(no_overflow.clamped_offset, Some(point(px(0.0), px(0.0))));
+
+        // Horizontal scroll when content overflows horizontally -> consumed by inner box
+        let horiz = compute_nested_scroll_decision(
+            point(px(-30.0), px(0.0)),
+            max,
+            point(px(-30.0), px(-2.0)),
+        );
+        assert!(horiz.consume);
+    }
+
+    #[test]
+    fn plain_display_lines_soft_wrap_long_single_lines_and_respect_cap() {
+        let long_line = "a".repeat(100);
+        let (lines, truncated, widest) = split_plain_display_lines(&long_line, 10, 40);
+        assert!(!truncated);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].len(), 40);
+        assert_eq!(lines[1].len(), 40);
+        assert_eq!(lines[2].len(), 20);
+        assert_eq!(widest, 0);
+
+        let (capped, was_truncated, _) = split_plain_display_lines("1\n2\n3\n4\n5", 3, 80);
+        assert!(was_truncated);
+        assert_eq!(capped, vec!["1", "2", "3"]);
+    }
+
+    #[test]
+    fn response_viewport_height_clamps_between_single_row_and_max_height() {
+        assert_eq!(
+            compute_response_viewport_height(1),
+            JSON_ROW_HEIGHT + RESP_BOX_VPAD
+        );
+        assert_eq!(compute_response_viewport_height(500), RESP_SCROLL_MAX_H);
     }
 }

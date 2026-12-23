@@ -174,6 +174,14 @@ describe('Network cURL standalone window E2E', () => {
     await expect(rootJsonNode).toBeVisible({ timeout: 10_000 });
     await expect(rootJsonNode).toContainText(/keys|items/);
     await rootJsonNode.tap();
+    await expect(screen.getByRole('button', '全部展开').first()).toBeVisible();
+    await screen.getByRole('button', '全部展开').first().tap();
+    const respScrollArea = screen.getByRole('group', '响应内容滚动区').first();
+    await expect(respScrollArea).toBeVisible({ timeout: 10_000 });
+    const respBox = await respScrollArea.boundingBox();
+    expect(respBox).not.toBeNull();
+    expect(respBox!.height).toBeGreaterThan(20);
+    expect(respBox!.height).toBeLessThanOrEqual(400);
     await expect(screen.getByRole('button', '全部收起').first()).toBeVisible();
     await screen.getByRole('button', '全部收起').first().tap();
     await expect(rootJsonNode).toContainText(/keys|items/, { timeout: 10_000 });
