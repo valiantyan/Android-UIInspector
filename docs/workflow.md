@@ -1,6 +1,6 @@
 # Android UI Inspector 开发、测试与协作标准工作流
 
-本文件规定 `Android-UIInspector` 的 Issue 先行机制、分支与 PR 闭环、自动化 E2E 回归流程（E2E 用例编写、等待、断言、失败处理与红线见 `docs/e2e-testing.md`）、GitHub Actions CI 门禁与本地收尾清理规范。所有后续迭代（Bug 修复、自动化 E2E 缺陷、新需求、架构重构）均须按此流程执行。
+本文件规定 `Android-UIInspector` 的 Issue 先行机制、分支与 PR 闭环、自动化 E2E 回归流程（E2E 用例编写、等待、断言、失败处理与红线见 `docs/e2e-testing.md`）、GitHub Actions CI 门禁、发版验收与本地兜底发布及收尾清理规范。所有后续迭代（Bug 修复、自动化 E2E 缺陷、新需求、架构重构）均须按此流程执行。
 
 ---
 
@@ -84,11 +84,18 @@
   gh pr merge --squash --delete-branch
   git checkout main && git pull --ff-only origin main
   ```
-- 若本次变更按第 2 节规则需要触发 GitHub Release，合入 `main` 后立即在最新 `main` 上打 `vX.Y.Z` 标签并推送，由 `.github/workflows/release.yml` 自动打包 DMG、校验 `CHANGELOG.md` 并发布 Release：
+- 若本次变更按第 2 节规则需要发布 GitHub Release，合入 `main` 后立即在最新 `main` 上打 `vX.Y.Z` 标签并推送，触发 `.github/workflows/release.yml` 自动打包 DMG、校验 `CHANGELOG.md` 并发布 Release，**且必须跟踪验收直至资产上线**：
   ```bash
   git tag -a vX.Y.Z -m "Release vX.Y.Z"
   git push origin vX.Y.Z
+  gh run watch --exit-status
+  gh release view vX.Y.Z
   ```
+- **云端 macOS Runner 排队超时 / 抢占失败兜底**：若 GitHub hosted `macos-latest` runner 因容量紧张长时间排队或失败（如 `The job was not acquired by Runner`），可取消/重试云端任务，或直接在最新 `main` 的 Apple Silicon 本机执行一键兜底发版脚本（自动校验 `main` 与 `CHANGELOG.md`、打包签名 DMG 与 `SHA256SUMS`、上传 Release 并执行 `gh release view` 核验）：
+  ```bash
+  ./scripts/publish-release.sh
+  ```
+  **验收要求**：无论走云端还是本机兜底，必须确认 `gh release view vX.Y.Z` 输出中同时包含非空更新日志、`Android-UI-Inspector-X.Y.Z-macos-arm64.dmg` 与 `SHA256SUMS`，方可视为发版完成。
 
 ---
 

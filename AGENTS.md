@@ -11,7 +11,7 @@
 1. **门禁必过**：提交前通过 `./scripts/check.sh`；改动端侧探针须同步验证 `./scripts/build-agent.sh`。
 2. **主线程零阻塞 I/O**：所有 ADB、Socket RPC、文件遍历与长耗时任务必须在后台执行（详见 `docs/invariants.md`）。
 3. **零侵入与目标进程安全**：严禁修改目标 App 源码/APK，探针部署与复用须严格遵守 `docs/invariants.md`。
-4. **Issue 先行、PR 闭环与按规升版发版**：所有缺陷、E2E 问题、新需求与重构一律先建 GitHub Issue，走特性分支 → 门禁/E2E → PR（`Closes #<id>`）→ CI 全绿合入，严禁直推 `main`；面向用户的变更须按 `docs/workflow.md` 三位版本号规则同步升版并在合入后推 tag 触发 Release（E2E 执行规范详见 `docs/e2e-testing.md`）。
+4. **Issue 先行、PR 闭环与按规升版发版**：所有缺陷、E2E 问题、新需求与重构一律先建 GitHub Issue，走特性分支 → 门禁/E2E → PR（`Closes #<id>`）→ CI 全绿合入，严禁直推 `main`；面向用户的变更须按 `docs/workflow.md` 三位版本号规则同步升版，合入 `main` 后推 `v*` tag 并用 `gh run watch` / `gh release view` 验收 Release（云端 macOS runner 排队失败时可用 `./scripts/publish-release.sh` 本地兜底；E2E 执行规范详见 `docs/e2e-testing.md`）。
 5. **收尾清理**：任务与合入全部完成后执行 `rm -rf target`。
 
 ## 按需加载专题规范（Progressive Disclosure）
