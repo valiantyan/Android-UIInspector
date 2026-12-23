@@ -2,6 +2,7 @@ pub mod diff_drawer;
 pub mod hierarchy_tree;
 pub mod launcher;
 pub mod log_panel;
+pub mod network_window;
 pub mod property_panel;
 pub mod screen_canvas;
 pub mod setup_guide;

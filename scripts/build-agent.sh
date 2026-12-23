@@ -21,6 +21,21 @@ if [[ -z "$JAVAC" || ! -x "$JAVAC" ]]; then
   exit 1
 fi
 
+JDK_INCLUDE=""
+for cand in \
+  "${JAVA_HOME:-}/include" \
+  "$(/usr/libexec/java_home 2>/dev/null || true)/include" \
+  "$(cd "$(dirname "$JAVAC")/.." 2>/dev/null && pwd)/include"; do
+  if [[ -f "$cand/jvmti.h" ]]; then
+    JDK_INCLUDE="$cand"
+    break
+  fi
+done
+if [[ -z "$JDK_INCLUDE" ]]; then
+  echo "error: jvmti.h not found under JAVA_HOME/include (needed to compile jvmti_loader.c)" >&2
+  exit 1
+fi
+
 # Pick newest installed Android NDK, build-tools d8, and platform android.jar
 NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)}}"
 BUILD_TOOLS_DIR="$(ls -d "$ANDROID_SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -53,6 +68,7 @@ echo "[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned
 CFLAGS=(
   -shared -fPIC -O2 -fno-builtin -fno-stack-protector
   -Wall -Wextra -Werror
+  -idirafter "$JDK_INCLUDE"
   -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=4096
 )
 

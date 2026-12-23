@@ -1,3 +1,6 @@
+pub mod network;
+
+pub use network::{HttpHeader, NetworkRecord, NetworkState, format_byte_size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -326,6 +329,11 @@ pub enum AgentRequest {
     SetAutoSync {
         enabled: bool,
     },
+    SetNetworkCapture {
+        enabled: bool,
+    },
+    GetNetworkHistory,
+    ClearNetworkHistory,
 }
 
 fn default_true() -> bool {
@@ -353,6 +361,13 @@ pub enum AgentMessage {
     },
     PageChanged {
         reason: String,
+    },
+    NetworkEvent {
+        record: NetworkRecord,
+    },
+    NetworkHistory {
+        records: Vec<NetworkRecord>,
+        capturing: bool,
     },
     Error {
         message: String,
