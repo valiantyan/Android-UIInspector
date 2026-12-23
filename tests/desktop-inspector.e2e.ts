@@ -54,7 +54,8 @@ function resolveGroundTruth(): DeviceGroundTruth {
     throw new Error(`No online ADB device connected:\n${devicesOut}`);
   }
   const serial = onlineLine.split(/\s+/)[0]!;
-  const model = runAdb(['-s', serial, 'shell', 'getprop', 'ro.product.model']);
+  // Match `adb devices -l` normalization where underscores in model names become spaces
+  const model = runAdb(['-s', serial, 'shell', 'getprop', 'ro.product.model']).replace(/_/g, ' ');
   const abi = runAdb(['-s', serial, 'shell', 'getprop', 'ro.product.cpu.abi']);
   const apiLevel = runAdb(['-s', serial, 'shell', 'getprop', 'ro.build.version.sdk']);
   const pkg = process.env.AUI_E2E_PKG ?? 'com.vanso.music.wsdebug';
@@ -265,13 +266,15 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     // Arrange
     await connectWorkspace(app, desktop, screen, truth);
 
-    // Act & Assert 1: All-bounds overlay toggle
+    // Act & Assert 1: All-bounds overlay toggle (handles persisted initial state from config.json)
     const boundsBtn = screen.getByTestId('toggle-all-bounds');
-    await expect(boundsBtn).toContainText('全部边框: 关');
+    const initialBounds = (await boundsBtn.textContent()) ?? '';
+    const toggledBounds = initialBounds.includes('开') ? '全部边框: 关' : '全部边框: 开';
+    const restoredBounds = initialBounds.includes('开') ? '全部边框: 开' : '全部边框: 关';
     await boundsBtn.tap();
-    await expect(boundsBtn).toContainText('全部边框: 开');
+    await expect(boundsBtn).toContainText(toggledBounds);
     await boundsBtn.tap();
-    await expect(boundsBtn).toContainText('全部边框: 关');
+    await expect(boundsBtn).toContainText(restoredBounds);
 
     // Act & Assert 2: Hierarchy tree chips (compact system layers + visible only)
     await screen.getByTestId('toggle-compact-tree').tap();
@@ -343,23 +346,21 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     screen,
     truth,
   }) => {
-    // Arrange
+    // Arrange: use `inc-width` which is always above the fold inside the 860px workspace viewport
     await connectWorkspace(app, desktop, screen, truth);
     const dirtyIndicator = screen.getByTestId('status-dirty-indicator');
-    const incPaddingLeft = screen.getByTestId('inc-padding_left');
+    const incWidth = screen.getByTestId('inc-width');
     await expect(dirtyIndicator).not.toContainText('存在内存热修改');
-    await expect(incPaddingLeft).toBeVisible({ timeout: 10_000 });
+    await expect(incWidth).toBeVisible({ timeout: 10_000 });
 
     // Act & Assert 1: Hot-edit then restore via single-node reset button
-    await incPaddingLeft.scrollIntoView();
-    await incPaddingLeft.tap();
+    await incWidth.tap();
     await expect(dirtyIndicator).toContainText('存在内存热修改', { timeout: 10_000 });
     await screen.getByTestId('btn-reset-node').tap();
     await expect(dirtyIndicator).not.toContainText('存在内存热修改', { timeout: 10_000 });
 
     // Act & Assert 2: Hot-edit again then restore via toolbar reset-all button
-    await incPaddingLeft.scrollIntoView();
-    await incPaddingLeft.tap();
+    await incWidth.tap();
     await expect(dirtyIndicator).toContainText('存在内存热修改', { timeout: 10_000 });
     await screen.getByTestId('btn-reset-all').tap();
     await expect(dirtyIndicator).not.toContainText('存在内存热修改', { timeout: 10_000 });

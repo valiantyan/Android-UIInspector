@@ -1,19 +1,29 @@
-use crate::discovery::{run_adb_text_timeout, run_adb_timeout};
+use crate::adb_client;
+use crate::discovery::run_adb_timeout;
 use inspector_protocol::{
     NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
     WindowNode,
 };
+use std::collections::HashMap;
 use std::io;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 const READONLY_REASON: &str = "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
 
+fn density_cache() -> &'static Mutex<HashMap<String, f32>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn capture_screencap_png(serial: &str) -> io::Result<Vec<u8>> {
-    run_adb_timeout(
-        &["-s", serial, "exec-out", "screencap", "-p"],
-        Duration::from_secs(12),
-    )
+    adb_client::device_exec_out(serial, "screencap -p", Duration::from_secs(12)).or_else(|_| {
+        run_adb_timeout(
+            &["-s", serial, "exec-out", "screencap", "-p"],
+            Duration::from_secs(12),
+        )
+    })
 }
 
 pub fn capture_fallback_snapshot(
@@ -38,7 +48,7 @@ pub fn capture_fallback_snapshot(
     let mut dump_xml: Option<String> = None;
     let mut last_dump_err = String::new();
     for cmd in &cmds {
-        match run_adb_timeout(&["-s", serial, "shell", cmd], Duration::from_secs(12)) {
+        match adb_client::device_shell(serial, cmd, Duration::from_secs(12)) {
             Ok(raw_bytes) => {
                 let raw_text = String::from_utf8_lossy(&raw_bytes);
                 if let Some(xml_clean) = extract_xml_slice(&raw_text) {
@@ -58,8 +68,9 @@ pub fn capture_fallback_snapshot(
             }
             Err(e) => {
                 last_dump_err = e.to_string();
-                let _ = run_adb_timeout(
-                    &["-s", serial, "shell", "rm", "-f", &unique_tmp],
+                let _ = adb_client::device_shell(
+                    serial,
+                    &format!("rm -f {unique_tmp}"),
                     Duration::from_secs(2),
                 );
             }
@@ -114,6 +125,8 @@ pub fn capture_fallback_snapshot(
         fragment_name: None,
         compose_source: None,
         text_preview: Some(detail.clone()),
+        content_desc: None,
+        transparent_bg: false,
         bounds,
         visible: true,
         properties: vec![ro_prop(
@@ -283,6 +296,11 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
         fragment_name: None,
         compose_source: None,
         text_preview: text,
+        content_desc: elem
+            .attribute("content-desc")
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        transparent_bg: false,
         bounds,
         visible,
         properties,
@@ -316,11 +334,12 @@ pub fn parse_bounds(raw: &str) -> Option<Rect> {
 }
 
 fn query_device_density(serial: &str) -> Option<f32> {
-    let out = run_adb_text_timeout(
-        &["-s", serial, "shell", "wm", "density"],
-        Duration::from_secs(3),
-    )
-    .ok()?;
+    if let Ok(guard) = density_cache().lock()
+        && let Some(&cached) = guard.get(serial)
+    {
+        return Some(cached);
+    }
+    let out = adb_client::device_shell_text(serial, "wm density", Duration::from_secs(3)).ok()?;
     let dpi = out
         .lines()
         .find_map(|line| line.strip_prefix("Override density:"))
@@ -329,7 +348,15 @@ fn query_device_density(serial: &str) -> Option<f32> {
                 .find_map(|line| line.strip_prefix("Physical density:"))
         })
         .and_then(|s| s.trim().parse::<f32>().ok())?;
-    (dpi > 0.0).then_some(dpi / 160.0)
+    if dpi > 0.0 {
+        let density = dpi / 160.0;
+        if let Ok(mut guard) = density_cache().lock() {
+            guard.insert(serial.to_string(), density);
+        }
+        Some(density)
+    } else {
+        None
+    }
 }
 
 fn parse_png_dimensions(png: &[u8]) -> Option<(i32, i32)> {

@@ -8,19 +8,24 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.widget.CompoundButton;
 import android.widget.ImageView;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Watches Activity transitions, Fragment transactions, Dialog/PopupWindow show/dismiss,
- * and deep in-page View/Compose state changes, pushing debounced + post-animation settle
- * PageChanged events so the desktop UI stays in sync immediately.
+ * Event-driven page/UI change observer using ActivityLifecycleCallbacks + ViewTreeObserver
+ * (OnDraw / OnGlobalLayout) hooks instead of continuous 400ms full-tree main-thread polling.
+ * Idle apps incur zero tree walks.
  */
 public final class PageChangeObserver {
     public interface Listener {
@@ -30,19 +35,63 @@ public final class PageChangeObserver {
     private static final long DEBOUNCE_MS = 180;
     private static final long ANIMATION_SETTLE_MS = 420;
     private static final long MIN_PUSH_INTERVAL_MS = 850;
-    private static final long POLL_MS = 400;
+    private static final long WINDOW_WATCH_MS = 2000;
     private static final int MAX_VIEW_DEPTH = 32;
     private static final int MAX_VISIBLE_NODES = 600;
     private static final int MAX_TEXT_SAMPLE_LEN = 128;
 
+    private static final class RootHook {
+        final WeakReference<View> viewRef;
+        final ViewTreeObserver.OnDrawListener drawListener;
+        final ViewTreeObserver.OnGlobalLayoutListener layoutListener;
+
+        RootHook(
+                View view,
+                ViewTreeObserver.OnDrawListener drawListener,
+                ViewTreeObserver.OnGlobalLayoutListener layoutListener
+        ) {
+            this.viewRef = new WeakReference<>(view);
+            this.drawListener = drawListener;
+            this.layoutListener = layoutListener;
+        }
+
+        void detach() {
+            View v = viewRef.get();
+            if (v == null) return;
+            try {
+                ViewTreeObserver vto = v.getViewTreeObserver();
+                if (vto != null && vto.isAlive()) {
+                    vto.removeOnDrawListener(drawListener);
+                    vto.removeOnGlobalLayoutListener(layoutListener);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean installed = new AtomicBoolean(false);
-    private final AtomicBoolean polling = new AtomicBoolean(false);
+    private final AtomicBoolean watching = new AtomicBoolean(false);
     private final AtomicBoolean autoSyncEnabled = new AtomicBoolean(true);
+    private final AtomicBoolean dirtyFlag = new AtomicBoolean(false);
+    private final AtomicBoolean checkScheduled = new AtomicBoolean(false);
     private final AtomicReference<Listener> activeListener = new AtomicReference<>(null);
+    private final IdentityHashMap<View, RootHook> hookedRoots = new IdentityHashMap<>();
     private volatile long lastPushUptimeMs = 0L;
     private long lastUiSignature = 0L;
     private String pendingReason = "ui_updated";
+
+    private final Runnable checkDirtyTask = () -> {
+        checkScheduled.set(false);
+        if (!dirtyFlag.getAndSet(false)) return;
+        if (activeListener.get() == null || !autoSyncEnabled.get()) return;
+        try {
+            long sig = computeUiSignature();
+            if (sig != lastUiSignature) {
+                lastUiSignature = sig;
+                scheduleNotify("ui_hierarchy_changed", true);
+            }
+        } catch (Throwable ignored) {}
+    };
 
     private final Runnable notifyTask = () -> {
         Listener l = activeListener.get();
@@ -66,27 +115,74 @@ public final class PageChangeObserver {
         }
     };
 
-    private final Runnable pollTask = new Runnable() {
+    /** Lightweight O(windows) watcher that only attaches/detaches ViewTreeObserver hooks on new Dialogs/Popups. */
+    private final Runnable windowWatchTask = new Runnable() {
         @Override
         public void run() {
             if (activeListener.get() == null || !autoSyncEnabled.get()) {
-                polling.set(false);
+                watching.set(false);
+                detachAllHooks();
                 return;
             }
-            try {
-                long sig = computeUiSignature();
-                if (sig != lastUiSignature) {
-                    lastUiSignature = sig;
-                    scheduleNotify("ui_hierarchy_changed", true);
-                }
-            } catch (Throwable ignored) {}
+            boolean rosterChanged = syncWindowHooks();
+            if (rosterChanged) {
+                markDirty();
+            }
             if (activeListener.get() != null && autoSyncEnabled.get()) {
-                mainHandler.postDelayed(this, POLL_MS);
+                mainHandler.postDelayed(this, WINDOW_WATCH_MS);
             } else {
-                polling.set(false);
+                watching.set(false);
             }
         }
     };
+
+    private void markDirty() {
+        if (activeListener.get() == null || !autoSyncEnabled.get()) return;
+        dirtyFlag.set(true);
+        if (checkScheduled.compareAndSet(false, true)) {
+            mainHandler.postDelayed(checkDirtyTask, DEBOUNCE_MS);
+        }
+    }
+
+    private boolean syncWindowHooks() {
+        boolean changed = false;
+        List<View> visible = WindowCollector.getVisibleWindowViews();
+        // Detach stale or disappeared window roots
+        Iterator<Map.Entry<View, RootHook>> it = hookedRoots.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<View, RootHook> entry = it.next();
+            View v = entry.getKey();
+            if (!visible.contains(v) || !v.isAttachedToWindow()) {
+                entry.getValue().detach();
+                it.remove();
+                changed = true;
+            }
+        }
+        // Attach listeners to newly appeared window roots
+        for (View root : visible) {
+            if (root == null || hookedRoots.containsKey(root)) continue;
+            try {
+                ViewTreeObserver vto = root.getViewTreeObserver();
+                if (vto != null && vto.isAlive()) {
+                    ViewTreeObserver.OnDrawListener drawL = this::markDirty;
+                    ViewTreeObserver.OnGlobalLayoutListener layoutL = this::markDirty;
+                    vto.addOnDrawListener(drawL);
+                    vto.addOnGlobalLayoutListener(layoutL);
+                    hookedRoots.put(root, new RootHook(root, drawL, layoutL));
+                    changed = true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return changed;
+    }
+
+    private void detachAllHooks() {
+        List<RootHook> hooks = new ArrayList<>(hookedRoots.values());
+        hookedRoots.clear();
+        for (RootHook hook : hooks) {
+            hook.detach();
+        }
+    }
 
     public void setListener(Listener listener) {
         activeListener.set(listener);
@@ -95,7 +191,7 @@ public final class PageChangeObserver {
                 installCallbacks();
             }
             if (autoSyncEnabled.get()) {
-                startPolling();
+                startWatching();
             }
         }
     }
@@ -103,41 +199,48 @@ public final class PageChangeObserver {
     public void setAutoSyncEnabled(boolean enabled) {
         autoSyncEnabled.set(enabled);
         if (!enabled) {
-            polling.set(false);
-            mainHandler.removeCallbacks(pollTask);
-            mainHandler.removeCallbacks(notifyTask);
-            mainHandler.removeCallbacks(settleTask);
+            stopWatching();
         } else if (activeListener.get() != null) {
-            startPolling();
+            startWatching();
         }
     }
 
-    /** Clears listener only if it still matches `expected`, stopping background main-thread polling when idle. */
+    /** Clears listener only if it still matches `expected`, detaching all ViewTreeObserver hooks cleanly. */
     public void clearListener(Listener expected) {
         if (activeListener.compareAndSet(expected, null)) {
-            polling.set(false);
-            mainHandler.removeCallbacks(pollTask);
-            mainHandler.removeCallbacks(notifyTask);
-            mainHandler.removeCallbacks(settleTask);
+            stopWatching();
         }
+    }
+
+    private void stopWatching() {
+        watching.set(false);
+        dirtyFlag.set(false);
+        checkScheduled.set(false);
+        mainHandler.removeCallbacks(windowWatchTask);
+        mainHandler.removeCallbacks(checkDirtyTask);
+        mainHandler.removeCallbacks(notifyTask);
+        mainHandler.removeCallbacks(settleTask);
+        mainHandler.post(this::detachAllHooks);
     }
 
     /** Resyncs baseline signature after a desktop-initiated property edit/reset to avoid self-echo refresh. */
     public void syncSignatureNow() {
         try {
             lastUiSignature = computeUiSignature();
+            dirtyFlag.set(false);
         } catch (Throwable ignored) {}
     }
 
-    private void startPolling() {
+    private void startWatching() {
         mainHandler.post(() -> {
             if (activeListener.get() == null) return;
+            syncWindowHooks();
             try {
                 lastUiSignature = computeUiSignature();
             } catch (Throwable ignored) {}
-            if (polling.compareAndSet(false, true)) {
-                mainHandler.removeCallbacks(pollTask);
-                mainHandler.postDelayed(pollTask, POLL_MS);
+            if (watching.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(windowWatchTask);
+                mainHandler.postDelayed(windowWatchTask, WINDOW_WATCH_MS);
             }
         });
     }
@@ -150,18 +253,21 @@ public final class PageChangeObserver {
                 @Override public void onActivityStarted(Activity a) {}
                 @Override public void onActivityResumed(Activity a) {
                     if (activeListener.get() != null && autoSyncEnabled.get()) {
+                        mainHandler.post(PageChangeObserver.this::syncWindowHooks);
                         scheduleNotify("activity_resumed:" + a.getClass().getSimpleName(), true);
                     }
                 }
                 @Override public void onActivityPaused(Activity a) {}
                 @Override public void onActivityStopped(Activity a) {
                     if (activeListener.get() != null && autoSyncEnabled.get()) {
+                        mainHandler.post(PageChangeObserver.this::syncWindowHooks);
                         scheduleNotify("activity_stopped:" + a.getClass().getSimpleName(), false);
                     }
                 }
                 @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
                 @Override public void onActivityDestroyed(Activity a) {
                     if (activeListener.get() != null && autoSyncEnabled.get()) {
+                        mainHandler.post(PageChangeObserver.this::syncWindowHooks);
                         scheduleNotify("activity_destroyed:" + a.getClass().getSimpleName(), false);
                     }
                 }
@@ -181,7 +287,6 @@ public final class PageChangeObserver {
         mainHandler.removeCallbacks(settleTask);
         mainHandler.postDelayed(notifyTask, delay);
         if (scheduleSettle) {
-            // Re-emit once after typical Dialog/Fragment transition animation completes
             mainHandler.postDelayed(settleTask, delay + ANIMATION_SETTLE_MS);
         }
     }
@@ -194,7 +299,6 @@ public final class PageChangeObserver {
         for (View root : roots) {
             h = hashVisibleViewTree(root, h, 0, budget);
         }
-        // Include active Fragments across live Activities so Fragment swaps always trigger refresh
         Map<View, Activity> activities = WindowCollector.buildDecorToActivityMap();
         h = ViewInspector.mix(h, activities.size());
         for (Activity act : activities.values()) {
@@ -214,7 +318,6 @@ public final class PageChangeObserver {
         int vis = v.getVisibility();
         h = ViewInspector.mix(h, System.identityHashCode(v));
         h = ViewInspector.mix(h, vis);
-        // Skip GONE/INVISIBLE subtrees (e.g., off-screen tabs) while still noticing visibility flips
         if (vis != View.VISIBLE) {
             return h;
         }

@@ -1,14 +1,20 @@
 pub mod network;
 
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
 pub use network::{CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, format_byte_size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
 pub const FRAME_JSON: u8 = 1;
 pub const FRAME_PNG: u8 = 2;
+pub const FRAME_JSON_ZLIB: u8 = 3;
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const INITIAL_FRAME_CAP: usize = 64 * 1024;
+const COMPRESS_THRESHOLD: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Rect {
@@ -109,6 +115,10 @@ pub struct UiNode {
     pub compose_source: Option<String>,
     #[serde(default)]
     pub text_preview: Option<String>,
+    #[serde(default)]
+    pub content_desc: Option<String>,
+    #[serde(default)]
+    pub transparent_bg: bool,
     pub bounds: Rect,
     pub visible: bool,
     #[serde(default)]
@@ -143,10 +153,11 @@ impl UiNode {
                     && root_area > 0
                     && child_area * 10 >= root_area * 9
                     && child.text_preview.is_none()
-                    && child.properties.iter().any(|p| {
-                        p.key == "bg_color"
-                            && matches!(&p.value, PropertyValue::Color(c) if c.eq_ignore_ascii_case("#00000000") || c.starts_with("#00"))
-                    });
+                    && (child.transparent_bg
+                        || child.properties.iter().any(|p| {
+                            p.key == "bg_color"
+                                && matches!(&p.value, PropertyValue::Color(c) if c.eq_ignore_ascii_case("#00000000") || c.starts_with("#00"))
+                        }));
                 let is_empty_overlay_container = hit_id == child.node_id
                     && (!child.children.is_empty() || is_transparent_full_leaf);
                 if !is_empty_overlay_container {
@@ -309,6 +320,129 @@ impl Snapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+struct NodeIndexEntry {
+    window_idx: usize,
+    parent_id: Option<u64>,
+    bounds: Rect,
+    child_path: Vec<usize>,
+}
+
+/// Precomputed per-snapshot index turning repeated O(N) tree walks into O(1) metadata lookups
+/// and O(depth) direct node access.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotIndex {
+    entries: HashMap<u64, NodeIndexEntry>,
+}
+
+impl SnapshotIndex {
+    pub fn build(snap: &Snapshot) -> Self {
+        let mut entries = HashMap::new();
+        let mut path = Vec::new();
+        for (window_idx, win) in snap.windows.iter().enumerate() {
+            path.clear();
+            Self::index_node(&win.root, window_idx, None, &mut path, &mut entries);
+        }
+        Self { entries }
+    }
+
+    fn index_node(
+        node: &UiNode,
+        window_idx: usize,
+        parent_id: Option<u64>,
+        path: &mut Vec<usize>,
+        entries: &mut HashMap<u64, NodeIndexEntry>,
+    ) {
+        entries.insert(
+            node.node_id,
+            NodeIndexEntry {
+                window_idx,
+                parent_id,
+                bounds: node.bounds,
+                child_path: path.clone(),
+            },
+        );
+        for (i, child) in node.children.iter().enumerate() {
+            path.push(i);
+            Self::index_node(child, window_idx, Some(node.node_id), path, entries);
+            path.pop();
+        }
+    }
+
+    pub fn get_node<'a>(&self, snap: &'a Snapshot, id: u64) -> Option<&'a UiNode> {
+        let entry = self.entries.get(&id)?;
+        let mut cur = &snap.windows.get(entry.window_idx)?.root;
+        for &idx in &entry.child_path {
+            cur = cur.children.get(idx)?;
+        }
+        Some(cur)
+    }
+
+    pub fn get_node_mut<'a>(&self, snap: &'a mut Snapshot, id: u64) -> Option<&'a mut UiNode> {
+        let entry = self.entries.get(&id)?;
+        let mut cur = &mut snap.windows.get_mut(entry.window_idx)?.root;
+        for &idx in &entry.child_path {
+            cur = cur.children.get_mut(idx)?;
+        }
+        Some(cur)
+    }
+
+    pub fn merge_node_properties(
+        &self,
+        snap: &mut Snapshot,
+        node_id: u64,
+        properties: Vec<PropertyItem>,
+    ) -> bool {
+        if let Some(node) = self.get_node_mut(snap, node_id) {
+            node.properties = properties;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn parent_id(&self, id: u64) -> Option<u64> {
+        self.entries.get(&id)?.parent_id
+    }
+
+    pub fn bounds(&self, id: u64) -> Option<Rect> {
+        Some(self.entries.get(&id)?.bounds)
+    }
+
+    pub fn window_idx(&self, id: u64) -> Option<usize> {
+        Some(self.entries.get(&id)?.window_idx)
+    }
+
+    pub fn ancestor_ids(&self, id: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut cur = self.parent_id(id);
+        while let Some(pid) = cur {
+            out.push(pid);
+            cur = self.parent_id(pid);
+        }
+        out
+    }
+
+    /// Returns `(enclosing_window, [target, parent, ..., root])` in O(depth).
+    pub fn node_path_with_window<'a>(
+        &self,
+        snap: &'a Snapshot,
+        id: u64,
+    ) -> Option<(&'a WindowNode, Vec<&'a UiNode>)> {
+        let entry = self.entries.get(&id)?;
+        let win = snap.windows.get(entry.window_idx)?;
+        let mut chain = Vec::with_capacity(entry.child_path.len() + 1);
+        let mut cur = &win.root;
+        chain.push(cur);
+        for &idx in &entry.child_path {
+            cur = cur.children.get(idx)?;
+            chain.push(cur);
+        }
+        chain.reverse();
+        Some((win, chain))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd")]
 pub enum AgentRequest {
@@ -316,6 +450,13 @@ pub enum AgentRequest {
     GetSnapshot {
         #[serde(default = "default_true")]
         include_screenshot: bool,
+        #[serde(default)]
+        include_properties: bool,
+        #[serde(default)]
+        property_node_id: Option<u64>,
+    },
+    GetNodeProperties {
+        node_id: u64,
     },
     SetProperty {
         node_id: u64,
@@ -347,6 +488,13 @@ pub enum AgentMessage {
     Snapshot {
         snapshot: Snapshot,
         has_screenshot_frame: bool,
+    },
+    NodeProperties {
+        node_id: u64,
+        #[serde(default)]
+        properties: Vec<PropertyItem>,
+        #[serde(default)]
+        found: bool,
     },
     PropertyUpdated {
         ok: bool,
@@ -415,21 +563,57 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
     Ok((kind, payload))
 }
 
+pub fn decode_json_payload<T: DeserializeOwned>(kind: u8, payload: &[u8]) -> io::Result<T> {
+    match kind {
+        FRAME_JSON => serde_json::from_slice(payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        FRAME_JSON_ZLIB => {
+            let mut decoder = ZlibDecoder::new(payload).take((MAX_FRAME_LEN + 1) as u64);
+            let mut inflated = Vec::with_capacity((payload.len() * 4).min(INITIAL_FRAME_CAP));
+            decoder.read_to_end(&mut inflated)?;
+            if inflated.len() > MAX_FRAME_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed JSON frame exceeds 64MB limit",
+                ));
+            }
+            serde_json::from_slice(&inflated)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Expected JSON frame ({FRAME_JSON}/{FRAME_JSON_ZLIB}), got {other}"),
+        )),
+    }
+}
+
 pub fn write_json_frame<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let bytes =
         serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_frame(writer, FRAME_JSON, &bytes)
 }
 
+pub fn write_compressed_json_frame<W: Write, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> io::Result<()> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if bytes.len() >= COMPRESS_THRESHOLD {
+        let mut encoder =
+            ZlibEncoder::new(Vec::with_capacity(bytes.len() / 4), Compression::fast());
+        encoder.write_all(&bytes)?;
+        let compressed = encoder.finish()?;
+        if compressed.len() < bytes.len() {
+            return write_frame(writer, FRAME_JSON_ZLIB, &compressed);
+        }
+    }
+    write_frame(writer, FRAME_JSON, &bytes)
+}
+
 pub fn read_json_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
     let (kind, payload) = read_frame(reader)?;
-    if kind != FRAME_JSON {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Expected JSON frame ({FRAME_JSON}), got {kind}"),
-        ));
-    }
-    serde_json::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    decode_json_payload(kind, &payload)
 }
 
 #[cfg(test)]
@@ -448,6 +632,8 @@ mod tests {
             fragment_name: None,
             compose_source: None,
             text_preview: Some("Hello".into()),
+            content_desc: None,
+            transparent_bg: false,
             bounds,
             visible: true,
             properties: vec![PropertyItem {
@@ -678,5 +864,171 @@ mod tests {
         write_json_frame(&mut buf, &req).unwrap();
         let decoded: AgentRequest = read_json_frame(&mut Cursor::new(buf)).unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn compressed_json_roundtrip_skeleton_transparency_and_snapshot_index() {
+        // 1. transparent_bg flag penetrates overlay even with empty properties
+        let btn = sample_node(
+            10,
+            Rect {
+                left: 100,
+                top: 100,
+                right: 300,
+                bottom: 200,
+            },
+            vec![],
+        );
+        let mut glass_leaf = sample_node(
+            99,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![],
+        );
+        glass_leaf.text_preview = None;
+        glass_leaf.properties.clear();
+        glass_leaf.transparent_bg = true;
+        let root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            vec![btn, glass_leaf],
+        );
+        assert_eq!(root.hit_test(150, 150), Some(10));
+
+        // 2. GetNodeProperties / NodeProperties roundtrip
+        let req = AgentRequest::GetNodeProperties { node_id: 42 };
+        let mut buf = Vec::new();
+        write_json_frame(&mut buf, &req).unwrap();
+        let decoded_req: AgentRequest = read_json_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded_req, req);
+
+        // 3. Build 1,500-node tree: verify SnapshotIndex parity + >50x compression ratio vs full JSON
+        let mut children = Vec::with_capacity(1499);
+        let mut full_children = Vec::with_capacity(1499);
+        for id in 2..=1500u64 {
+            let mut n = sample_node(
+                id,
+                Rect {
+                    left: 0,
+                    top: (id as i32) * 2,
+                    right: 1080,
+                    bottom: (id as i32) * 2 + 40,
+                },
+                vec![],
+            );
+            n.properties = (0..20)
+                .map(|p| PropertyItem {
+                    key: format!("prop_{p}"),
+                    label: format!("Property {p}"),
+                    group: PropertyGroup::Layout,
+                    value: PropertyValue::Int(p),
+                    editable: true,
+                    readonly_reason: None,
+                })
+                .collect();
+            full_children.push(n.clone());
+            n.properties.clear();
+            children.push(n);
+        }
+        let full_root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 4000,
+            },
+            full_children,
+        );
+        let skel_root = sample_node(
+            1,
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 4000,
+            },
+            children,
+        );
+        let full_snap = Snapshot {
+            package_name: "com.demo.perf".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            dirty_node_ids: vec![],
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "MainActivity".into(),
+                bounds: full_root.bounds,
+                root: full_root,
+            }],
+        };
+        let mut skel_snap = Snapshot {
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "MainActivity".into(),
+                bounds: skel_root.bounds,
+                root: skel_root,
+            }],
+            ..full_snap.clone()
+        };
+
+        let full_raw_len = serde_json::to_vec(&full_snap).unwrap().len();
+        let msg = AgentMessage::Snapshot {
+            snapshot: skel_snap.clone(),
+            has_screenshot_frame: true,
+        };
+        let mut zbuf = Vec::new();
+        write_compressed_json_frame(&mut zbuf, &msg).unwrap();
+        assert_eq!(zbuf[0], FRAME_JSON_ZLIB);
+        let ratio = full_raw_len as f64 / zbuf.len() as f64;
+        assert!(
+            ratio > 50.0,
+            "expected >50x skeleton+zlib reduction, got {ratio:.1}x ({full_raw_len} -> {})",
+            zbuf.len()
+        );
+        let decoded_msg: AgentMessage = read_json_frame(&mut Cursor::new(zbuf)).unwrap();
+        assert!(matches!(decoded_msg, AgentMessage::Snapshot { .. }));
+
+        // SnapshotIndex parity and merge_node_properties
+        let idx = SnapshotIndex::build(&skel_snap);
+        assert_eq!(
+            idx.get_node(&skel_snap, 777).map(|n| n.node_id),
+            skel_snap.find_node(777).map(|n| n.node_id)
+        );
+        assert_eq!(idx.ancestor_ids(777), skel_snap.ancestor_ids(777));
+        assert_eq!(
+            idx.node_path_with_window(&skel_snap, 777)
+                .map(|(w, c)| (w.window_id, c.iter().map(|n| n.node_id).collect::<Vec<_>>())),
+            skel_snap
+                .node_path_with_window(777)
+                .map(|(w, c)| (w.window_id, c.iter().map(|n| n.node_id).collect::<Vec<_>>()))
+        );
+        assert!(idx.merge_node_properties(
+            &mut skel_snap,
+            777,
+            vec![PropertyItem {
+                key: "alpha".into(),
+                label: "Alpha".into(),
+                group: PropertyGroup::Appearance,
+                value: PropertyValue::Float(0.5),
+                editable: true,
+                readonly_reason: None,
+            }],
+        ));
+        assert_eq!(idx.get_node(&skel_snap, 777).unwrap().properties.len(), 1);
     }
 }
