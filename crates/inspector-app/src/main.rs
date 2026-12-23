@@ -3,12 +3,13 @@ mod views;
 
 use gpui::{
     App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
 };
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::Root;
 use inspector_adb::InspectorSession;
 use state::InspectorApp;
 use std::sync::Arc;
+use views::theme::{GlassThemeMode, apply_gpui_theme};
 
 actions!(inspector_app, [Quit]);
 
@@ -33,8 +34,14 @@ fn open_main_window(cx: &mut App) {
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         titlebar: Some(TitlebarOptions {
             title: Some("Android UI Inspector".into()),
-            ..Default::default()
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(14.0), px(15.0))),
         }),
+        window_background: if cfg!(target_os = "macos") {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         focus: true,
         show: true,
         ..Default::default()
@@ -90,7 +97,7 @@ fn main() {
         })
         .detach();
         gpui_component::init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        apply_gpui_theme(GlassThemeMode::Dark, cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

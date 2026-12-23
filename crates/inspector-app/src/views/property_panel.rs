@@ -1,9 +1,10 @@
 use crate::state::InspectorApp;
 use crate::state::properties::is_pixel_dimension_key;
-use crate::views::{panel_frame, spacing_grid};
+use crate::views::theme::{GlassBtnKind, glass_segment_track, glass_subcard};
+use crate::views::{action_btn, panel_frame, spacing_grid};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
 use gpui_component::input::Input;
 use inspector_protocol::{PropertyGroup, PropertyItem, PropertyValue};
@@ -14,11 +15,13 @@ pub fn render(
     _window: &mut Window,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
+    let p = app.palette();
     let Some(node) = app.selected_node() else {
-        return panel_frame().size_full().child(
+        return panel_frame(p).size_full().child(
             div()
+                .p_3()
                 .text_xs()
-                .text_color(rgb(0x64748b))
+                .text_color(p.text_tertiary)
                 .child("在左侧手机画面或控件树中选择任意控件，查看并热改其属性。"),
         );
     };
@@ -72,8 +75,8 @@ pub fn render(
             .truncate()
             .cursor_pointer()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0xe2e8f0))
-            .hover(|s| s.text_color(rgb(0x38bdf8)))
+            .text_color(p.text_primary)
+            .hover(move |s| s.text_color(p.accent_text))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.copy_to_clipboard(&copy_id, "控件 ID", cx);
             }))
@@ -83,7 +86,7 @@ pub fn render(
         div()
             .min_w_0()
             .truncate()
-            .text_color(rgb(0x64748b))
+            .text_color(p.text_tertiary)
             .child(id_display)
             .into_any_element()
     };
@@ -105,49 +108,27 @@ pub fn render(
     let on_click_listener_cls = node
         .properties
         .iter()
-        .find(|p| p.key == "on_click_listener")
-        .map(|p| p.value.display_text());
+        .find(|prop| prop.key == "on_click_listener")
+        .map(|prop| prop.value.display_text());
 
-    let reset_node_btn = {
-        let base = div()
-            .id("btn-reset-node")
-            .role(Role::Button)
-            .accessibility_id("btn-reset-node")
-            .aria_label("还原节点")
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .bg(if is_node_dirty {
-                rgb(0x9a3412)
-            } else {
-                rgb(0x1e293b)
-            })
-            .text_color(if is_node_dirty {
-                rgb(0xffffff)
-            } else {
-                rgb(0x64748b)
-            });
+    let reset_node_btn = action_btn(
+        p,
+        "btn-reset-node",
+        "还原节点",
         if is_node_dirty {
-            base.hover(|s| s.bg(rgb(0xc2410c)))
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.reset_selected_node(window, cx);
-                }))
-                .child("还原节点")
+            GlassBtnKind::TintAmber
         } else {
-            base.child("还原节点")
-        }
-    };
+            GlassBtnKind::Secondary
+        },
+        is_node_dirty,
+        cx.listener(|this, _, window, cx| {
+            this.reset_selected_node(window, cx);
+        }),
+    );
 
-    let identity_card = div()
+    let identity_card = glass_subcard(p)
         .p_2p5()
-        .rounded_md()
-        .bg(rgb(0x0f172a))
-        .border_1()
-        .border_color(rgb(0x1e293b))
-        .flex()
-        .flex_col()
-        .gap_1p5()
+        .gap_1()
         .text_xs()
         .children(owner_page.map(|(page_kind, page_fqcn)| {
             let short_page = page_fqcn
@@ -165,7 +146,7 @@ pub fn render(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(p.text_secondary)
                         .child(format!("所属 {page_kind}")),
                 )
                 .child(if has_source {
@@ -174,8 +155,8 @@ pub fn render(
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .text_color(rgb(0x38bdf8))
-                        .hover(|s| s.text_color(rgb(0x7dd3fc)))
+                        .text_color(p.accent_text)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .font_weight(FontWeight::SEMIBOLD)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump_to_fqcn(&jump_fqcn, &jump_kind, window, cx);
@@ -186,7 +167,7 @@ pub fn render(
                         .id("btn-jump-owner-page")
                         .min_w_0()
                         .truncate()
-                        .text_color(rgb(0x64748b))
+                        .text_color(p.text_tertiary)
                         .child(short_page)
                 })
         }))
@@ -199,7 +180,7 @@ pub fn render(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(p.text_secondary)
                         .child("控件 ID"),
                 )
                 .child(id_value_el),
@@ -213,7 +194,7 @@ pub fn render(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(p.text_secondary)
                         .child("尺寸 / 坐标"),
                 )
                 .child(
@@ -225,7 +206,8 @@ pub fn render(
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(0x38bdf8)))
+                        .text_color(p.text_primary)
+                        .hover(move |s| s.text_color(p.accent_text))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy_to_clipboard(&bounds_copy, "尺寸坐标", cx);
                         }))
@@ -237,9 +219,9 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .pt_1()
+                .pt_1p5()
                 .border_t_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(p.divider)
                 .child(
                     div()
                         .id("copy-node-class")
@@ -249,8 +231,8 @@ pub fn render(
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .text_color(rgb(0x38bdf8))
-                        .hover(|s| s.text_color(rgb(0x7dd3fc)))
+                        .text_color(p.accent_text)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy_to_clipboard(&class_name_copy, "类名", cx);
                         }))
@@ -266,8 +248,8 @@ pub fn render(
                         .min_w_0()
                         .truncate()
                         .cursor_pointer()
-                        .text_color(rgb(0x94a3b8))
-                        .hover(|s| s.text_color(rgb(0xe2e8f0)))
+                        .text_color(p.text_secondary)
+                        .hover(move |s| s.text_color(p.text_primary))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.copy_to_clipboard(&hint_copy, "源码线索", cx);
                         }))
@@ -282,8 +264,8 @@ pub fn render(
                             .min_w_0()
                             .truncate()
                             .cursor_pointer()
-                            .text_color(rgb(0x34d399))
-                            .hover(|s| s.text_color(rgb(0x6ee7b7)))
+                            .text_color(p.green_text)
+                            .hover(move |s| s.text_color(p.text_primary))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.jump_to_fqcn(&cls_jump, "OnClick", window, cx);
                             }))
@@ -293,91 +275,62 @@ pub fn render(
                             .id("btn-jump-onclick")
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(0x64748b))
+                            .text_color(p.text_tertiary)
                             .child(format!("OnClick: {short_cls}"))
                     }
                 }))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_1p5()
-                        .pt_0p5()
-                        .child({
-                            let base = div()
-                                .id("btn-jump-code")
-                                .role(Role::Button)
-                                .accessibility_id("btn-jump-code")
-                                .aria_label(if has_source {
+                        .pt_1()
+                        .child(
+                            action_btn(
+                                p,
+                                "btn-jump-code",
+                                if has_source {
+                                    "跳转源码 ↗"
+                                } else {
                                     "跳转源码"
-                                } else {
-                                    "未关联源码，无法跳转"
-                                })
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(if has_source {
-                                    rgb(0x2563eb)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .text_color(if has_source {
-                                    rgb(0xffffff)
-                                } else {
-                                    rgb(0x64748b)
-                                });
-                            if has_source {
-                                base.hover(|s| s.bg(rgb(0x3b82f6)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.jump_to_code(window, cx);
-                                    }))
-                                    .child("跳转源码 ↗")
+                                },
+                                GlassBtnKind::Primary,
+                                has_source,
+                                cx.listener(|this, _, window, cx| {
+                                    this.jump_to_code(window, cx);
+                                }),
+                            )
+                            .aria_label(if has_source {
+                                "跳转源码"
                             } else {
-                                base.child("跳转源码")
-                            }
-                        })
-                        .child({
-                            let base = div()
-                                .id("btn-jump-class")
-                                .role(Role::Button)
-                                .accessibility_id("btn-jump-class")
-                                .aria_label(if has_source {
-                                    jump_class_label
-                                } else {
-                                    "未关联源码，无法跳转"
-                                })
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(if has_source {
-                                    rgb(0x4338ca)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .text_color(if has_source {
-                                    rgb(0xffffff)
-                                } else {
-                                    rgb(0x64748b)
-                                });
-                            if has_source {
-                                base.hover(|s| s.bg(rgb(0x4f46e5)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.jump_to_class_definition(window, cx);
-                                    }))
-                                    .child(jump_class_label)
+                                "未关联源码，无法跳转"
+                            }),
+                        )
+                        .child(
+                            action_btn(
+                                p,
+                                "btn-jump-class",
+                                jump_class_label,
+                                GlassBtnKind::TintBlue,
+                                has_source,
+                                cx.listener(|this, _, window, cx| {
+                                    this.jump_to_class_definition(window, cx);
+                                }),
+                            )
+                            .aria_label(if has_source {
+                                jump_class_label
                             } else {
-                                base.child(jump_class_label)
-                            }
-                        })
+                                "未关联源码，无法跳转"
+                            }),
+                        )
                         .child(reset_node_btn),
                 )
                 .children((!has_source).then(|| {
                     div()
                         .id("hint-no-source-jump")
                         .text_xs()
-                        .text_color(rgb(0x64748b))
+                        .text_color(p.text_tertiary)
                         .child("未关联源码，无法跳转代码（可在顶栏「源码 ▾」中按需关联）")
                 })),
         );
@@ -398,11 +351,13 @@ pub fn render(
         let items: Vec<&PropertyItem> = node
             .properties
             .iter()
-            .filter(|p| {
-                p.group == grp
-                    // res_id, class_name & on_click_listener are already prominently displayed in identity_card
+            .filter(|prop| {
+                prop.group == grp
                     && !(grp == PropertyGroup::Identity
-                        && matches!(p.key.as_str(), "res_id" | "class_name" | "on_click_listener"))
+                        && matches!(
+                            prop.key.as_str(),
+                            "res_id" | "class_name" | "on_click_listener"
+                        ))
             })
             .collect();
         if items.is_empty() {
@@ -412,29 +367,20 @@ pub fn render(
             let paddings: Vec<&PropertyItem> = items
                 .iter()
                 .copied()
-                .filter(|p| p.key.starts_with("padding_") && p.editable)
+                .filter(|prop| prop.key.starts_with("padding_") && prop.editable)
                 .collect();
             let margins: Vec<&PropertyItem> = items
                 .iter()
                 .copied()
-                .filter(|p| p.key.starts_with("margin_") && p.editable)
+                .filter(|prop| prop.key.starts_with("margin_") && prop.editable)
                 .collect();
-            let mut block = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0x0f172a))
-                .border_1()
-                .border_color(rgb(0x1e293b))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x94a3b8))
-                        .child(title),
-                );
+            let mut block = glass_subcard(p).gap_2().child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child(title),
+            );
             if !paddings.is_empty() {
                 block = block.child(spacing_grid::render_compact_spacing_grid(
                     app,
@@ -463,20 +409,13 @@ pub fn render(
             rows.push(render_property_row(app, node.node_id, item, density, cx));
         }
         group_blocks.push(
-            div()
-                .flex()
-                .flex_col()
+            glass_subcard(p)
                 .gap_1p5()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0x0f172a))
-                .border_1()
-                .border_color(rgb(0x1e293b))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(p.text_secondary)
                         .child(title),
                 )
                 .children(rows),
@@ -484,13 +423,13 @@ pub fn render(
     }
 
     let diff_count = app.edit_diffs.len();
-    panel_frame()
+    panel_frame(p)
         .size_full()
         .child(
             div()
-                .pb_1()
+                .pb_1p5()
                 .border_b_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(p.divider)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -499,6 +438,7 @@ pub fn render(
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
                         .child(if read_only_snap {
                             "属性检视（只读模式）"
                         } else {
@@ -513,11 +453,15 @@ pub fn render(
                         .children((diff_count > 0).then(|| {
                             div()
                                 .id("btn-toggle-diff")
-                                .px_1p5()
+                                .px_2p5()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x9a3412))
-                                .text_color(rgb(0xffffff))
+                                .rounded_full()
+                                .bg(p.amber_soft_bg)
+                                .border_1()
+                                .border_color(p.amber_soft_border)
+                                .text_color(p.amber_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .hover(move |s| s.bg(p.amber_soft_border))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_diff_drawer = !this.show_diff_drawer;
@@ -535,15 +479,16 @@ pub fn render(
                                 } else {
                                     "当前单位 px"
                                 })
-                                .px_1p5()
+                                .px_2p5()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
+                                .rounded_full()
+                                .bg(p.segment_track_bg)
                                 .border_1()
-                                .border_color(rgb(0x334155))
-                                .hover(|s| s.border_color(rgb(0x38bdf8)))
+                                .border_color(p.border_hairline)
+                                .hover(move |s| s.border_color(p.border_accent))
                                 .cursor_pointer()
-                                .text_color(rgb(0x7dd3fc))
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::MEDIUM)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_dp_unit(window, cx);
                                 }))
@@ -564,7 +509,7 @@ pub fn render(
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_1p5()
                 .children(group_blocks),
         )
 }
@@ -576,6 +521,7 @@ fn render_property_row(
     density: f32,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement + use<> {
+    let p = app.palette();
     let is_transparent_color = matches!(&item.value, PropertyValue::Color(hex) if parse_rgba_u32(hex).is_some_and(|c| c & 0xFF == 0));
     let color_preview = if let PropertyValue::Color(hex) = &item.value {
         parse_rgba_u32(hex).map(|c| {
@@ -583,20 +529,19 @@ fn render_property_row(
                 .w(px(18.0))
                 .h(px(18.0))
                 .flex_shrink_0()
-                .rounded_sm()
+                .rounded_full()
                 .border_1()
                 .border_color(if is_transparent_color {
-                    rgb(0xef4444)
+                    p.red_soft_border
                 } else {
-                    rgb(0x64748b)
+                    p.border_strong
                 })
-                .bg(gpui::rgba(c))
+                .bg(rgba(c))
                 .flex()
                 .items_center()
                 .justify_center()
                 .children(
-                    is_transparent_color
-                        .then(|| div().text_xs().text_color(rgb(0xef4444)).child("∅")),
+                    is_transparent_color.then(|| div().text_xs().text_color(p.red_text).child("∅")),
                 )
         })
     } else {
@@ -605,7 +550,6 @@ fn render_property_row(
 
     let is_prop_dirty = app.edit_diffs.contains_key(&(node_id, item.key.clone()));
 
-    // Show complementary unit hint next to pixel-based Layout/Spacing properties
     let dp_hint = if is_pixel_dimension_key(&item.key) {
         if let PropertyValue::Int(px_val) = item.value {
             if app.use_dp_unit {
@@ -632,15 +576,15 @@ fn render_property_row(
                 .h(px(6.0))
                 .flex_shrink_0()
                 .rounded_full()
-                .bg(rgb(0xf59e0b))
+                .bg(p.amber)
         }))
         .child(
             div()
                 .truncate()
                 .text_color(if item.editable {
-                    rgb(0xcbd5e1)
+                    p.text_primary
                 } else {
-                    rgb(0x94a3b8)
+                    p.text_secondary
                 })
                 .child(if app.use_dp_unit && is_pixel_dimension_key(&item.key) {
                     format!("{} (dp)", item.label.trim_end_matches(" (px)"))
@@ -648,7 +592,7 @@ fn render_property_row(
                     item.label.clone()
                 }),
         )
-        .children(dp_hint.map(|dp| div().flex_shrink_0().text_color(rgb(0x64748b)).child(dp)));
+        .children(dp_hint.map(|dp| div().flex_shrink_0().text_color(p.text_tertiary).child(dp)));
 
     if !item.editable {
         let display_val = if is_pixel_dimension_key(&item.key) {
@@ -684,16 +628,17 @@ fn render_property_row(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(rgb(0x64748b))
+                                    .text_color(p.text_secondary)
                                     .child(display_val),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x1e293b))
-                                    .text_color(rgb(0x64748b))
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(p.segment_track_bg)
+                                    .text_color(p.text_tertiary)
                                     .child("只读"),
                             ),
                     ),
@@ -701,7 +646,7 @@ fn render_property_row(
             .children(
                 item.readonly_reason
                     .clone()
-                    .map(|reason| div().text_color(rgb(0x64748b)).child(reason)),
+                    .map(|reason| div().text_color(p.text_tertiary).child(reason)),
             );
     }
 
@@ -722,41 +667,53 @@ fn render_property_row(
             .text_xs()
             .child(label_el)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(options.into_iter().map(|(val, text)| {
-                        let active = cur.eq_ignore_ascii_case(val);
-                        let val_owned = val.to_string();
-                        let k = key_owned.clone();
-                        div()
-                            .id(SharedString::from(format!("lp-opt-{key_owned}-{val}")))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(if active { rgb(0x1d4ed8) } else { rgb(0x1e293b) })
-                            .border_1()
-                            .border_color(if active { rgb(0x60a5fa) } else { rgb(0x334155) })
-                            .hover(|s| s.border_color(rgb(0x38bdf8)))
-                            .cursor_pointer()
-                            .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_property_edit(
-                                    node_id,
-                                    k.clone(),
-                                    PropertyValue::String(val_owned.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(text)
-                    })),
+                glass_segment_track(p).children(options.into_iter().map(|(val, text)| {
+                    let active = cur.eq_ignore_ascii_case(val);
+                    let val_owned = val.to_string();
+                    let k = key_owned.clone();
+                    div()
+                        .id(SharedString::from(format!("lp-opt-{key_owned}-{val}")))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(if active {
+                            p.accent_soft_bg
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            p.accent_soft_border
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.text_color(p.text_primary))
+                        .cursor_pointer()
+                        .text_color(if active {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_property_edit(
+                                node_id,
+                                k.clone(),
+                                PropertyValue::String(val_owned.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(text)
+                })),
             );
     }
 
-    // Ergonomic segmented control for View visibility (V | I | G) instead of typing uppercase strings
+    // Ergonomic segmented control for View visibility
     if item.key == "visibility" {
         let cur = item.value.display_text();
         let options = [
@@ -772,40 +729,52 @@ fn render_property_row(
             .text_xs()
             .child(label_el)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(options.into_iter().map(|(val, text)| {
-                        let active = cur.eq_ignore_ascii_case(val);
-                        let val_owned = val.to_string();
-                        div()
-                            .id(SharedString::from(format!("vis-opt-{val}")))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(if active { rgb(0x0f766e) } else { rgb(0x1e293b) })
-                            .border_1()
-                            .border_color(if active { rgb(0x14b8a6) } else { rgb(0x334155) })
-                            .hover(|s| s.border_color(rgb(0x38bdf8)))
-                            .cursor_pointer()
-                            .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.apply_property_edit(
-                                    node_id,
-                                    "visibility".into(),
-                                    PropertyValue::String(val_owned.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(text)
-                    })),
+                glass_segment_track(p).children(options.into_iter().map(|(val, text)| {
+                    let active = cur.eq_ignore_ascii_case(val);
+                    let val_owned = val.to_string();
+                    div()
+                        .id(SharedString::from(format!("vis-opt-{val}")))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(if active {
+                            p.green_soft_bg
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            p.green_soft_border
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .hover(move |s| s.text_color(p.text_primary))
+                        .cursor_pointer()
+                        .text_color(if active {
+                            p.green_text
+                        } else {
+                            p.text_secondary
+                        })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_property_edit(
+                                node_id,
+                                "visibility".into(),
+                                PropertyValue::String(val_owned.clone()),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(text)
+                })),
             );
     }
 
-    // One-click toggle for Bool properties
+    // One-click pill toggle for Bool properties
     if let PropertyValue::Bool(cur_bool) = item.value {
         let key_owned = item.key.clone();
         let toggle_id = SharedString::from(format!("bool-toggle-{}", item.key));
@@ -828,21 +797,26 @@ fn render_property_row(
                     ))
                     .px_3()
                     .py_0p5()
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(if cur_bool {
-                        rgb(0x0f766e)
+                        p.green_soft_bg
                     } else {
-                        rgb(0x1e293b)
+                        p.segment_track_bg
                     })
                     .border_1()
                     .border_color(if cur_bool {
-                        rgb(0x14b8a6)
+                        p.green_soft_border
                     } else {
-                        rgb(0x334155)
+                        p.border_hairline
                     })
-                    .hover(|s| s.border_color(rgb(0x38bdf8)))
+                    .hover(move |s| s.border_color(p.border_accent))
                     .cursor_pointer()
-                    .text_color(rgb(0xffffff))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if cur_bool {
+                        p.green_text
+                    } else {
+                        p.text_secondary
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_property_edit(
                             node_id,
@@ -876,9 +850,9 @@ fn render_property_row(
             let cur_text = entry.input.read(cx).value().trim().to_string();
             let dirty = cur_text != entry.snapshot_text.trim();
             let input_w = if is_numeric { px(110.0) } else { px(142.0) };
-            let mut wrap = div().w(input_w).rounded_sm();
+            let mut wrap = div().w(input_w).rounded(px(9.0));
             if is_invalid {
-                wrap = wrap.border_1().border_color(rgb(0xef4444));
+                wrap = wrap.border_1().border_color(p.red);
             }
             (dirty, Some(wrap.child(Input::new(&entry.input))))
         }
@@ -889,7 +863,7 @@ fn render_property_row(
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .flex()
@@ -914,17 +888,22 @@ fn render_property_row(
                                 .aria_label(format!("减少 {key}"))
                                 .w(px(22.0))
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
+                                .rounded_full()
+                                .bg(p.pill_bg())
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| {
+                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .text_color(p.text_primary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_dec, -step, window, cx);
                                 }))
-                                .child("-")
+                                .child("−")
                         }))
                         .children(editor_widget)
                         .children(is_numeric.then(|| {
@@ -936,13 +915,18 @@ fn render_property_row(
                                 .aria_label(format!("增加 {key}"))
                                 .w(px(22.0))
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
+                                .rounded_full()
+                                .bg(p.pill_bg())
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| {
+                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .text_color(p.text_primary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_inc, step, window, cx);
                                 }))
@@ -955,29 +939,41 @@ fn render_property_row(
                                 .role(Role::Button)
                                 .accessibility_id(apply_id)
                                 .aria_label(format!("应用 {key}"))
-                                .w(px(36.0))
+                                .px_2()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .bg(if is_dirty {
-                                    rgb(0x0f766e)
+                                    gpui::Background::from(p.green_soft_bg)
                                 } else {
-                                    rgb(0x1e293b)
+                                    p.pill_bg()
                                 })
-                                .hover(|s| {
+                                .border_1()
+                                .border_color(if is_dirty {
+                                    p.green_soft_border
+                                } else {
+                                    p.border_hairline
+                                })
+                                .hover(move |s| {
                                     s.bg(if is_dirty {
-                                        rgb(0x0d9488)
+                                        gpui::Background::from(p.green_soft_border)
                                     } else {
-                                        rgb(0x334155)
+                                        p.pill_hover_bg()
                                     })
+                                    .border_color(p.border_accent)
                                 })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_color(if is_dirty {
-                                    rgb(0xffffff)
+                                    p.green_text
                                 } else {
-                                    rgb(0x475569)
+                                    p.text_tertiary
+                                })
+                                .font_weight(if is_dirty {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.commit_property_editor(&key_apply, window, cx);
@@ -990,12 +986,17 @@ fn render_property_row(
             div()
                 .flex()
                 .justify_end()
-                .child(spacing_grid::render_color_presets(node_id, key.clone(), cx))
+                .child(spacing_grid::render_color_presets(
+                    app,
+                    node_id,
+                    key.clone(),
+                    cx,
+                ))
         }))
         .children(is_invalid.then(|| {
             div()
                 .text_xs()
-                .text_color(rgb(0xf87171))
+                .text_color(p.red_text)
                 .child("格式无效，请检查后按回车提交")
         }))
 }

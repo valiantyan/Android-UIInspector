@@ -4,10 +4,11 @@ mod session;
 mod source;
 
 use crate::views;
+use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px, rgb,
+    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -138,6 +139,7 @@ pub struct InspectorApp {
     pub picked_color_hex: Option<String>,
     pub auto_refresh: bool,
     pub use_dp_unit: bool,
+    pub glass_theme: GlassThemeMode,
     pub dirty_edits: bool,
     pub dirty_nodes: HashSet<u64>,
     pub edit_diffs: HashMap<(u64, String), EditDiffRecord>,
@@ -192,6 +194,18 @@ impl InspectorApp {
         self.show_process_switcher = false;
         self.show_source_menu = false;
         self.show_ide_menu = false;
+    }
+
+    pub fn palette(&self) -> GlassPalette {
+        self.glass_theme.palette()
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.glass_theme = self.glass_theme.toggled();
+        self.source_config.theme_mode = Some(self.glass_theme.as_config_str().to_string());
+        apply_gpui_theme(self.glass_theme, cx);
+        self.save_source_config(cx);
+        cx.notify();
     }
 
     pub fn toggle_dp_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -457,6 +471,11 @@ impl InspectorApp {
         });
 
         let root_focus_handle = cx.focus_handle();
+        let glass_theme = GlassThemeMode::from_config_or_window(
+            source_config.theme_mode.as_deref(),
+            window.appearance(),
+        );
+        apply_gpui_theme(glass_theme, cx);
 
         let mut app = Self {
             screen: AppScreen::Launcher,
@@ -501,6 +520,7 @@ impl InspectorApp {
             picked_color_hex: None,
             auto_refresh: source_config.auto_refresh,
             use_dp_unit: source_config.use_dp_unit,
+            glass_theme,
             dirty_edits: false,
             dirty_nodes: HashSet::new(),
             edit_diffs: HashMap::new(),
@@ -547,12 +567,13 @@ impl Drop for InspectorApp {
 
 impl Render for InspectorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let log_btn_bg = if self.unread_error_count > 0 {
-            rgb(0x991b1b)
+        let p = self.palette();
+        let (log_btn_bg, log_btn_border, log_btn_fg) = if self.unread_error_count > 0 {
+            (p.red_soft_bg, p.red_soft_border, p.red_text)
         } else if self.show_log_panel {
-            rgb(0x1e3a8a)
+            (p.accent_soft_bg, p.accent_soft_border, p.accent_text)
         } else {
-            rgb(0x1e293b)
+            (p.subcard_bg, p.border_hairline, p.text_secondary)
         };
         let log_btn_text = if self.unread_error_count > 0 {
             format!("● 日志 ({} 错误)", self.unread_error_count)
@@ -573,7 +594,7 @@ impl Render for InspectorApp {
                     .flex_col()
                     .child(views::toolbar::render(self, window, cx))
                     .child(
-                        div().flex_1().min_h(px(0.0)).min_w(px(0.0)).p_2().child(
+                        div().flex_1().min_h(px(0.0)).min_w(px(0.0)).p_2p5().child(
                             h_resizable("workspace-split")
                                 .child(
                                     resizable_panel()
@@ -582,7 +603,7 @@ impl Render for InspectorApp {
                                         .child(
                                             div()
                                                 .size_full()
-                                                .pr_1()
+                                                .pr_1p5()
                                                 .child(views::screen_canvas::render(self, cx)),
                                         ),
                                 )
@@ -590,7 +611,7 @@ impl Render for InspectorApp {
                                     resizable_panel().size_range(px(220.0)..px(960.0)).child(
                                         div()
                                             .size_full()
-                                            .px_1()
+                                            .px_1p5()
                                             .child(views::hierarchy_tree::render(self, cx)),
                                     ),
                                 )
@@ -598,7 +619,7 @@ impl Render for InspectorApp {
                                     resizable_panel()
                                         .size(px(400.0))
                                         .size_range(px(280.0)..px(760.0))
-                                        .child(div().size_full().pl_1().child(
+                                        .child(div().size_full().pl_1p5().child(
                                             views::property_panel::render(self, window, cx),
                                         )),
                                 ),
@@ -616,8 +637,8 @@ impl Render for InspectorApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x0f172a))
-            .text_color(rgb(0xf1f5f9))
+            .bg(p.window_backdrop())
+            .text_color(p.text_primary)
             .text_sm()
             .child(body)
             .children(
@@ -630,17 +651,17 @@ impl Render for InspectorApp {
             )
             .child(
                 div()
-                    .h(px(30.0))
-                    .px_3()
+                    .h(px(32.0))
+                    .px_3p5()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .bg(rgb(0x020617))
+                    .bg(p.status_bar_bg)
                     .border_t_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(p.divider)
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(p.text_secondary)
                     .child({
                         let status_color = match self.status_level {
                             StatusLevel::Info => {
@@ -649,22 +670,22 @@ impl Render for InspectorApp {
                                     || self.status_text.contains("无效")
                                     || self.status_text.contains("断开")
                                 {
-                                    rgb(0xfca5a5)
+                                    p.red_text
                                 } else if self.status_text.contains("已")
                                     || self.status_text.contains("成功")
                                 {
-                                    rgb(0x86efac)
+                                    p.green_text
                                 } else if self.status_text.contains("降级")
                                     || self.status_text.contains("未")
                                 {
-                                    rgb(0xfde68a)
+                                    p.amber_text
                                 } else {
-                                    rgb(0x94a3b8)
+                                    p.text_secondary
                                 }
                             }
-                            StatusLevel::Success => rgb(0x86efac),
-                            StatusLevel::Warn => rgb(0xfde68a),
-                            StatusLevel::Error => rgb(0xfca5a5),
+                            StatusLevel::Success => p.green_text,
+                            StatusLevel::Warn => p.amber_text,
+                            StatusLevel::Error => p.red_text,
                         };
                         div()
                             .id("status-bar-text")
@@ -707,6 +728,11 @@ impl Render for InspectorApp {
                                     .role(Role::Status)
                                     .accessibility_id("status-dirty-indicator")
                                     .aria_label(hint_text)
+                                    .text_color(if self.dirty_edits {
+                                        p.amber_text
+                                    } else {
+                                        p.text_tertiary
+                                    })
                                     .child(hint_text)
                             })
                             .child(
@@ -716,11 +742,14 @@ impl Render for InspectorApp {
                                     .accessibility_id("btn-toggle-adb-logs")
                                     .aria_label(log_btn_text.clone())
                                     .aria_expanded(self.show_log_panel)
-                                    .px_2()
+                                    .px_2p5()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .bg(log_btn_bg)
-                                    .text_color(rgb(0xf8fafc))
+                                    .border_1()
+                                    .border_color(log_btn_border)
+                                    .hover(move |s| s.border_color(p.border_accent))
+                                    .text_color(log_btn_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_log_panel = !this.show_log_panel;

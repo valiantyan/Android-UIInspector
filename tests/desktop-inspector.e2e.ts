@@ -471,4 +471,32 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     await screen.tapAt(outsidePoint);
     await expect(sourcePopover).toBeHidden();
   });
+
+  test('toggles Apple Liquid Glass dark and light themes from launcher and workspace', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange
+    await openReadyLauncher(app, desktop, screen, truth);
+    const themeBtn = screen.getByTestId('btn-toggle-theme');
+    await expect(themeBtn).toBeVisible();
+    const initialLabel = (await themeBtn.textContent()) ?? '';
+    const toggledLabel = initialLabel.includes('浅色') ? '深色' : '浅色';
+
+    // Act & Assert 1: Toggle theme on Launcher
+    await themeBtn.tap();
+    await expect(themeBtn).toContainText(toggledLabel);
+
+    // Act & Assert 2: Enter Workspace and verify toggled theme persists and toggles back
+    await screen.getByTestId('launcher-start-btn').tap();
+    await expect(screen.getByTestId('workspace-mode-badge')).toContainText('探针已挂载', {
+      timeout: 20_000,
+    });
+    const wsThemeBtn = screen.getByTestId('btn-toggle-theme');
+    await expect(wsThemeBtn).toContainText(toggledLabel);
+    await wsThemeBtn.tap();
+    await expect(wsThemeBtn).toContainText(initialLabel.includes('浅色') ? '浅色' : '深色');
+  });
 });

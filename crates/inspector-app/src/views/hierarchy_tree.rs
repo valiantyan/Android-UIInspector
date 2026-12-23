@@ -1,8 +1,9 @@
 use crate::state::{InspectorApp, TreeQuickFilter};
+use crate::views::theme::{GlassPalette, glass_chip};
 use crate::views::{panel_frame, window_kind_style};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use gpui_component::input::Input;
 use inspector_protocol::{NodeKind, UiNode};
@@ -124,6 +125,7 @@ fn find_android_content(node: &UiNode) -> Option<&UiNode> {
 }
 
 pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
+    let p = app.palette();
     let query = app.tree_filter_text.trim().to_ascii_lowercase();
     let selected_id = app.selected_node_id;
 
@@ -151,17 +153,19 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                 match_count += rows.iter().filter(|r| r.is_direct_match).count();
             }
 
-            let (win_tag, win_color) = window_kind_style(win.kind);
+            let (win_tag, win_bg, win_border, win_fg) = window_kind_style(p, win.kind);
             let win_fqcn = inspector_source::normalize_fqcn(&win.title);
             let win_root_id = root.node_id;
             let header = div()
                 .id(SharedString::from(format!("win-hdr-{w_idx}")))
-                .px_2()
-                .py_1()
-                .mt(if w_idx == 0 { px(0.0) } else { px(6.0) })
-                .rounded_sm()
-                .bg(rgb(0x1e293b))
-                .hover(|s| s.bg(rgb(0x334155)))
+                .px_2p5()
+                .py_1p5()
+                .mt(if w_idx == 0 { px(0.0) } else { px(8.0) })
+                .rounded(px(10.0))
+                .bg(p.subcard_bg)
+                .border_1()
+                .border_color(p.border_hairline)
+                .hover(move |s| s.bg(p.subcard_hover).border_color(p.border_strong))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -175,7 +179,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                     div()
                         .min_w_0()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x7dd3fc))
+                        .text_color(p.accent_text)
                         .truncate()
                         .child(format!("Window #{} · {}", w_idx + 1, win.title)),
                 )
@@ -184,16 +188,18 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .children(app.has_valid_source_root().then(|| {
                             div()
                                 .id(SharedString::from(format!("win-jump-{w_idx}")))
-                                .px_1()
+                                .px_1p5()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x334155))
-                                .hover(|s| s.bg(rgb(0x0369a1)))
-                                .text_color(rgb(0x7dd3fc))
+                                .rounded_full()
+                                .bg(p.accent_soft_bg)
+                                .border_1()
+                                .border_color(p.accent_soft_border)
+                                .hover(move |s| s.bg(p.accent_soft_border))
+                                .text_color(p.accent_text)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.jump_to_fqcn(&win_fqcn, win_tag, window, cx);
@@ -202,11 +208,14 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         }))
                         .child(
                             div()
-                                .px_1p5()
+                                .px_2()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(win_color)
-                                .text_color(rgb(0xffffff))
+                                .rounded_full()
+                                .bg(win_bg)
+                                .border_1()
+                                .border_color(win_border)
+                                .text_color(win_fg)
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(win_tag),
                         ),
                 );
@@ -218,7 +227,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                 if is_sel {
                     selected_item_index = Some(flat_items.len());
                 }
-                flat_items.push(render_row(r, is_sel, is_dirty, filtering, cx).into_any_element());
+                flat_items
+                    .push(render_row(p, r, is_sel, is_dirty, filtering, cx).into_any_element());
             }
         }
     }
@@ -235,29 +245,11 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
             div()
                 .p_4()
                 .text_xs()
-                .text_color(rgb(0x94a3b8))
+                .text_color(p.text_secondary)
                 .child(format!("没有匹配 \"{query}\" 的控件（按 Esc 清除搜索）"))
                 .into_any_element(),
         );
     }
-
-    let toggle_chip = |id: &'static str, label: &'static str, active: bool| {
-        div()
-            .id(id)
-            .role(Role::Button)
-            .accessibility_id(id)
-            .aria_label(label)
-            .aria_selected(active)
-            .px_1p5()
-            .py_0p5()
-            .rounded_sm()
-            .bg(if active { rgb(0x0369a1) } else { rgb(0x1e293b) })
-            .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
-            .hover(|s| s.text_color(rgb(0xffffff)))
-            .cursor_pointer()
-            .text_xs()
-            .child(label)
-    };
 
     let breadcrumb_items: Vec<(u64, String)> = app
         .selected_node_id
@@ -276,9 +268,9 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
         let skip = len.saturating_sub(5);
         div()
             .id("tree-breadcrumb")
-            .pt_1()
+            .pt_1p5()
             .border_t_1()
-            .border_color(rgb(0x1e293b))
+            .border_color(p.divider)
             .flex()
             .items_center()
             .gap_1()
@@ -292,17 +284,30 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .flex()
                         .items_center()
                         .gap_1()
-                        .children((idx > 0).then(|| div().text_color(rgb(0x475569)).child("›")))
+                        .children((idx > 0).then(|| div().text_color(p.text_tertiary).child("›")))
                         .child(
                             div()
                                 .id(SharedString::from(format!("crumb-{nid}")))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(if is_last {
+                                    p.accent_soft_bg
+                                } else {
+                                    rgba(0x00000000)
+                                })
                                 .cursor_pointer()
                                 .text_color(if is_last {
-                                    rgb(0x38bdf8)
+                                    p.accent_text
                                 } else {
-                                    rgb(0x94a3b8)
+                                    p.text_secondary
                                 })
-                                .hover(|s| s.text_color(rgb(0xffffff)))
+                                .font_weight(if is_last {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .hover(move |s| s.text_color(p.text_primary))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_node(nid, window, cx);
                                 }))
@@ -312,7 +317,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
             ))
     });
 
-    panel_frame()
+    panel_frame(p)
         .size_full()
         .child(
             div()
@@ -321,22 +326,25 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                 .items_center()
                 .justify_between()
                 .gap_1p5()
-                .pb_1()
+                .pb_2()
                 .border_b_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(p.divider)
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap_1p5()
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
                                 .child("控件树"),
                         )
                         .child(
-                            toggle_chip(
+                            glass_chip(
+                                p,
                                 "toggle-compact-tree",
                                 "精简系统层",
                                 app.compact_system_tree,
@@ -349,7 +357,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                             })),
                         )
                         .child(
-                            toggle_chip(
+                            glass_chip(
+                                p,
                                 "toggle-hide-invisible",
                                 "仅可见",
                                 app.hide_invisible_nodes,
@@ -362,7 +371,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                             })),
                         )
                         .child(
-                            toggle_chip(
+                            glass_chip(
+                                p,
                                 "filter-custom",
                                 "Custom",
                                 app.tree_quick_filter == TreeQuickFilter::Custom,
@@ -378,7 +388,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                             })),
                         )
                         .child(
-                            toggle_chip(
+                            glass_chip(
+                                p,
                                 "filter-compose",
                                 "Compose",
                                 app.tree_quick_filter == TreeQuickFilter::Compose,
@@ -394,7 +405,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                             })),
                         )
                         .child(
-                            toggle_chip(
+                            glass_chip(
+                                p,
                                 "filter-zero",
                                 "0×0",
                                 app.tree_quick_filter == TreeQuickFilter::ZeroSize,
@@ -414,7 +426,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .children((!query.is_empty()).then(|| {
                             let text = format!("{match_count} 项");
                             div()
@@ -422,8 +434,12 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                                 .role(Role::Status)
                                 .accessibility_id("tree-match-count")
                                 .aria_label(text.clone())
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(p.accent_soft_bg)
                                 .text_xs()
-                                .text_color(rgb(0x38bdf8))
+                                .text_color(p.accent_text)
                                 .child(text)
                         }))
                         .child(div().w(px(196.0)).child(Input::new(&app.tree_search_input)))
@@ -433,13 +449,16 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                                 .role(Role::Button)
                                 .accessibility_id("btn-clear-tree-search")
                                 .aria_label("清除搜索")
-                                .px_1p5()
+                                .px_2()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x334155))
-                                .hover(|s| s.bg(rgb(0x475569)))
+                                .rounded_full()
+                                .bg(p.subcard_bg)
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| s.bg(p.row_hover_bg))
                                 .cursor_pointer()
                                 .text_xs()
+                                .text_color(p.text_secondary)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.clear_tree_filter(window, cx);
                                 }))
@@ -473,6 +492,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
 }
 
 fn render_row(
+    p: GlassPalette,
     row: FlatRow<'_>,
     selected: bool,
     dirty: bool,
@@ -500,8 +520,15 @@ fn render_row(
 
     let special_badge = match row.node.kind {
         NodeKind::XmlView => None,
-        NodeKind::CustomView => Some(("Custom", rgb(0x9a3412))),
-        NodeKind::ComposeNode => Some(("Compose", rgb(0x065f46))),
+        NodeKind::CustomView => {
+            Some(("Custom", p.amber_soft_bg, p.amber_soft_border, p.amber_text))
+        }
+        NodeKind::ComposeNode => Some((
+            "Compose",
+            p.green_soft_bg,
+            p.green_soft_border,
+            p.green_text,
+        )),
     };
 
     let row_id = SharedString::from(format!("tree-node-{node_id}"));
@@ -512,10 +539,10 @@ fn render_row(
         .aria_label(label.clone())
         .aria_selected(selected)
         .min_w_full()
-        .pl(px(6.0 + indent))
-        .pr_2()
+        .pl(px(8.0 + indent))
+        .pr_2p5()
         .py_1()
-        .rounded_sm()
+        .rounded(px(9.0))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -539,12 +566,11 @@ fn render_row(
 
     let styled_row = if selected {
         row_el
-            .bg(rgb(0x1d4ed8))
+            .bg(p.row_selected_bg)
             .border_1()
-            .border_l_4()
-            .border_color(rgb(0x22c55e))
+            .border_color(p.row_selected_border)
     } else {
-        row_el.bg(rgb(0x111827)).hover(|s| s.bg(rgb(0x1e293b)))
+        row_el.hover(move |s| s.bg(p.row_hover_bg))
     };
 
     let toggle_glyph = if !row.has_children {
@@ -562,9 +588,9 @@ fn render_row(
         .w(px(14.0))
         .flex_shrink_0()
         .text_color(if selected {
-            rgb(0x86efac)
+            p.accent_text
         } else {
-            rgb(0x94a3b8)
+            p.text_tertiary
         });
     let toggle_el = if row.has_children && !searching {
         toggle_base
@@ -579,15 +605,15 @@ fn render_row(
     };
 
     let name_color = if selected {
-        rgb(0xffffff)
+        p.text_primary
     } else if searching && !row.is_direct_match {
-        rgb(0x64748b)
+        p.text_tertiary
     } else if searching && row.is_direct_match {
-        rgb(0x7dd3fc)
+        p.accent_text
     } else if row.node.visible {
-        rgb(0xf1f5f9)
+        p.text_primary
     } else {
-        rgb(0x64748b)
+        p.text_tertiary
     };
 
     let mut label_row = div()
@@ -602,12 +628,12 @@ fn render_row(
                 .h(px(6.0))
                 .flex_shrink_0()
                 .rounded_full()
-                .bg(rgb(0xf59e0b))
+                .bg(p.amber)
         }))
         .child(
             div()
                 .font_weight(if selected || (searching && row.is_direct_match) {
-                    FontWeight::BOLD
+                    FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
@@ -615,55 +641,33 @@ fn render_row(
                 .child(row.node.simple_name.clone()),
         );
     if let Some(id) = &row.node.res_id_name {
-        label_row = label_row.child(
-            div()
-                .text_color(if selected {
-                    rgb(0xbae6fd)
-                } else {
-                    rgb(0x38bdf8)
-                })
-                .child(format!("@id/{id}")),
-        );
+        label_row = label_row.child(div().text_color(p.accent_text).child(format!("@id/{id}")));
     }
     if let Some(frag) = &row.node.fragment_name {
         let short_frag = frag.rsplit('.').next().unwrap_or(frag);
         label_row = label_row.child(
             div()
-                .text_color(if selected {
-                    rgb(0x99f6e4)
-                } else {
-                    rgb(0x2dd4bf)
-                })
+                .text_color(p.teal_text)
                 .child(format!("[Fragment:{short_frag}]")),
         );
     }
     if let Some(txt) = &row.node.text_preview {
-        label_row = label_row.child(
-            div()
-                .text_color(if selected {
-                    rgb(0xfef08a)
-                } else {
-                    rgb(0xfbbf24)
-                })
-                .child(format!("\"{txt}\"")),
-        );
+        label_row = label_row.child(div().text_color(p.amber_text).child(format!("\"{txt}\"")));
     }
 
     styled_row
         .child(label_row)
-        .children(special_badge.map(|(tag, bg)| {
+        .children(special_badge.map(|(tag, bg, border, fg)| {
             div()
                 .flex_shrink_0()
-                .px_1p5()
+                .px_2()
                 .py_0p5()
-                .rounded_sm()
-                .bg(if selected { rgb(0x16a34a) } else { bg })
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(rgb(0xffffff))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
                 .child(tag)
         }))
 }
