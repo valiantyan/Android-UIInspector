@@ -1,4 +1,4 @@
-use super::{InspectorApp, PageBadge};
+use super::{InspectorApp, PageBadge, StatusLevel};
 use crate::views::window_kind_style;
 use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::LogLevel;
@@ -35,10 +35,19 @@ impl InspectorApp {
         None
     }
 
+    pub fn has_valid_source_root(&self) -> bool {
+        self.current_project_root().is_some_and(|p| p.is_dir())
+    }
+
     pub fn set_project_root_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let Some(target_pkg) = self.current_package_name() else {
             return;
         };
+        if let Err(msg) = inspector_source::validate_source_root(&dir) {
+            self.set_status(StatusLevel::Error, msg);
+            cx.notify();
+            return;
+        }
         self.source_config
             .package_roots
             .insert(target_pkg.clone(), dir.clone());
@@ -47,7 +56,10 @@ impl InspectorApp {
         self.source_index_building_root = None;
         self.save_source_config(cx);
         self.prewarm_source_index(dir.clone(), cx);
-        self.status_text = format!("已为 {target_pkg} 关联源码目录: {}", dir.display());
+        self.set_status(
+            StatusLevel::Success,
+            format!("已为 {target_pkg} 关联源码目录: {}", dir.display()),
+        );
         cx.notify();
     }
 
@@ -197,12 +209,15 @@ impl InspectorApp {
         &mut self,
         fqcn: &str,
         label: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.current_project_root() else {
-            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
-            self.pick_project_root(window, cx);
+        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+            self.set_status(
+                StatusLevel::Warn,
+                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+            );
+            cx.notify();
             return;
         };
         let clean = normalize_fqcn(fqcn);
@@ -242,13 +257,16 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn jump_to_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn jump_to_code(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
-        let Some(root) = self.current_project_root() else {
-            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
-            self.pick_project_root(window, cx);
+        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+            self.set_status(
+                StatusLevel::Warn,
+                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+            );
+            cx.notify();
             return;
         };
 
@@ -310,9 +328,12 @@ impl InspectorApp {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
-        let Some(root) = self.current_project_root() else {
-            self.status_text = "尚未关联源码目录，请在弹窗中选择本地 Android 项目目录".into();
-            self.pick_project_root(window, cx);
+        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+            self.set_status(
+                StatusLevel::Warn,
+                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+            );
+            cx.notify();
             return;
         };
 

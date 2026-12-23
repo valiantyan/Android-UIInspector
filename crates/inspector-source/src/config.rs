@@ -153,3 +153,109 @@ impl SourceConfig {
         fs::rename(&tmp, path)
     }
 }
+
+/// Rejects missing, broad/sensitive, or non-project directories so users never accidentally index
+/// their home directory, OS folders, or unrelated personal files.
+pub fn validate_source_root(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("所选路径不是有效文件夹：{}", dir.display()));
+    }
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if canonical.parent().is_none() {
+        return Err("已拦截：不允许将磁盘根目录设为源码目录".into());
+    }
+
+    let mut blocked: Vec<PathBuf> = [
+        "/System",
+        "/Applications",
+        "/Library",
+        "/Users",
+        "/usr",
+        "/etc",
+        "/var",
+        "/tmp",
+        "/private/tmp",
+        "/bin",
+        "/sbin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(env_key) {
+            let h = PathBuf::from(home);
+            blocked.push(h.clone());
+            for sub in [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Pictures",
+                "Movies",
+                "Music",
+                "Library",
+            ] {
+                blocked.push(h.join(sub));
+            }
+        }
+    }
+
+    for b in &blocked {
+        let b_canon = fs::canonicalize(b).unwrap_or_else(|_| b.clone());
+        if canonical == b_canon {
+            return Err(format!(
+                "已拦截敏感/系统目录：{}（请选择具体的 Android 项目根目录）",
+                dir.display()
+            ));
+        }
+    }
+
+    const MARKERS: &[&str] = &[
+        "settings.gradle",
+        "settings.gradle.kts",
+        "build.gradle",
+        "build.gradle.kts",
+        "AndroidManifest.xml",
+        "WORKSPACE",
+        "MODULE.bazel",
+        "BUCK",
+        "Android.bp",
+        "Android.mk",
+        ".git",
+        "src",
+        "app",
+    ];
+    if !has_project_marker(&canonical, MARKERS, 2) {
+        return Err(
+            "所选目录未检测到常见 Android 项目结构（如 settings.gradle、build.gradle、AndroidManifest.xml、app 或 src），已拦截防误扫".into(),
+        );
+    }
+    Ok(())
+}
+
+fn has_project_marker(dir: &Path, markers: &[&str], remaining_depth: usize) -> bool {
+    if markers.iter().any(|m| dir.join(m).exists()) {
+        return true;
+    }
+    if remaining_depth == 0 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok).take(64) {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str == "build" || name_str == "node_modules" {
+            continue;
+        }
+        if has_project_marker(&p, markers, remaining_depth - 1) {
+            return true;
+        }
+    }
+    false
+}
