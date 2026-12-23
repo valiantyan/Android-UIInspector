@@ -14,7 +14,26 @@
 
 ---
 
-## 2. 端到端研发闭环（Issue → Branch → Check/E2E → PR → CI → Merge）
+## 2. 三位版本号规则（`vX.Y.Z`）
+
+每次面向用户的代码变更，按改动性质决定版本号递增，同一轮迭代包含多类改动时取最高级别：
+
+| 变更类型 | 版本号递增规则 | 示例（基于 `v1.1.1`） | 是否触发 GitHub Release |
+| --- | --- | --- | --- |
+| 架构调整 / 性能优化（`perf` / 架构重构） | 主版本 +1，中位与末位归零 | `v1.1.1 → v2.0.0` | 是 |
+| 新增功能 / 需求迭代（`feat`） | 中间位 +1，末位归零 | `v1.1.1 → v1.2.0` | 是 |
+| 修复缺陷（`fix`） | 末位 +1 | `v1.1.1 → v1.1.2` | 是 |
+| 纯文档 / 工程规则 / CI 维护（`docs` / `chore` / `ci`） | 不变更版本号 | 保持 `v1.1.1` | 否 |
+
+升版时必须在 PR 内同步更新以下 4 处，缺一不可：
+1. `Cargo.toml` 的 `version = "X.Y.Z"`（以及运行 `./scripts/check.sh` 自动同步的 `Cargo.lock`）；
+2. `assets/Info.plist` 的 `CFBundleShortVersionString`（设为 `X.Y.Z`）与 `CFBundleVersion`（整数 +1）；
+3. 根目录 `CHANGELOG.md` 顶部新增 `## vX.Y.Z` 章节，写清楚本次新增/修复/优化内容；
+4. 若涉及用户可见交互或快捷键变更，同步更新 `README.md` 与 `docs/acceptance-checklist.md`。
+
+---
+
+## 3. 端到端研发闭环（Issue → Branch → Check/E2E → PR → CI → Merge → Release）
 
 ### Step 1：从最新 `origin/main` 拉取特性分支
 - 同步最新主干后创建独立特性分支，前缀遵循：
@@ -65,10 +84,15 @@
   gh pr merge --squash --delete-branch
   git checkout main && git pull --ff-only origin main
   ```
+- 若本次变更按第 2 节规则需要触发 GitHub Release，合入 `main` 后立即在最新 `main` 上打 `vX.Y.Z` 标签并推送，由 `.github/workflows/release.yml` 自动打包 DMG、校验 `CHANGELOG.md` 并发布 Release：
+  ```bash
+  git tag -a vX.Y.Z -m "Release vX.Y.Z"
+  git push origin vX.Y.Z
+  ```
 
 ---
 
-## 3. 收尾清理本地 `target/` 目录
+## 4. 收尾清理本地 `target/` 目录
 
 每次开发、E2E 测试与 PR 合入全部完成后，关闭测试启动的 `inspector-app` 进程并清理本地 Rust 编译产物目录，避免长期占用磁盘空间：
 

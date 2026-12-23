@@ -1,52 +1,80 @@
-# Android UI Inspector (Rust + GPUI)
+# Android UI Inspector
 
-基于 **Rust + GPUI** 的桌面端 Android 页面调试器（类 CodeLocator，对目标 Debug App **零代码侵入**）。
+基于 **Rust + GPUI** 与零配置 Android JVMTI 探针的桌面端 Android 页面调试器。无需修改目标 App 源码、无需接入调试 SDK、无需 Root，连接 USB 调试即可实时检视页面层级、热修改控件属性并一键跳转本地源码。
+
+## 界面预览
+
+### 工作区：画布拾取、视图树检视、属性热重载与源码直跳
+
+![Android UI Inspector 工作区](./docs/screenshots/workspace.png)
+
+### 启动页：设备热插拔发现、可调试进程筛选与可选源码关联
+
+![Android UI Inspector 启动页](./docs/screenshots/launcher.png)
+
+> 以上截图均基于仓库内置的示例应用 [`sample-app/`](./sample-app)（`com.example.inspectordemo`）实机采集。
 
 ## 核心能力
-- **零配置自动挂载（Android 8.0+ / API 26–36）**：通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（API 26+ 零 PLT / 16KB 页对齐 `.so` + 只读 `.dex`），兼容 Android 8–16、32/64 位进程与工作资料，无需修改目标 App 代码或 Root，无需 `INTERNET` 权限。
-- **内置 ADB 健康检查与配置引导**：端侧探针已随应用内嵌，运行期仅依赖本机 `adb`；启动时后台静默检测 `adb version` 与 `adb devices`，正常时零打扰直进启动页（右上角留「环境体检」入口），异常时进入配置引导页（Homebrew 命令复制、官方 Platform-Tools 下载页、手动指定/清除 `adb` 路径与重新检测）。
-- **全窗口层级与画布检视**：同步查看 `Activity`、`Fragment`、`Dialog`、`PopupWindow`、`Toast` 及悬浮窗视图树；支持可拖拽三栏布局、画面缩放（`-` / `适应` / `+`）、BGRA 像素取色器、间距标尺、右键 Hit Stack 弹窗、双向树↔画布悬停、祖先面包屑及快捷筛选（`Custom` / `Compose` / `0×0`）。
-- **XML / 自定义 View / Compose / 容器诊断**：
-  - XML View & 自定义 View：补齐 `ConstraintLayout` / `LinearLayout` / `FrameLayout` / `ViewGroup` / `TextView` / `ImageView` / `elevation` / 交互标志、`RecyclerView` 与 `WebView` 诊断信息；支持 `dp | px` 单位切换、2×2 间距网格、`Diff` 变更抽屉（XML/Compose 复制与单项/全部还原），热改仅在手机内存中生效。
-  - Jetpack Compose：反射采集 `LayoutNode` 层级、`Modifier` 链与 Semantics 文本（支持 `AndroidView` 嵌套去重）；安全支持 `GraphicsLayer` 变换热改，不可变私有状态明确标只读。
-- **切页自动刷新与日志**：支持 `SetAutoSync` 与脏节点局部同步；内置实时 ADB / 崩溃日志抽屉（按级别/Agent 过滤、自动滚动与堆栈跳转）。
-- **零插件跳转源码**：按包名记住本地 Android 源码目录（并行构建与倒排索引），自动定位 XML 布局、Activity/Fragment/自定义 View 类及 Compose 文件行号，直连唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Zed；支持 `adb track-devices` 热插拔与纯 ADB 只读降级（API < 26 或 Release 包）。
 
-## 常用快捷键
-- `⌘R` / `Ctrl+R`：刷新快照 / 重新扫描设备 / 重新检测 ADB 环境
-- `⌘F` / `Ctrl+F`：聚焦视图树搜索框（支持多词、资源 ID、类名、文案与 `source_layout_res`）
-- `⌘G` / `Shift+⌘G`（Windows/Linux 用 `Ctrl+G`）：循环切换搜索命中节点
-- `↑` / `↓` / `←` / `→`：遍历与展开/折叠视图树节点；`Esc` 关闭弹层或清空搜索
+- **零配置自动挂载与安全降级**
+  - 适配 **Android 8.0–16（API 26–36）**、32/64 位进程与工作资料；通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（16KB 页对齐 `.so` + 只读 `.dex`），目标 App 无需 `INTERNET` 权限，重复附着复用通道不闪退。
+  - 遇到 Release 包或低版本设备（API < 26）时，自动安全降级为纯 ADB 只读检视模式。
+  - 启动时后台静默检测 `adb` 环境：正常时直接进入启动页，异常时展示内置 ADB 配置引导与健康检查页（支持 Homebrew 命令复制、官方 Platform-Tools 下载页及自定义 `adb` 路径）。
+- **多窗口画布拾取与视图树检视**
+  - 同步采集 `Activity`、`Fragment`、`Dialog`、`PopupWindow`、`Toast` 及悬浮窗多窗口层级。
+  - 可拖拽三栏工作区，支持画布点击拾取、右键 Hit Stack 重叠控件弹窗、画面缩放（`-` / `适应` / `+`）、BGRA 像素取色器、全量边框叠加与选中节点间距标尺。
+  - 视图树支持双向悬停高亮、祖先面包屑、精简系统层 / 仅可见开关、多词模糊搜索与 `Custom` / `Compose` / `0×0` 快捷筛选。
+- **XML / 自定义 View / Jetpack Compose 属性热重载**
+  - 完整展示 `ConstraintLayout` / `LinearLayout` / `FrameLayout` / `ViewGroup` / `TextView` / `ImageView` / `RecyclerView` / `WebView` 诊断字段，以及 Jetpack Compose `LayoutNode` 层级、`Modifier` 链与 Semantics 文本（`AndroidView` 嵌套自动去重）。
+  - 支持 `dp | px` 单位切换与 2×2 `Padding / Margin` 网格热改，实时修改宽高、可见性、颜色、文字、字号与位移/缩放/旋转（Compose 安全支持 `GraphicsLayer` 变换热改）；所有改动仅在手机内存生效，内置 `Diff` 抽屉支持 XML/Compose 片段复制、单节点还原与一键全部还原。
+- **切页自动同步、零插件源码跳转与崩溃日志**
+  - 开启自动同步后，手机端切页或弹窗自动防抖刷新快照；内置实时 ADB / 崩溃日志抽屉，支持按级别/Agent 过滤与未读错误提醒。
+  - 按包名可选关联本地 Android 源码目录（本地只读并行倒排索引，自动拦截根目录与系统/家目录误扫），点击控件、`OnClick` 或顶部 `Activity / Fragment` 徽标直接唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Zed 定位对应文件与行号。
 
 ## 安装使用（macOS Apple Silicon / arm64）
 
-1. 前往 [Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载 `Android-UI-Inspector-1.0.1-macos-arm64.dmg`，双击挂载后将 `Android UI Inspector.app` 拖入 `Applications`（应用程序）。
-2. 当前版本使用 ad-hoc 本地签名，首次从浏览器下载打开若触发 Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
+1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.0.1-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
+2. 当前发行包采用 ad-hoc 本地签名，首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
    ```bash
    xattr -cr "/Applications/Android UI Inspector.app"
    ```
-3. 需本机已安装 Android `adb`（Platform-Tools）并在手机端开启 USB 调试（未安装时启动应用会弹出内置配置引导）。
+3. 启动前请确保本机已安装 Android Platform-Tools（`adb`）并在手机端开启 USB 调试（未安装时应用会自动弹出内置配置引导）。
 
-## 构建与运行
+## 常用快捷键
+
+| 快捷键（macOS / Windows & Linux） | 功能 |
+| --- | --- |
+| `⌘R` / `Ctrl+R` | 刷新页面快照 / 重新扫描设备 / 重新检测 ADB 环境 |
+| `⌘F` / `Ctrl+F` | 聚焦视图树搜索框（支持多词、ID、类名、文案与布局名） |
+| `⌘G` / `Shift+⌘G`（`Ctrl+G`） | 循环定位搜索命中节点 |
+| `↑` / `↓` / `←` / `→` | 遍历及展开/折叠视图树节点 |
+| `Esc` | 关闭浮层或抽屉 / 清空搜索筛选 / 撤销编辑焦点 |
+
+## 本地构建与示例体验
 
 ```bash
-# 1. 编译端侧零配置探针（需本地 Android SDK/NDK 与 JDK/Android Studio JBR）
+# 1. 编译端侧零配置探针（需本地 Android SDK/NDK 与 JDK / Android Studio JBR）
 ./scripts/build-agent.sh
 
-# 2. 运行质量门禁（脚本语法、探针校验、fmt、Clippy 与单元测试）
+# 2. 运行全量质量门禁（脚本语法、探针校验、rustfmt、Clippy 与单元测试）
 ./scripts/check.sh
 
 # 3. 启动 Rust + GPUI 桌面应用
 cargo run -p inspector-app
 
-# 4. 构建 macOS arm64 DMG 发布包与 SHA256SUMS
+# 4. 可选：编译并安装仓库内置的示例调试 App（com.example.inspectordemo）
+./scripts/build-sample-app.sh
+adb install -r target/sample-app/inspector-demo-debug.apk
+
+# 5. 构建 macOS arm64 DMG 发布包与 SHA256SUMS
 ./scripts/build-release-dmg.sh
 ```
 
 ## 文档与版本记录
+
 - **更新日志**：[CHANGELOG.md](./CHANGELOG.md)
-- **架构与不变量**：[docs/architecture.md](./docs/architecture.md) · [docs/invariants.md](./docs/invariants.md)
-- **研发流程与验收**：[docs/workflow.md](./docs/workflow.md) · [docs/e2e-testing.md](./docs/e2e-testing.md) · [docs/acceptance-checklist.md](./docs/acceptance-checklist.md) · [AGENTS.md](./AGENTS.md)
+- **架构与核心不变量**：[docs/architecture.md](./docs/architecture.md) · [docs/invariants.md](./docs/invariants.md)
+- **研发流程、发版与测试规范**：[docs/workflow.md](./docs/workflow.md) · [docs/e2e-testing.md](./docs/e2e-testing.md) · [docs/acceptance-checklist.md](./docs/acceptance-checklist.md) · [AGENTS.md](./AGENTS.md)
 
 ## 开源协议
 
