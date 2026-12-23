@@ -14,6 +14,14 @@ pub enum NetworkState {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurlDisplayLine {
+    pub indent: bool,
+    pub keyword: String,
+    pub value: String,
+    pub trailing_slash: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkRecord {
     pub request_id: u64,
@@ -60,14 +68,21 @@ pub struct NetworkRecord {
 }
 
 impl NetworkRecord {
-    /// Formats a reproducible single-line POSIX/zsh-safe `curl` command preserving all request headers.
-    pub fn format_curl(&self) -> String {
+    /// Produces structured multi-line cURL tokens (`curl --request ... \`, `--header ... \`,
+    /// `--data-raw '...'`) shared by both the syntax-highlighted UI and clipboard export.
+    pub fn curl_lines(&self) -> Vec<CurlDisplayLine> {
         let method = if self.method.trim().is_empty() {
             "GET"
         } else {
             self.method.trim()
         };
-        let mut out = format!("curl -X {} {}", method, shell_quote_single_line(&self.url));
+        let mut lines = vec![CurlDisplayLine {
+            indent: false,
+            keyword: format!("curl --request {method}"),
+            value: shell_quote_single_line(&self.url),
+            trailing_slash: false,
+        }];
+
         for h in &self.request_headers {
             let name = sanitize_header_part(&h.name);
             if name.is_empty() || name.starts_with(':') {
@@ -75,12 +90,24 @@ impl NetworkRecord {
             }
             let value = sanitize_header_part(&h.value);
             let combined = format!("{name}: {value}");
-            let _ = write!(out, " -H {}", shell_quote_single_line(&combined));
+            lines.push(CurlDisplayLine {
+                indent: true,
+                keyword: "--header".into(),
+                value: shell_quote_single_line(&combined),
+                trailing_slash: false,
+            });
         }
+
         if let Some(body) = &self.request_body
             && !body.is_empty()
         {
-            let _ = write!(out, " --data-raw {}", shell_quote_single_line(body));
+            let formatted = format_request_body_for_curl(body);
+            lines.push(CurlDisplayLine {
+                indent: true,
+                keyword: "--data-raw".into(),
+                value: shell_quote_multiline(&formatted),
+                trailing_slash: false,
+            });
         } else if self.request_body_binary && self.request_body_bytes > 0 {
             let ct = self
                 .request_content_type
@@ -91,13 +118,43 @@ impl NetworkRecord {
                 ct,
                 format_byte_size(self.request_body_bytes)
             );
-            let _ = write!(
-                out,
-                " --data-binary {}",
-                shell_quote_single_line(&placeholder)
-            );
+            lines.push(CurlDisplayLine {
+                indent: true,
+                keyword: "--data-binary".into(),
+                value: shell_quote_single_line(&placeholder),
+                trailing_slash: false,
+            });
         }
-        out
+
+        let last_idx = lines.len().saturating_sub(1);
+        for (idx, line) in lines.iter_mut().enumerate() {
+            line.trailing_slash = idx < last_idx;
+        }
+        lines
+    }
+
+    /// Formats a reproducible multi-line POSIX/zsh-safe `curl` command preserving all request headers.
+    pub fn format_curl(&self) -> String {
+        self.curl_lines()
+            .into_iter()
+            .map(|line| {
+                let prefix = if line.indent { "  " } else { "" };
+                let suffix = if line.trailing_slash { " \\" } else { "" };
+                if line.value.contains('\n') {
+                    let mut val_lines = line.value.lines();
+                    let first = val_lines.next().unwrap_or("");
+                    let mut out = format!("{prefix}{} {first}", line.keyword);
+                    for rest in val_lines {
+                        let _ = write!(out, "\n{prefix}{rest}");
+                    }
+                    out.push_str(suffix);
+                    out
+                } else {
+                    format!("{prefix}{} {}{suffix}", line.keyword, line.value)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Pretty-prints valid JSON response bodies; falls back to raw text if non-JSON or truncated.
@@ -106,14 +163,7 @@ impl NetworkRecord {
             return None;
         }
         let raw = self.response_body.as_deref()?;
-        let trimmed = raw.trim();
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && let Ok(pretty) = serde_json::to_string_pretty(&val)
-        {
-            return Some(pretty);
-        }
-        Some(raw.to_string())
+        Some(try_pretty_json(raw).unwrap_or_else(|| raw.to_string()))
     }
 
     pub fn binary_response_summary(&self) -> Option<String> {
@@ -141,6 +191,19 @@ impl NetworkRecord {
     }
 }
 
+fn try_pretty_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    serde_json::to_string_pretty(&val).ok()
+}
+
+fn format_request_body_for_curl(raw: &str) -> String {
+    try_pretty_json(raw).unwrap_or_else(|| raw.to_string())
+}
+
 fn sanitize_header_part(s: &str) -> String {
     s.chars()
         .filter(|&c| c != '\r' && c != '\n' && c != '\0')
@@ -150,23 +213,42 @@ fn sanitize_header_part(s: &str) -> String {
 }
 
 /// Quotes an argument onto a single line for bash/zsh: uses `'...'` normally, or `$'...'` when
-/// newlines/control characters are present so the full curl stays strictly single-line.
+/// newlines/control characters are present.
 pub fn shell_quote_single_line(s: &str) -> String {
     let has_ctrl = s.bytes().any(|b| b < 0x20 || b == 0x7f);
     if !has_ctrl {
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('\'');
-        for ch in s.chars() {
-            if ch == '\'' {
-                out.push_str("'\\''");
-            } else {
-                out.push(ch);
-            }
-        }
-        out.push('\'');
-        return out;
+        return wrap_single_quotes(s);
     }
+    wrap_ansi_c_quotes(s)
+}
 
+/// Quotes a body argument while preserving human-readable newlines inside POSIX single quotes.
+/// Falls back to `$'...'` only when non-newline/tab control bytes appear.
+pub fn shell_quote_multiline(s: &str) -> String {
+    let has_unsafe_ctrl = s
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f);
+    if !has_unsafe_ctrl {
+        return wrap_single_quotes(s);
+    }
+    wrap_ansi_c_quotes(s)
+}
+
+fn wrap_single_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn wrap_ansi_c_quotes(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     out.push_str("$'");
     for ch in s.chars() {
@@ -245,20 +327,26 @@ mod tests {
     }
 
     #[test]
-    fn formats_reproducible_single_line_curl_and_escapes_quotes_and_newlines() {
-        let mut rec = sample_record();
-        let curl = rec.format_curl();
-        assert_eq!(
-            curl,
-            "curl -X POST 'https://api.example.com/v2/feed?a=1&b=2' -H 'Authorization: Bearer tok'\\''en' -H 'Content-Type: application/json' --data-raw '{\"page\":1,\"q\":\"hello\"}'"
-        );
-        assert!(!curl.contains('\n'));
+    fn formats_reproducible_multiline_curl_with_pretty_json_and_escaping() {
+        let rec = sample_record();
+        let lines = rec.curl_lines();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].keyword, "curl --request POST");
+        assert!(!lines[0].indent);
+        assert!(lines[0].trailing_slash);
+        assert_eq!(lines[1].keyword, "--header");
+        assert!(lines[1].indent);
+        assert!(lines[1].trailing_slash);
+        assert_eq!(lines[3].keyword, "--data-raw");
+        assert!(!lines[3].trailing_slash);
 
-        // Multiline body stays strictly single-line using ANSI-C $'...'
-        rec.request_body = Some("line1\nline'2".into());
-        let multiline_curl = rec.format_curl();
-        assert!(!multiline_curl.contains('\n'));
-        assert!(multiline_curl.contains("--data-raw $'line1\\nline\\'2'"));
+        let curl = rec.format_curl();
+        assert!(
+            curl.starts_with("curl --request POST 'https://api.example.com/v2/feed?a=1&b=2' \\")
+        );
+        assert!(curl.contains("\n  --header 'Authorization: Bearer tok'\\''en' \\"));
+        assert!(curl.contains("\n  --header 'Content-Type: application/json' \\"));
+        assert!(curl.contains("\n  --data-raw '{\n    \"page\": 1,\n    \"q\": \"hello\"\n  }'"));
     }
 
     #[test]
