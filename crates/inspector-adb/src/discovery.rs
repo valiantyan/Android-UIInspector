@@ -1,3 +1,4 @@
+use crate::adb_client;
 use std::collections::HashSet;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -232,7 +233,9 @@ pub fn check_adb_health() -> AdbHealthReport {
     };
     let version_text = parse_adb_version_line(&version_out);
 
-    match run_adb_text_timeout(&["devices"], Duration::from_secs(8)) {
+    match adb_client::host_version(Duration::from_secs(5))
+        .or_else(|_| run_adb_text_timeout(&["devices"], Duration::from_secs(8)).map(|_| 0))
+    {
         Ok(_) => AdbHealthReport {
             binary_path: binary_path.or(Some(bin)),
             binary_ok: true,
@@ -385,11 +388,12 @@ pub fn run_adb_text_timeout(args: &[&str], timeout: Duration) -> io::Result<Stri
 }
 
 pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
-    let output = run_adb_text_timeout(&["devices", "-l"], Duration::from_secs(6))?;
+    let output = adb_client::host_devices_l(Duration::from_secs(6))
+        .or_else(|_| run_adb_text_timeout(&["devices", "-l"], Duration::from_secs(6)))?;
     let mut devices = parse_devices_output(&output);
 
-    // Fetch ABI & SDK level in parallel with short per-device timeouts so one hung wireless device
-    // cannot stall scanning the others.
+    // Fetch ABI & SDK level in parallel over direct ADB TCP sockets with short per-device timeouts
+    // so one hung wireless device cannot stall scanning the others.
     let handles: Vec<_> = devices
         .iter()
         .enumerate()
@@ -397,13 +401,9 @@ pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
         .map(|(idx, dev)| {
             let serial = dev.serial.clone();
             thread::spawn(move || {
-                let props = run_adb_text_timeout(
-                    &[
-                        "-s",
-                        &serial,
-                        "shell",
-                        "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
-                    ],
+                let props = adb_client::device_shell_text(
+                    &serial,
+                    "getprop ro.product.cpu.abi; getprop ro.build.version.sdk",
                     Duration::from_secs(4),
                 )
                 .unwrap_or_default();
@@ -464,15 +464,22 @@ pub fn parse_devices_output(output: &str) -> Vec<DeviceInfo> {
 /// Lists running app processes and marks which ones are active JDWP (`debuggable=true`) processes.
 pub fn list_processes(serial: &str) -> io::Result<Vec<ProcessInfo>> {
     let serial_for_jdwp = serial.to_string();
-    let jdwp_handle =
-        thread::spawn(move || list_jdwp_pids(&serial_for_jdwp, Duration::from_millis(1200)));
+    let jdwp_handle = thread::spawn(move || {
+        adb_client::device_track_jdwp_once(&serial_for_jdwp, Duration::from_secs(2))
+            .unwrap_or_else(|_| list_jdwp_pids(&serial_for_jdwp, Duration::from_millis(1200)))
+    });
 
-    let ps_out = run_adb_text_timeout(
-        &["-s", serial, "shell", "ps", "-A", "-o", "USER,PID,NAME"],
+    let ps_out = adb_client::device_shell_text(
+        serial,
+        "ps -A -o USER,PID,NAME 2>/dev/null || ps -A 2>/dev/null || ps",
         Duration::from_secs(6),
     )
-    .or_else(|_| run_adb_text_timeout(&["-s", serial, "shell", "ps", "-A"], Duration::from_secs(6)))
-    .or_else(|_| run_adb_text_timeout(&["-s", serial, "shell", "ps"], Duration::from_secs(6)))?;
+    .or_else(|_| {
+        run_adb_text_timeout(
+            &["-s", serial, "shell", "ps", "-A", "-o", "USER,PID,NAME"],
+            Duration::from_secs(6),
+        )
+    })?;
 
     let jdwp_pids = jdwp_handle.join().unwrap_or_default();
     Ok(parse_processes_output(&ps_out, &jdwp_pids))
@@ -533,26 +540,13 @@ fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
     pids
 }
 
-/// Watches `adb track-devices` in a background thread and emits `()` whenever the attached
-/// device list or authorization state changes.
+/// Watches `host:track-devices` directly over TCP in a background thread and emits `()` whenever
+/// the attached device list or authorization state changes.
 pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
-            let mut cmd = Command::new(adb_binary());
-            configure_no_window(&mut cmd);
-            let Ok(mut child) = cmd
-                .args(["track-devices"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                thread::sleep(Duration::from_secs(3));
-                continue;
-            };
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill();
-                let _ = child.wait();
+            let Ok(mut stream) = adb_client::host_track_devices_stream() else {
                 thread::sleep(Duration::from_secs(3));
                 continue;
             };
@@ -560,8 +554,17 @@ pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
             let mut len_buf = [0u8; 4];
             let mut first = true;
             while !stop.load(Ordering::Acquire) {
-                if stdout.read_exact(&mut len_buf).is_err() {
-                    break;
+                match stream.read_exact(&mut len_buf) {
+                    Ok(()) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
                 }
                 let Ok(len_str) = std::str::from_utf8(&len_buf) else {
                     break;
@@ -573,7 +576,7 @@ pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
                     break;
                 }
                 let mut payload = vec![0u8; len];
-                if len > 0 && stdout.read_exact(&mut payload).is_err() {
+                if len > 0 && stream.read_exact(&mut payload).is_err() {
                     break;
                 }
                 let text = String::from_utf8_lossy(&payload).into_owned();
@@ -589,8 +592,6 @@ pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
                     }
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
             if stop.load(Ordering::Acquire) {
                 break;
             }

@@ -8,6 +8,7 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Process;
 import android.util.DisplayMetrics;
+import android.util.JsonWriter;
 import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,8 +20,12 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -34,6 +39,21 @@ public final class WindowCollector {
     private static volatile boolean activityThreadResolved = false;
     private static volatile Method currentActivityThreadMethod = null;
     private static volatile Field mActivitiesField = null;
+
+    /** ByteArrayOutputStream exposing its backing buffer to avoid full copies on frame write. */
+    public static final class ExposedBaos extends ByteArrayOutputStream {
+        public ExposedBaos(int initialCapacity) {
+            super(initialCapacity);
+        }
+
+        public byte[] buffer() {
+            return buf;
+        }
+
+        public int length() {
+            return count;
+        }
+    }
 
     private WindowCollector() {}
 
@@ -235,6 +255,200 @@ public final class WindowCollector {
                 dialogDecorToClass,
                 dialogDecorToWindow
         );
+    }
+
+    /** Streams the Snapshot JSON body directly with JsonWriter (zero JSONObject DOM, reused Rect/loc). */
+    public static void collectSnapshotBodyToBaos(
+            WindowContext ctx,
+            boolean includeProperties,
+            long propertyNodeId,
+            ExposedBaos out
+    ) throws IOException, JSONException {
+        out.reset();
+        Application app = ctx.app;
+        String pkg = app != null ? app.getPackageName() : "unknown";
+        DisplayMetrics dm = app != null
+                ? app.getResources().getDisplayMetrics()
+                : new DisplayMetrics();
+
+        int[] scratchLoc = new int[2];
+        Rect scratchRect = new Rect();
+        int[] budget = new int[]{MAX_TOTAL_NODES};
+
+        OutputStreamWriter osw = new OutputStreamWriter(out, StandardCharsets.UTF_8);
+        JsonWriter w = new JsonWriter(osw);
+        w.beginObject();
+        w.name("package_name").value(pkg);
+        w.name("pid").value(Process.myPid());
+        w.name("screen_width").value(ctx.realSize[0]);
+        w.name("screen_height").value(ctx.realSize[1]);
+        w.name("density").value(dm.density > 0 ? dm.density : 3.0f);
+        w.name("read_only_mode").value(false);
+
+        w.name("dirty_node_ids");
+        ViewInspector.writeJsonArray(w, PropertyMutator.getAliveDirtyNodeIds());
+
+        w.name("windows").beginArray();
+        for (View root : ctx.roots) {
+            if (budget[0] <= 0) break;
+            writeWindowNode(
+                    w, root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap,
+                    budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        }
+        w.endArray();
+        w.endObject();
+        w.flush();
+    }
+
+    private static void writeWindowNode(
+            JsonWriter w,
+            View root,
+            Map<View, Activity> decorToActivity,
+            Map<View, String> dialogDecorToClass,
+            Map<View, String> fragmentMap,
+            int[] budget,
+            boolean includeProperties,
+            long propertyNodeId,
+            int[] scratchLoc,
+            Rect scratchRect
+    ) throws IOException, JSONException {
+        root.getLocationOnScreen(scratchLoc);
+        int left = scratchLoc[0];
+        int top = scratchLoc[1];
+        Activity matchedActivity = decorToActivity.get(root);
+        String matchedDialogClass = dialogDecorToClass.get(root);
+        String kind = classifyWindowKind(root, matchedActivity, matchedDialogClass);
+        String title = resolveWindowTitle(root, matchedActivity, matchedDialogClass);
+
+        w.beginObject();
+        w.name("window_id").value(NodeRegistry.idFor(root));
+        w.name("kind").value(kind);
+        w.name("title").value(title);
+        w.name("bounds").beginObject();
+        w.name("left").value(left);
+        w.name("top").value(top);
+        w.name("right").value(left + root.getWidth());
+        w.name("bottom").value(top + root.getHeight());
+        w.endObject();
+        w.name("root");
+        writeViewNode(w, root, fragmentMap, 0, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        w.endObject();
+    }
+
+    static void writeViewNode(
+            JsonWriter w,
+            View view,
+            Map<View, String> fragmentMap,
+            int depth,
+            int[] budget,
+            boolean includeProperties,
+            long propertyNodeId,
+            int[] scratchLoc,
+            Rect scratchRect
+    ) throws IOException, JSONException {
+        budget[0]--;
+        view.getLocationOnScreen(scratchLoc);
+        int locX = scratchLoc[0];
+        int locY = scratchLoc[1];
+
+        long nodeId = NodeRegistry.idFor(view);
+        boolean custom = ViewInspector.isCustomView(view);
+        String resId = ViewInspector.getResourceEntryName(view);
+        String layoutRes = ViewInspector.getSourceLayoutResName(view);
+        String fragName = fragmentMap != null ? fragmentMap.get(view) : null;
+
+        w.beginObject();
+        w.name("node_id").value(nodeId);
+        w.name("kind").value(custom ? "CustomView" : "XmlView");
+        w.name("class_name").value(view.getClass().getName());
+        w.name("simple_name").value(view.getClass().getSimpleName());
+        if (resId != null) w.name("res_id_name").value(resId);
+        if (layoutRes != null) w.name("source_layout_res").value(layoutRes);
+        if (fragName != null) w.name("fragment_name").value(fragName);
+        if (view instanceof TextView) {
+            CharSequence t = ((TextView) view).getText();
+            if (t != null && t.length() > 0) {
+                String s = t.toString();
+                w.name("text_preview").value(s.length() > 40 ? s.substring(0, 40) + "…" : s);
+            }
+        }
+        CharSequence desc = view.getContentDescription();
+        if (desc != null && desc.length() > 0) {
+            w.name("content_desc").value(desc.toString());
+        }
+        if (ViewInspector.isTransparentBackground(view)) {
+            w.name("transparent_bg").value(true);
+        }
+
+        float sx = view.getScaleX();
+        float sy = view.getScaleY();
+        int bw = Math.round(view.getWidth() * Math.abs(sx));
+        int bh = Math.round(view.getHeight() * Math.abs(sy));
+        w.name("bounds").beginObject();
+        w.name("left").value(locX);
+        w.name("top").value(locY);
+        w.name("right").value(locX + Math.max(0, bw));
+        w.name("bottom").value(locY + Math.max(0, bh));
+        w.endObject();
+        w.name("visible").value(isViewActuallyVisible(view, scratchRect));
+
+        if (includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
+            w.name("properties");
+            ViewInspector.writeJsonArray(w, ViewInspector.collectProperties(view));
+        }
+
+        w.name("children").beginArray();
+        if (depth < 64 && budget[0] > 0) {
+            java.util.Set<View> embeddedInterop = null;
+            if (ComposeInspector.isComposeHostView(view)) {
+                embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
+                ComposeInspector.writeComposeChildren(
+                        w, view, locX, locY, fragmentMap, embeddedInterop, depth, budget,
+                        includeProperties, propertyNodeId, scratchLoc, scratchRect);
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) view;
+                int count = vg.getChildCount();
+                if (count > 0) {
+                    boolean needsZSort = false;
+                    float prevZ = Float.NEGATIVE_INFINITY;
+                    for (int i = 0; i < count; i++) {
+                        View child = vg.getChildAt(i);
+                        if (child == null) continue;
+                        float z = child.getZ();
+                        if (z < prevZ) {
+                            needsZSort = true;
+                            break;
+                        }
+                        prevZ = z;
+                    }
+                    if (needsZSort) {
+                        View[] sorted = new View[count];
+                        int n = 0;
+                        for (int i = 0; i < count; i++) {
+                            View child = vg.getChildAt(i);
+                            if (child != null) sorted[n++] = child;
+                        }
+                        Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
+                        for (int i = 0; i < n && budget[0] > 0; i++) {
+                            if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
+                            writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget,
+                                    includeProperties, propertyNodeId, scratchLoc, scratchRect);
+                        }
+                    } else {
+                        for (int i = 0; i < count && budget[0] > 0; i++) {
+                            View child = vg.getChildAt(i);
+                            if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
+                                writeViewNode(w, child, fragmentMap, depth + 1, budget,
+                                        includeProperties, propertyNodeId, scratchLoc, scratchRect);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.endArray();
+        w.endObject();
     }
 
     public static JSONObject collectSnapshot(WindowContext ctx) throws JSONException {
@@ -505,9 +719,12 @@ public final class WindowCollector {
     }
 
     private static boolean isViewActuallyVisible(View view) {
+        return isViewActuallyVisible(view, new Rect());
+    }
+
+    private static boolean isViewActuallyVisible(View view, Rect visRect) {
         if (view == null || !view.isShown() || view.getAlpha() <= 0f) return false;
         if (view.getWidth() <= 0 || view.getHeight() <= 0) return false;
-        Rect visRect = new Rect();
         return view.getGlobalVisibleRect(visRect) && visRect.width() > 0 && visRect.height() > 0;
     }
 

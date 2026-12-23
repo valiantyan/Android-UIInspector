@@ -3,19 +3,154 @@ use crate::views::theme::{GlassPalette, glass_chip};
 use crate::views::{panel_frame, window_kind_style};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
 };
 use gpui_component::input::Input;
-use inspector_protocol::{NodeKind, UiNode};
+use inspector_protocol::{NodeKind, UiNode, WindowKind};
 use std::collections::HashSet;
+use std::sync::Arc;
+
+const TREE_ROW_HEIGHT: f32 = 26.0;
+
+#[derive(Debug, Clone)]
+pub(crate) enum TreeRowItem {
+    WindowHeader {
+        w_idx: usize,
+        root_id: u64,
+        kind: WindowKind,
+        title: String,
+        fqcn: String,
+    },
+    Node {
+        node_id: u64,
+        depth: usize,
+        simple_name: String,
+        res_id_name: Option<String>,
+        fragment_name: Option<String>,
+        text_preview: Option<String>,
+        kind: NodeKind,
+        visible: bool,
+        has_children: bool,
+        collapsed: bool,
+        is_direct_match: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeCacheKey {
+    snapshot_gen: u64,
+    collapsed_gen: u64,
+    query: String,
+    compact_system: bool,
+    hide_invisible: bool,
+    quick_filter: TreeQuickFilter,
+    selected_wrapper_id: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct CachedTreeModel {
+    key: Option<TreeCacheKey>,
+    rows: Arc<Vec<TreeRowItem>>,
+    match_count: usize,
+    node_id_to_row_idx: std::collections::HashMap<u64, usize>,
+}
 
 struct FlatRow<'a> {
     node: &'a UiNode,
     depth: usize,
     has_children: bool,
     collapsed: bool,
-    /// False when included only as an ancestor providing structural context for a matching child.
     is_direct_match: bool,
+}
+
+fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
+    let query = app.tree_filter_text.trim().to_ascii_lowercase();
+    let selected_wrapper_id = if app.compact_system_tree {
+        app.selected_node_id.filter(|&sel| {
+            app.snapshot.as_ref().is_some_and(|snap| {
+                snap.windows.iter().any(|win| {
+                    find_android_content(&win.root).is_some_and(|content| {
+                        content.find_node(sel).is_none() && win.root.find_node(sel).is_some()
+                    })
+                })
+            })
+        })
+    } else {
+        None
+    };
+
+    let next_key = TreeCacheKey {
+        snapshot_gen: app.snapshot_gen,
+        collapsed_gen: app.collapsed_gen,
+        query: query.clone(),
+        compact_system: app.compact_system_tree,
+        hide_invisible: app.hide_invisible_nodes,
+        quick_filter: app.tree_quick_filter,
+        selected_wrapper_id,
+    };
+
+    if app.cached_tree.key.as_ref() == Some(&next_key) {
+        return (app.cached_tree.rows.clone(), app.cached_tree.match_count);
+    }
+
+    let mut items: Vec<TreeRowItem> = Vec::new();
+    let mut node_id_to_row_idx = std::collections::HashMap::new();
+    let mut match_count = 0usize;
+    let filtering = !query.is_empty() || app.tree_quick_filter != TreeQuickFilter::All;
+
+    if let Some(snap) = &app.snapshot {
+        for (w_idx, win) in snap.windows.iter().enumerate() {
+            let root =
+                effective_window_root(&win.root, app.compact_system_tree, app.selected_node_id);
+            let mut rows = Vec::new();
+            collect_window_rows_filtered(
+                root,
+                &app.collapsed_nodes,
+                &query,
+                app.hide_invisible_nodes,
+                app.tree_quick_filter,
+                &mut rows,
+            );
+            if filtering && rows.is_empty() {
+                continue;
+            }
+            if filtering {
+                match_count += rows.iter().filter(|r| r.is_direct_match).count();
+            }
+            items.push(TreeRowItem::WindowHeader {
+                w_idx,
+                root_id: root.node_id,
+                kind: win.kind,
+                title: win.title.clone(),
+                fqcn: inspector_source::normalize_fqcn(&win.title),
+            });
+            for r in rows {
+                node_id_to_row_idx.insert(r.node.node_id, items.len());
+                items.push(TreeRowItem::Node {
+                    node_id: r.node.node_id,
+                    depth: r.depth,
+                    simple_name: r.node.simple_name.clone(),
+                    res_id_name: r.node.res_id_name.clone(),
+                    fragment_name: r.node.fragment_name.clone(),
+                    text_preview: r.node.text_preview.clone(),
+                    kind: r.node.kind,
+                    visible: r.node.visible,
+                    has_children: r.has_children,
+                    collapsed: r.collapsed,
+                    is_direct_match: r.is_direct_match,
+                });
+            }
+        }
+    }
+
+    let arc_items = Arc::new(items);
+    app.cached_tree = CachedTreeModel {
+        key: Some(next_key),
+        rows: arc_items.clone(),
+        match_count,
+        node_id_to_row_idx,
+    };
+    (arc_items, match_count)
 }
 
 /// Returns direct search hit node IDs in display order (used by Cmd+G / Shift+Cmd+G cycling).
@@ -84,6 +219,17 @@ pub fn first_visible_child_id(node: &UiNode, hide_invisible: bool) -> Option<u64
 
 pub fn visible_parent_id(app: &InspectorApp, node_id: u64) -> Option<u64> {
     let snap = app.snapshot.as_ref()?;
+    if let Some(idx) = &app.snapshot_index {
+        let pid = idx.parent_id(node_id)?;
+        let win_idx = idx.window_idx(node_id)?;
+        let win = snap.windows.get(win_idx)?;
+        let eff_root =
+            effective_window_root(&win.root, app.compact_system_tree, app.selected_node_id);
+        if eff_root.node_id == node_id {
+            return None;
+        }
+        return Some(pid);
+    }
     for win in &snap.windows {
         let eff_root =
             effective_window_root(&win.root, app.compact_system_tree, app.selected_node_id);
@@ -127,133 +273,116 @@ fn find_android_content(node: &UiNode) -> Option<&UiNode> {
 pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
     let query = app.tree_filter_text.trim().to_ascii_lowercase();
+    let filtering = !query.is_empty() || app.tree_quick_filter != TreeQuickFilter::All;
     let selected_id = app.selected_node_id;
+    let has_source = app.has_valid_source_root();
 
-    let mut flat_items: Vec<AnyElement> = Vec::new();
-    let mut selected_item_index: Option<usize> = None;
-    let mut match_count: usize = 0;
-
-    if let Some(snap) = &app.snapshot {
-        for (w_idx, win) in snap.windows.iter().enumerate() {
-            let root = effective_window_root(&win.root, app.compact_system_tree, selected_id);
-            let mut rows = Vec::new();
-            collect_window_rows_filtered(
-                root,
-                &app.collapsed_nodes,
-                &query,
-                app.hide_invisible_nodes,
-                app.tree_quick_filter,
-                &mut rows,
-            );
-            let filtering = !query.is_empty() || app.tree_quick_filter != TreeQuickFilter::All;
-            if filtering && rows.is_empty() {
-                continue;
-            }
-            if filtering {
-                match_count += rows.iter().filter(|r| r.is_direct_match).count();
-            }
-
-            let (win_tag, win_bg, win_border, win_fg) = window_kind_style(p, win.kind);
-            let win_fqcn = inspector_source::normalize_fqcn(&win.title);
-            let win_root_id = root.node_id;
-            let header = div()
-                .id(SharedString::from(format!("win-hdr-{w_idx}")))
-                .px_2p5()
-                .py_1p5()
-                .mt(if w_idx == 0 { px(0.0) } else { px(8.0) })
-                .rounded(px(10.0))
-                .bg(p.subcard_bg)
-                .border_1()
-                .border_color(p.border_hairline)
-                .hover(move |s| s.bg(p.subcard_hover).border_color(p.border_strong))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_node(win_root_id, window, cx);
-                }))
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.accent_text)
-                        .truncate()
-                        .child(format!("Window #{} · {}", w_idx + 1, win.title)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .children(app.has_valid_source_root().then(|| {
-                            div()
-                                .id(SharedString::from(format!("win-jump-{w_idx}")))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(p.accent_soft_bg)
-                                .border_1()
-                                .border_color(p.accent_soft_border)
-                                .hover(move |s| s.bg(p.accent_soft_border))
-                                .text_color(p.accent_text)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.jump_to_fqcn(&win_fqcn, win_tag, window, cx);
-                                }))
-                                .child("↗")
-                        }))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(win_bg)
-                                .border_1()
-                                .border_color(win_border)
-                                .text_color(win_fg)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(win_tag),
-                        ),
-                );
-            flat_items.push(header.into_any_element());
-
-            for r in rows {
-                let is_sel = selected_id == Some(r.node.node_id);
-                let is_dirty = app.dirty_nodes.contains(&r.node.node_id);
-                if is_sel {
-                    selected_item_index = Some(flat_items.len());
-                }
-                flat_items
-                    .push(render_row(p, r, is_sel, is_dirty, filtering, cx).into_any_element());
-            }
-        }
-    }
+    let (items, match_count) = ensure_tree_model(app);
+    let total_rows = items.len();
 
     if app.pending_scroll_to_selected {
         app.pending_scroll_to_selected = false;
-        if let Some(ix) = selected_item_index {
-            app.tree_scroll_handle.scroll_to_item(ix);
+        if let Some(sel) = selected_id
+            && let Some(&ix) = app.cached_tree.node_id_to_row_idx.get(&sel)
+        {
+            app.tree_uniform_scroll
+                .scroll_to_item(ix, ScrollStrategy::Center);
         }
     }
 
-    if !query.is_empty() && match_count == 0 {
-        flat_items.push(
-            div()
-                .p_4()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .child(format!("没有匹配 \"{query}\" 的控件（按 Esc 清除搜索）"))
-                .into_any_element(),
-        );
-    }
+    let app_entity = cx.entity();
+    let hover_entity = app.canvas_hover.clone();
+    let dirty_nodes = Arc::new(app.dirty_nodes.clone());
+    let items_for_list = items.clone();
+
+    let tree_list_el: AnyElement = if !query.is_empty() && match_count == 0 {
+        div()
+            .p_4()
+            .text_xs()
+            .text_color(p.text_secondary)
+            .child(format!("没有匹配 \"{query}\" 的控件（按 Esc 清除搜索）"))
+            .into_any_element()
+    } else {
+        uniform_list(
+            "hierarchy-scroll",
+            total_rows,
+            move |range, _window, _cx| {
+                range
+                    .map(|ix| {
+                        let Some(item) = items_for_list.get(ix) else {
+                            return div().h(px(TREE_ROW_HEIGHT)).into_any_element();
+                        };
+                        match item {
+                            TreeRowItem::WindowHeader {
+                                w_idx,
+                                root_id,
+                                kind,
+                                title,
+                                fqcn,
+                            } => render_window_header(
+                                p,
+                                *w_idx,
+                                *root_id,
+                                *kind,
+                                title,
+                                fqcn,
+                                has_source,
+                                app_entity.clone(),
+                            )
+                            .into_any_element(),
+                            TreeRowItem::Node {
+                                node_id,
+                                depth,
+                                simple_name,
+                                res_id_name,
+                                fragment_name,
+                                text_preview,
+                                kind,
+                                visible,
+                                has_children,
+                                collapsed,
+                                is_direct_match,
+                            } => render_row(
+                                p,
+                                *node_id,
+                                *depth,
+                                simple_name,
+                                res_id_name.as_deref(),
+                                fragment_name.as_deref(),
+                                text_preview.as_deref(),
+                                *kind,
+                                *visible,
+                                *has_children,
+                                *collapsed,
+                                *is_direct_match,
+                                selected_id == Some(*node_id),
+                                dirty_nodes.contains(node_id),
+                                filtering,
+                                app_entity.clone(),
+                                hover_entity.clone(),
+                            )
+                            .into_any_element(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&app.tree_uniform_scroll)
+        .flex_1()
+        .min_h(px(0.0))
+        .into_any_element()
+    };
 
     let breadcrumb_items: Vec<(u64, String)> = app
         .selected_node_id
-        .and_then(|id| app.snapshot.as_ref()?.node_path_with_window(id))
+        .and_then(|id| {
+            let snap = app.snapshot.as_ref()?;
+            if let Some(idx) = &app.snapshot_index {
+                idx.node_path_with_window(snap, id)
+            } else {
+                snap.node_path_with_window(id)
+            }
+        })
         .map(|(_, chain)| {
             chain
                 .into_iter()
@@ -317,6 +446,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
             ))
     });
 
+    let hover_for_leave = app.canvas_hover.clone();
     panel_frame(p)
         .size_full()
         .child(
@@ -468,57 +598,150 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
         )
         .child(
             div()
-                .id("hierarchy-scroll")
-                .track_scroll(&app.tree_scroll_handle)
+                .id("hierarchy-scroll-host")
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_scroll()
-                .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                    if !*hovered && this.hover_node_id.is_some() {
-                        this.hover_node_id = None;
-                        cx.notify();
+                .flex()
+                .flex_col()
+                .on_hover(move |hovered: &bool, _window, cx| {
+                    if !*hovered {
+                        hover_for_leave.update(cx, |s, cx| {
+                            if s.hover_node_id.is_some() {
+                                s.hover_node_id = None;
+                                cx.notify();
+                            }
+                        });
                     }
-                }))
-                .child(
-                    div()
-                        .min_w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .children(flat_items),
-                ),
+                })
+                .child(tree_list_el),
         )
         .children(breadcrumb_bar)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_window_header(
+    p: GlassPalette,
+    w_idx: usize,
+    win_root_id: u64,
+    kind: WindowKind,
+    title: &str,
+    win_fqcn: &str,
+    has_source: bool,
+    app_entity: gpui::Entity<InspectorApp>,
+) -> impl IntoElement {
+    let (win_tag, win_bg, win_border, win_fg) = window_kind_style(p, kind);
+    let win_fqcn_owned = win_fqcn.to_string();
+    let app_for_click = app_entity.clone();
+    let app_for_jump = app_entity;
+    div()
+        .id(SharedString::from(format!("win-hdr-{w_idx}")))
+        .h(px(TREE_ROW_HEIGHT))
+        .w_full()
+        .px_2p5()
+        .rounded(px(8.0))
+        .bg(p.subcard_bg)
+        .border_1()
+        .border_color(p.border_hairline)
+        .hover(move |s| s.bg(p.subcard_hover).border_color(p.border_strong))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .on_click(move |_, window, cx| {
+            app_for_click.update(cx, |this, cx| {
+                this.select_node(win_root_id, window, cx);
+            });
+        })
+        .child(
+            div()
+                .min_w_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.accent_text)
+                .truncate()
+                .child(format!("Window #{} · {title}", w_idx + 1)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .children(has_source.then(|| {
+                    div()
+                        .id(SharedString::from(format!("win-jump-{w_idx}")))
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(p.accent_soft_bg)
+                        .border_1()
+                        .border_color(p.accent_soft_border)
+                        .hover(move |s| s.bg(p.accent_soft_border))
+                        .text_color(p.accent_text)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let fqcn = win_fqcn_owned.clone();
+                            app_for_jump.update(cx, |this, cx| {
+                                this.jump_to_fqcn(&fqcn, win_tag, window, cx);
+                            });
+                        })
+                        .child("↗")
+                }))
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(win_bg)
+                        .border_1()
+                        .border_color(win_border)
+                        .text_color(win_fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(win_tag),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     p: GlassPalette,
-    row: FlatRow<'_>,
+    node_id: u64,
+    depth: usize,
+    simple_name: &str,
+    res_id_name: Option<&str>,
+    fragment_name: Option<&str>,
+    text_preview: Option<&str>,
+    kind: NodeKind,
+    visible: bool,
+    has_children: bool,
+    collapsed: bool,
+    is_direct_match: bool,
     selected: bool,
     dirty: bool,
     searching: bool,
-    cx: &mut Context<InspectorApp>,
-) -> impl IntoElement + use<> {
-    let node_id = row.node.node_id;
-    let indent = (row.depth as f32) * 12.0;
+    app_entity: gpui::Entity<InspectorApp>,
+    hover_entity: gpui::Entity<crate::state::CanvasHoverState>,
+) -> impl IntoElement {
+    let indent = (depth as f32) * 12.0;
 
     let mut label = String::new();
     if selected {
         label.push_str("● ");
     }
-    label.push_str(&row.node.simple_name);
-    if let Some(id) = &row.node.res_id_name {
+    label.push_str(simple_name);
+    if let Some(id) = res_id_name {
         label.push_str(&format!("  @id/{id}"));
     }
-    if let Some(frag) = &row.node.fragment_name {
+    if let Some(frag) = fragment_name {
         let short_frag = frag.rsplit('.').next().unwrap_or(frag);
         label.push_str(&format!("  [Fragment:{short_frag}]"));
     }
-    if let Some(txt) = &row.node.text_preview {
+    if let Some(txt) = text_preview {
         label.push_str(&format!("  \"{txt}\""));
     }
 
-    let special_badge = match row.node.kind {
+    let special_badge = match kind {
         NodeKind::XmlView => None,
         NodeKind::CustomView => {
             Some(("Custom", p.amber_soft_bg, p.amber_soft_border, p.amber_text))
@@ -532,37 +755,45 @@ fn render_row(
     };
 
     let row_id = SharedString::from(format!("tree-node-{node_id}"));
+    let app_for_select = app_entity.clone();
+    let app_for_toggle = app_entity;
     let row_el = div()
         .id(row_id.clone())
         .role(Role::TreeItem)
         .accessibility_id(row_id)
-        .aria_label(label.clone())
+        .aria_label(label)
         .aria_selected(selected)
-        .min_w_full()
+        .h(px(TREE_ROW_HEIGHT))
+        .w_full()
         .pl(px(8.0 + indent))
         .pr_2p5()
-        .py_1()
-        .rounded(px(9.0))
+        .rounded(px(8.0))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
         .text_xs()
-        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-            if *hovered {
-                if this.hover_node_id != Some(node_id) {
-                    this.hover_node_id = Some(node_id);
+        .overflow_hidden()
+        .on_hover(move |hovered: &bool, _window, cx| {
+            // Update only the isolated canvas hover entity — zero full-window re-renders!
+            hover_entity.update(cx, |s, cx| {
+                if *hovered {
+                    if s.hover_node_id != Some(node_id) {
+                        s.hover_node_id = Some(node_id);
+                        cx.notify();
+                    }
+                } else if s.hover_node_id == Some(node_id) {
+                    s.hover_node_id = None;
                     cx.notify();
                 }
-            } else if this.hover_node_id == Some(node_id) {
-                this.hover_node_id = None;
-                cx.notify();
-            }
-        }))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_node(node_id, window, cx);
-        }));
+            });
+        })
+        .on_click(move |_, window, cx| {
+            app_for_select.update(cx, |this, cx| {
+                this.select_node(node_id, window, cx);
+            });
+        });
 
     let styled_row = if selected {
         row_el
@@ -573,14 +804,12 @@ fn render_row(
         row_el.hover(move |s| s.bg(p.row_hover_bg))
     };
 
-    let toggle_glyph = if !row.has_children {
+    let toggle_glyph = if !has_children {
         "·"
-    } else if searching {
+    } else if searching || !collapsed {
         "▾"
-    } else if row.collapsed {
-        "▸"
     } else {
-        "▾"
+        "▸"
     };
 
     let toggle_base = div()
@@ -592,13 +821,15 @@ fn render_row(
         } else {
             p.text_tertiary
         });
-    let toggle_el = if row.has_children && !searching {
+    let toggle_el = if has_children && !searching {
         toggle_base
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                this.toggle_collapse(node_id, cx);
-            }))
+                app_for_toggle.update(cx, |this, cx| {
+                    this.toggle_collapse(node_id, cx);
+                });
+            })
             .child(toggle_glyph)
     } else {
         toggle_base.child(toggle_glyph)
@@ -606,20 +837,22 @@ fn render_row(
 
     let name_color = if selected {
         p.text_primary
-    } else if searching && !row.is_direct_match {
+    } else if searching && !is_direct_match {
         p.text_tertiary
-    } else if searching && row.is_direct_match {
+    } else if searching && is_direct_match {
         p.accent_text
-    } else if row.node.visible {
+    } else if visible {
         p.text_primary
     } else {
         p.text_tertiary
     };
 
     let mut label_row = div()
+        .min_w_0()
         .flex()
         .items_center()
         .gap_1p5()
+        .overflow_hidden()
         .whitespace_nowrap()
         .child(toggle_el)
         .children(dirty.then(|| {
@@ -632,18 +865,18 @@ fn render_row(
         }))
         .child(
             div()
-                .font_weight(if selected || (searching && row.is_direct_match) {
+                .font_weight(if selected || (searching && is_direct_match) {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::NORMAL
                 })
                 .text_color(name_color)
-                .child(row.node.simple_name.clone()),
+                .child(simple_name.to_string()),
         );
-    if let Some(id) = &row.node.res_id_name {
+    if let Some(id) = res_id_name {
         label_row = label_row.child(div().text_color(p.accent_text).child(format!("@id/{id}")));
     }
-    if let Some(frag) = &row.node.fragment_name {
+    if let Some(frag) = fragment_name {
         let short_frag = frag.rsplit('.').next().unwrap_or(frag);
         label_row = label_row.child(
             div()
@@ -651,7 +884,7 @@ fn render_row(
                 .child(format!("[Fragment:{short_frag}]")),
         );
     }
-    if let Some(txt) = &row.node.text_preview {
+    if let Some(txt) = text_preview {
         label_row = label_row.child(div().text_color(p.amber_text).child(format!("\"{txt}\"")));
     }
 
@@ -839,6 +1072,10 @@ fn node_matches_token(node: &UiNode, q: &str) -> bool {
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains(q))
         || node
+            .content_desc
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
+        || node
             .compose_source
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains(q))
@@ -863,6 +1100,8 @@ mod tests {
             fragment_name: None,
             compose_source: None,
             text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
             bounds: Rect::default(),
             visible: true,
             properties: Vec::new(),
@@ -888,5 +1127,12 @@ mod tests {
             .map(|r| (r.node.node_id, r.is_direct_match))
             .collect();
         assert_eq!(ids, vec![(2, false), (3, false), (4, true)]);
+    }
+
+    #[test]
+    fn skeleton_content_desc_matches_search_without_properties() {
+        let mut icon = mk(9, "ImageView", None, vec![]);
+        icon.content_desc = Some("Back Button".into());
+        assert!(node_matches(&icon, "back button"));
     }
 }

@@ -1,11 +1,13 @@
 package dev.aui.agent;
 
+import android.util.JsonWriter;
 import android.view.View;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -24,6 +26,7 @@ public final class ComposeInspector {
     private static final ConcurrentHashMap<String, Object> METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Object> FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ClassLoader, Object> POSITION_METHOD_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Boolean> COMPOSE_HOST_CACHE = new ConcurrentHashMap<>();
 
     private static final class SemanticsInfo {
         String text;
@@ -39,12 +42,136 @@ public final class ComposeInspector {
     private ComposeInspector() {}
 
     public static boolean isComposeHostView(View view) {
-        Class<?> c = view.getClass();
+        Class<?> cls = view.getClass();
+        Boolean cached = COMPOSE_HOST_CACHE.get(cls);
+        if (cached != null) return cached;
+        boolean found = false;
+        Class<?> c = cls;
         while (c != null) {
-            if (COMPOSE_VIEW_CLASS.equals(c.getName())) return true;
+            if (COMPOSE_VIEW_CLASS.equals(c.getName())) {
+                found = true;
+                break;
+            }
             c = c.getSuperclass();
         }
-        return false;
+        if (COMPOSE_HOST_CACHE.size() < 512) {
+            COMPOSE_HOST_CACHE.put(cls, found);
+        }
+        return found;
+    }
+
+    public static JSONArray collectPropertiesForNode(Object layoutNode) throws JSONException {
+        if (layoutNode == null) return new JSONArray();
+        int[] bounds = extractBounds(layoutNode, 0, 0);
+        SemanticsInfo sem = extractSemanticsInfo(layoutNode);
+        String sourceHint = extractComposeSourceHint(layoutNode);
+        return collectComposeProperties(layoutNode, bounds, sem, sourceHint);
+    }
+
+    public static void writeComposeChildren(
+            JsonWriter w,
+            View composeView,
+            int hostLeft,
+            int hostTop,
+            Map<View, String> fragmentMap,
+            java.util.Set<View> embeddedInteropViews,
+            int viewDepth,
+            int[] budget,
+            boolean includeProperties,
+            long propertyNodeId,
+            int[] scratchLoc,
+            android.graphics.Rect scratchRect
+    ) {
+        try {
+            Object rootLayoutNode = getRootLayoutNode(composeView);
+            if (rootLayoutNode == null) return;
+            writeLayoutNode(
+                    w, rootLayoutNode, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
+                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void writeLayoutNode(
+            JsonWriter w,
+            Object layoutNode,
+            int hostLeft,
+            int hostTop,
+            int depth,
+            Map<View, String> fragmentMap,
+            java.util.Set<View> embeddedInteropViews,
+            int viewDepth,
+            int[] budget,
+            boolean includeProperties,
+            long propertyNodeId,
+            int[] scratchLoc,
+            android.graphics.Rect scratchRect
+    ) throws IOException, JSONException {
+        if (layoutNode == null || depth > 48 || budget[0] <= 0) return;
+        budget[0]--;
+
+        long nodeId = NodeRegistry.idFor(layoutNode);
+        int[] bounds = extractBounds(layoutNode, hostLeft, hostTop);
+        SemanticsInfo sem = extractSemanticsInfo(layoutNode);
+        String textPreview = sem.text;
+        String sourceHint = extractComposeSourceHint(layoutNode);
+        String simpleName = formatComposeSimpleName(sem, sourceHint);
+
+        Object placedObj = invokeZeroArg(layoutNode, "isPlaced");
+        boolean hasArea = bounds[2] > bounds[0] && bounds[3] > bounds[1];
+        boolean visible = (placedObj instanceof Boolean)
+                ? (((Boolean) placedObj) && hasArea)
+                : hasArea;
+
+        w.beginObject();
+        w.name("node_id").value(nodeId);
+        w.name("kind").value("ComposeNode");
+        w.name("class_name").value(layoutNode.getClass().getName());
+        w.name("simple_name").value(simpleName);
+        if (sem.testTag != null && !sem.testTag.isEmpty()) {
+            w.name("res_id_name").value(sem.testTag);
+        }
+        if (sourceHint != null) {
+            w.name("compose_source").value(sourceHint);
+        }
+        if (textPreview != null && !textPreview.isEmpty()) {
+            w.name("text_preview").value(textPreview);
+        }
+        w.name("bounds");
+        w.beginObject();
+        w.name("left").value(bounds[0]);
+        w.name("top").value(bounds[1]);
+        w.name("right").value(bounds[2]);
+        w.name("bottom").value(bounds[3]);
+        w.endObject();
+        w.name("visible").value(visible);
+
+        if (includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
+            w.name("properties");
+            ViewInspector.writeJsonArray(w, collectComposeProperties(layoutNode, bounds, sem, sourceHint));
+        }
+
+        w.name("children").beginArray();
+        Object interopHolder = invokeZeroArg(layoutNode, "getInteropViewFactoryHolder$ui_release");
+        if (interopHolder == null) {
+            interopHolder = readField(layoutNode, "interopViewFactoryHolder");
+        }
+        if (interopHolder instanceof View && viewDepth < 64 && budget[0] > 0) {
+            View holderView = (View) interopHolder;
+            if (embeddedInteropViews != null) {
+                embeddedInteropViews.add(holderView);
+            }
+            WindowCollector.writeViewNode(
+                    w, holderView, fragmentMap, viewDepth + 1, budget,
+                    includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        }
+        for (Object child : getLayoutChildren(layoutNode)) {
+            if (budget[0] <= 0) break;
+            writeLayoutNode(
+                    w, child, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
+                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        }
+        w.endArray();
+        w.endObject();
     }
 
     private static Object getRootLayoutNode(View composeView) {

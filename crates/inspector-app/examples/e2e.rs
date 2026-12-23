@@ -110,8 +110,22 @@ fn main() {
     );
     println!("[3] JVMTI attach + probe reuse verified");
 
-    // 3. Snapshot, Screenshot Format (JPEG or PNG), and Hit-Test
+    // 3. Snapshot Skeleton, Screenshot Format (JPEG or PNG), On-Demand Props, and Hit-Test
+    let t_disc = Instant::now();
+    let _ = list_devices().expect("perf list_devices");
+    let _ = list_processes(&dev.serial).expect("perf list_processes");
+    let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
+    println!("[Perf] Discovery (devices + processes + track-jdwp): {disc_ms:.1}ms");
+
+    let t_reuse = Instant::now();
+    let (session_reuse, _) = InspectorSession::connect_auto(&dev, &target).expect("perf reuse");
+    let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
+    drop(session_reuse);
+    println!("[Perf] Direct localabstract reconnect (zero adb forward): {reuse_ms:.1}ms");
+
+    let t_snap = Instant::now();
     let (snap, shot) = session.fetch_snapshot().expect("fetch_snapshot");
+    let first_snap_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
     assert!(!snap.windows.is_empty(), "Snapshot has 0 windows");
     assert!(
         is_valid_image(&shot),
@@ -122,8 +136,12 @@ fn main() {
     for w in &snap.windows {
         collect_nodes(&w.root, &mut nodes);
     }
+    assert!(
+        nodes.iter().all(|n| n.properties.is_empty()),
+        "Skeleton GetSnapshot should omit properties on all nodes when property_node_id is None"
+    );
     println!(
-        "[4] Snapshot OK: {} windows, {} nodes, screen {}x{} @{}x, shot={}KB",
+        "[4] Skeleton Snapshot OK in {first_snap_ms:.1}ms: {} windows, {} nodes, screen {}x{} @{}x, shot={}KB",
         snap.windows.len(),
         nodes.len(),
         snap.screen_width,
@@ -131,6 +149,45 @@ fn main() {
         snap.density,
         shot.len() / 1024
     );
+
+    // Check zero leaked `aui_` adb forward entries
+    let fwd_out = String::from_utf8_lossy(
+        &run_adb(&["-s", &dev.serial, "forward", "--list"]).unwrap_or_default(),
+    )
+    .to_string();
+    assert!(
+        !fwd_out.contains("aui_"),
+        "Found leaked adb forward entries: {fwd_out}"
+    );
+    println!("[Perf] Zero leaked adb forward entries verified");
+
+    // On-demand GetNodeProperties latency
+    let t_props = Instant::now();
+    let sample_props = session
+        .fetch_node_properties(nodes[0].node_id)
+        .expect("fetch_node_properties");
+    let props_ms = t_props.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        !sample_props.is_empty(),
+        "Expected non-empty node properties"
+    );
+    println!(
+        "[Perf] On-demand GetNodeProperties: {props_ms:.1}ms ({} props)",
+        sample_props.len()
+    );
+
+    // 20 consecutive skeleton snapshots p50/p95
+    let mut snap_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let (s, _) = session.fetch_snapshot().expect("bench snapshot");
+        assert!(!s.windows.is_empty());
+        snap_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    snap_times.sort_by(|a, b| a.total_cmp(b));
+    let p50 = snap_times[snap_times.len() / 2];
+    let p95 = snap_times[(snap_times.len() * 95 / 100).min(snap_times.len() - 1)];
+    println!("[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50={p50:.1}ms, p95={p95:.1}ms");
 
     let pick_target = nodes
         .iter()
@@ -195,7 +252,10 @@ fn main() {
             .find(|n| {
                 is_on_screen(n, &snap)
                     && n.kind != NodeKind::ComposeNode
-                    && n.properties.iter().any(|p| p.key == "alpha" && p.editable)
+                    && session
+                        .fetch_node_properties(n.node_id)
+                        .ok()
+                        .is_some_and(|ps| ps.iter().any(|p| p.key == "alpha" && p.editable))
             })
             .expect("No mutable View node found");
         verify_mutations_and_reset(
@@ -306,15 +366,14 @@ fn verify_mutations_and_reset(
     node_id: u64,
     edits: &[(&str, PropertyValue)],
 ) {
-    let (before_snap, _) = session.fetch_snapshot().expect("snapshot before edit");
-    let before_node = before_snap
-        .find_node(node_id)
-        .expect("node missing before edit");
+    let before_props = session
+        .fetch_node_properties(node_id)
+        .expect("props before edit");
+    assert!(!before_props.is_empty(), "node missing before edit");
     let originals: Vec<(&str, PropertyValue)> = edits
         .iter()
         .filter_map(|(k, _)| {
-            before_node
-                .properties
+            before_props
                 .iter()
                 .find(|p| p.key == *k)
                 .map(|p| (*k, p.value.clone()))
@@ -326,17 +385,11 @@ fn verify_mutations_and_reset(
             .set_property(node_id, k, v.clone())
             .unwrap_or_else(|e| panic!("set_property({k}) failed: {e}"));
     }
-    thread::sleep(Duration::from_millis(80));
-    let (after_snap, _) = session.fetch_snapshot().expect("snapshot after edit");
-    let after_node = after_snap
-        .find_node(node_id)
-        .expect("node missing after edit");
+    let after_props = session
+        .fetch_node_properties(node_id)
+        .expect("props after edit");
     for (k, expected) in edits {
-        let actual = after_node
-            .properties
-            .iter()
-            .find(|p| p.key == *k)
-            .map(|p| &p.value);
+        let actual = after_props.iter().find(|p| p.key == *k).map(|p| &p.value);
         assert_eq!(actual, Some(expected), "Mutation {k} did not take effect");
     }
 
@@ -346,17 +399,11 @@ fn verify_mutations_and_reset(
         "Expected >= {} restored",
         originals.len()
     );
-    thread::sleep(Duration::from_millis(80));
-    let (reset_snap, _) = session.fetch_snapshot().expect("snapshot after reset");
-    let reset_node = reset_snap
-        .find_node(node_id)
-        .expect("node missing after reset");
+    let reset_props = session
+        .fetch_node_properties(node_id)
+        .expect("props after reset");
     for (k, orig) in originals {
-        let actual = reset_node
-            .properties
-            .iter()
-            .find(|p| p.key == k)
-            .map(|p| &p.value);
+        let actual = reset_props.iter().find(|p| p.key == k).map(|p| &p.value);
         assert_eq!(actual, Some(&orig), "Property {k} did not restore exactly");
     }
 }

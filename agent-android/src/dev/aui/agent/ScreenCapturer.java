@@ -23,13 +23,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Composites all visible in-process windows (Activity, Dialog, PopupWindow) into a single
- * screen-aligned PNG. Prefers GPU-accurate PixelCopy (API 26+) off the main thread so hardware
- * clipping (CardView outlines, Compose shaders, Lottie) matches the physical display, falling
- * back cleanly to View.draw(Canvas) when a window surface is unavailable.
+ * screen-aligned JPEG. Uses a single-window zero-copy PixelCopy fast path and pooled reusable
+ * Bitmap/buffer instances to avoid 16MB per-snapshot native allocations.
  */
 public final class ScreenCapturer {
     private static final long PIXEL_COPY_TIMEOUT_MS = 600;
     private static volatile Handler pixelCopyHandler;
+
+    private static final Object POOL_LOCK = new Object();
+    private static Bitmap pooledBitmap;
+    private static ByteArrayOutputStream pooledBaos;
 
     private ScreenCapturer() {}
 
@@ -67,6 +70,65 @@ public final class ScreenCapturer {
         }
     }
 
+    public static void releasePools() {
+        synchronized (POOL_LOCK) {
+            if (pooledBitmap != null && !pooledBitmap.isRecycled()) {
+                pooledBitmap.recycle();
+            }
+            pooledBitmap = null;
+            pooledBaos = null;
+        }
+    }
+
+    private static Bitmap acquirePooledBitmap(int w, int h) {
+        synchronized (POOL_LOCK) {
+            if (pooledBitmap != null
+                    && !pooledBitmap.isRecycled()
+                    && pooledBitmap.getWidth() == w
+                    && pooledBitmap.getHeight() == h) {
+                Bitmap b = pooledBitmap;
+                pooledBitmap = null;
+                return b;
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    }
+
+    private static void returnPooledBitmap(Bitmap bmp) {
+        if (bmp == null || bmp.isRecycled()) return;
+        synchronized (POOL_LOCK) {
+            if (pooledBitmap == null) {
+                pooledBitmap = bmp;
+            } else {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static ByteArrayOutputStream acquireBaos() {
+        synchronized (POOL_LOCK) {
+            if (pooledBaos != null) {
+                ByteArrayOutputStream b = pooledBaos;
+                pooledBaos = null;
+                b.reset();
+                return b;
+            }
+        }
+        return new ByteArrayOutputStream(64 * 1024);
+    }
+
+    private static void returnBaos(ByteArrayOutputStream b) {
+        if (b == null) return;
+        // Drop oversized buffers (>2MB) to keep steady-state memory bounded
+        if (b.size() > 2 * 1024 * 1024) return;
+        synchronized (POOL_LOCK) {
+            if (pooledBaos == null) {
+                b.reset();
+                pooledBaos = b;
+            }
+        }
+    }
+
     /** Must be called on the main thread using the same WindowContext as WindowCollector.collectSnapshot(). */
     public static CapturePlan preparePlanOnMainThread(WindowCollector.WindowContext ctx) {
         int screenW = ctx.realSize[0];
@@ -85,7 +147,7 @@ public final class ScreenCapturer {
         int outW = Math.max(1, Math.round(screenW * scale));
         int outH = Math.max(1, Math.round(screenH * scale));
 
-        List<WindowTarget> targets = new ArrayList<>();
+        List<WindowTarget> targets = new ArrayList<>(ctx.roots.size());
         int[] loc = new int[2];
         for (View root : ctx.roots) {
             if (!WindowCollector.isVisibleWindowRoot(root)) {
@@ -101,9 +163,35 @@ public final class ScreenCapturer {
 
     /** Executes PixelCopy on the caller's background thread, falling back to View.draw on main thread. */
     public static byte[] executePlanOffMainThread(CapturePlan plan) {
-        Bitmap composite = Bitmap.createBitmap(plan.outW, plan.outH, Bitmap.Config.ARGB_8888);
+        // Fast path: single full-screen window -> PixelCopy directly into pooled Bitmap, zero composite copy
+        if (plan.targets.size() == 1) {
+            WindowTarget target = plan.targets.get(0);
+            int dstW = Math.max(1, Math.round(target.width * plan.scale));
+            int dstH = Math.max(1, Math.round(target.height * plan.scale));
+            if (target.left == 0 && target.top == 0 && dstW == plan.outW && dstH == plan.outH) {
+                Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
+                int status = tryPixelCopyInto(target, direct);
+                if (status == PixelCopy.SUCCESS) {
+                    byte[] jpeg = compressAndReturn(direct);
+                    return jpeg;
+                }
+                if (status == COPY_TIMED_OUT) {
+                    // Never reuse or recycle while an async PixelCopy may still write to it
+                    return null;
+                }
+                // Software fallback reusing the same bitmap
+                direct.eraseColor(Color.BLACK);
+                Canvas canvas = new Canvas(direct);
+                if (drawRootSoftwareFallback(direct, canvas, target, plan.scale)) {
+                    return compressAndReturn(direct);
+                }
+                return null;
+            }
+        }
+
+        Bitmap composite = acquirePooledBitmap(plan.outW, plan.outH);
+        composite.eraseColor(Color.BLACK);
         Canvas canvas = new Canvas(composite);
-        canvas.drawColor(Color.BLACK);
         boolean anyDrawTimedOut = false;
 
         for (WindowTarget target : plan.targets) {
@@ -112,35 +200,50 @@ public final class ScreenCapturer {
             int dstLeft = Math.round(target.left * plan.scale);
             int dstTop = Math.round(target.top * plan.scale);
 
-            Bitmap winBmp = tryPixelCopy(target, dstW, dstH);
-            if (winBmp != null) {
+            Bitmap winBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
+            int status = tryPixelCopyInto(target, winBmp);
+            if (status == PixelCopy.SUCCESS) {
                 canvas.drawBitmap(winBmp, dstLeft, dstTop, null);
                 winBmp.recycle();
-            } else if (!drawRootSoftwareFallback(composite, canvas, target, plan.scale)) {
-                anyDrawTimedOut = true;
-                break;
+            } else {
+                if (status != COPY_TIMED_OUT) {
+                    winBmp.recycle();
+                }
+                if (!drawRootSoftwareFallback(composite, canvas, target, plan.scale)) {
+                    anyDrawTimedOut = true;
+                    break;
+                }
             }
         }
 
-        // Never compress or recycle composite while a timed-out main-thread draw may still touch it
         if (anyDrawTimedOut) {
             return null;
         }
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
-        // JPEG 88 is ~5-10x faster and ~10x smaller than PNG on 1080x2400 screens across Android 8-16
-        composite.compress(Bitmap.CompressFormat.JPEG, 88, baos);
-        composite.recycle();
-        return baos.toByteArray();
+        return compressAndReturn(composite);
     }
 
-    private static Bitmap tryPixelCopy(WindowTarget target, int dstW, int dstH) {
+    private static byte[] compressAndReturn(Bitmap bmp) {
+        ByteArrayOutputStream baos = acquireBaos();
+        try {
+            // JPEG 88 is ~5-10x faster and ~10x smaller than PNG on 1080x2400 screens across Android 8-16
+            bmp.compress(Bitmap.CompressFormat.JPEG, 88, baos);
+            return baos.toByteArray();
+        } finally {
+            returnBaos(baos);
+            returnPooledBitmap(bmp);
+        }
+    }
+
+    private static final int COPY_TIMED_OUT = -1001;
+    private static final int COPY_UNAVAILABLE = -1002;
+
+    private static int tryPixelCopyInto(WindowTarget target, Bitmap bmp) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return null;
+            return COPY_UNAVAILABLE;
         }
         if (target.window == null && (target.surface == null || !target.surface.isValid())) {
-            return null;
+            return COPY_UNAVAILABLE;
         }
-        Bitmap bmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
         CountDownLatch latch = new CountDownLatch(1);
         AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
         boolean completed = false;
@@ -156,17 +259,13 @@ public final class ScreenCapturer {
                 PixelCopy.request(target.surface, bmp, listener, handler);
             }
             completed = latch.await(PIXEL_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            if (completed && copyResult.get() == PixelCopy.SUCCESS) {
-                return bmp;
+            if (completed) {
+                return copyResult.get();
             }
+            return COPY_TIMED_OUT;
         } catch (Throwable ignored) {
-            completed = true;
+            return COPY_UNAVAILABLE;
         }
-        // Never recycle a Bitmap while an async PixelCopy may still be writing to it after timeout
-        if (completed) {
-            bmp.recycle();
-        }
-        return null;
     }
 
     /** Returns false if the main-thread draw timed out and the caller must abandon `composite`. */

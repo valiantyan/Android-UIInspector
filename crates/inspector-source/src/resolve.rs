@@ -232,9 +232,9 @@ impl SourceIndex {
             });
         }
 
-        // Pass 2: scan ONLY files within the matching package directory to avoid full-repo I/O storms
+        // Pass 2: O(1) lookup within the matching package directory to avoid full-repo scans
         if let Some(hint) = pkg_hint.as_deref() {
-            if !self.package_dirs.contains(hint) {
+            let Some(indices) = self.files_by_package_dir.get(hint) else {
                 return best.map(|(_, path)| {
                     let line = find_class_decl_line(path, target_symbol)
                         .or_else(|| find_class_decl_line(path, outer_simple))
@@ -245,11 +245,9 @@ impl SourceIndex {
                         reason: format!("{label}: {fqcn}"),
                     }
                 });
-            }
-            for path in &self.code_files {
-                if !path_matches_pkg_hint(path, hint) {
-                    continue;
-                }
+            };
+            for &idx in indices {
+                let path = &self.code_files[idx];
                 if let Some(pkg) = pkg_dotted
                     && !file_declares_package(path, pkg)
                 {
@@ -412,7 +410,7 @@ impl SourceIndex {
         res_id: &str,
         module_hint: Option<&Path>,
     ) -> Option<SourceLocation> {
-        let hits = self.xml_id_index.get(res_id)?;
+        let hits = self.xml_id_index().get(res_id)?;
         let mut best: Option<(i32, &PathBuf, usize)> = None;
         for &(file_idx, line) in hits {
             let path = &self.layouts[file_idx];

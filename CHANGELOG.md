@@ -2,6 +2,37 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v2.0.0
+
+### 架构升级与全链路性能优化（#55）
+基于 `emulator-5554`（API 36，`com.example.inspectordemo`）实机压测与第一性原理重构，全面消除不必要的中间层、冗余采集与主线程空转：
+
+- **骨架快照 + 按需属性 + Fast Zlib 协议（跨端体积 ↓ 81.4×）**：
+  - `GetSnapshot` 默认仅传输轻量视图树骨架（含 `content_desc` 与 `transparent_bg` 命中测试位），不再急切序列化全部节点属性；新增 `GetNodeProperties` 仅在选中节点时按需采集（实机 **3.4 ms**），首屏/刷新在后台同任务合并选中节点属性零闪烁；
+  - 端侧 `WindowCollector` / `ComposeInspector` 改用流式 `JsonWriter` + `ExposedBaos` 复用，移除 `org.json` DOM 构造与逐节点 `Rect`/`int[2]` 分配；引入 `FRAME_JSON_ZLIB` 快速压缩帧，40 节点实测从 **156,769 B → 1,925 B（81.4× 更小）**；
+  - `inspector-protocol` 新增 `SnapshotIndex`，将重复 O(N) 树遍历降为 O(1) 元数据与 O(depth) 节点定位。
+- **直连 ADB Smart Socket（`127.0.0.1:5037`），彻底移除 CLI 子进程与 `adb forward`**：
+  - 新增零依赖 `inspector-adb::adb_client`，设备发现、进程列表（单帧 `track-jdwp`）、`host:track-devices`、logcat 流、探针部署（`sync:SEND` 内存直推，零 `$TMPDIR` 临时文件）与 `localabstract:` 探针直连全部走 TCP socket；
+  - 实机设备+进程发现从 **186.9 ms → 23.8 ms（7.9× 更快）**；热重连从 **~50–90 ms → 1.6–2.9 ms（30×+ 更快）**；彻底消除异常退出残留 `adb forward` 端口映射问题。
+- **端侧探针零空转、零周期 STW、截屏零拷贝池化**：
+  - `PageChangeObserver` 由每 400 ms 全树轮询改为事件驱动 `ViewTreeObserver`（`OnDraw` / `OnGlobalLayout`）+ 2 s 窗口名册轻量检查，静止 App 零树遍历；
+  - 移除 `GetSnapshot` 内周期性触发的 `JVMTI IterateThroughHeap` STW 全堆扫描；
+  - `ScreenCapturer` 新增单全屏窗口 `PixelCopy` 直出复用 `Bitmap` 快速路径，20× 连续截屏快照实机 **p50 = 18.5 ms / p95 = 22.0 ms**；
+  - `NodeRegistry` 零分配 lookup key + `Choreographer.awaitNextFrame` 精确帧同步，移除桌面端热改后 60 ms 盲睡。
+- **桌面端虚拟化渲染域隔离与事件驱动唤醒**：
+  - `hierarchy_tree` 与 `log_panel` 全面升级 GPUI `uniform_list` 虚拟化渲染（含 `CachedTreeModel` 与预计算 `stack_fqcn`）；
+  - 鼠标悬停与取色器状态隔离至独立 `CanvasHoverOverlay` 实体（仅创建一次，零每帧实体分配），悬停画布/树行零全窗重绘；
+  - 移除 220 ms 固定轮询泵，改为 `async-channel` coalesced 事件驱动唤醒（静置 0 次/秒唤醒）；
+  - 网络请求存储升级 `HashMap + VecDeque` O(1) 索引与 `delta_update` 增量合并（避免重复推送请求头/请求体）；独立网络窗口观察轻量 `NetworkSignal` 并在后台线程异步解析 >64 KB 响应体。
+- **源码索引无锁遍历与懒并行 XML 倒排**：
+  - `SourceIndex::build` 改为线程局部无锁聚合，冷启动零 XML 文件读取；仅在缺失 `source_layout_res` 时惰性并行构建 `@+id/` 倒排索引；Pass 2 类查找升级 `files_by_package_dir` O(1) 命中。
+
+### 端到端与稳定性验证
+- 质量门禁 `./scripts/check.sh`（38/38 单元测试、fmt、clippy `-D warnings`）与 `./scripts/build-agent.sh` 全部通过；
+- 实机 `examples/e2e.rs`（含 `[Perf]` 基准、属性热改/还原、`CustomView`、源码索引、零残留 `adb forward`）全部通过；
+- 桌面 `tests/desktop-inspector.e2e.ts`（11/11，17.92 s）与 `tests/network-curl-window.e2e.ts`（2/2，3.50 s）全部通过（同步修复模拟器 `ro.product.model` 下划线归一化与持久化 `show_all_bounds` / 首屏可见控件测试问题）；
+- 宿主空闲 RSS 稳定（106.2 MB → 106.1 MB），目标进程 PSS 稳定（64.7 MB）。
+
 ## v1.3.1
 
 ### 缺陷修复与性能优化

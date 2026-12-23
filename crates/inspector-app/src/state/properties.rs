@@ -1,11 +1,10 @@
-use super::session::decode_screenshot_image;
+use super::session::fetch_snapshot_with_selected_props;
 use super::{EditDiffRecord, InspectorApp, PropertyEditorEntry, StatusLevel};
 use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
 use inspector_protocol::{PropertyItem, PropertyValue};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 pub fn is_pixel_dimension_key(key: &str) -> bool {
     matches!(
@@ -413,13 +412,9 @@ impl InspectorApp {
             if seq_counter.load(Ordering::Acquire) != seq {
                 return Ok::<_, std::io::Error>(None);
             }
-            // Wait briefly for Android layout/draw pass before grabbing fresh synchronized frame
-            std::thread::sleep(Duration::from_millis(60));
-            if seq_counter.load(Ordering::Acquire) != seq {
-                return Ok(None);
-            }
-            let (snap, png) = session.fetch_snapshot()?;
-            let decoded = decode_screenshot_image(png, svg_renderer);
+            // Agent already synchronized on the next Choreographer frame; fetch skeleton + selected node props
+            let (snap, decoded) =
+                fetch_snapshot_with_selected_props(&session, Some(node_id), svg_renderer)?;
             Ok(Some((snap, decoded)))
         });
 
@@ -480,14 +475,14 @@ impl InspectorApp {
         };
         let epoch = self.session_gen;
         let svg_renderer = cx.svg_renderer();
+        let preferred_node = target_node.or(self.selected_node_id);
         let task = cx.background_executor().spawn(async move {
             let n = match target_node {
                 Some(node_id) => session.reset_node(node_id)?,
                 None => session.reset_all()?,
             };
-            std::thread::sleep(Duration::from_millis(60));
-            let (snap, png) = session.fetch_snapshot()?;
-            let decoded = decode_screenshot_image(png, svg_renderer);
+            let (snap, decoded) =
+                fetch_snapshot_with_selected_props(&session, preferred_node, svg_renderer)?;
             Ok::<_, std::io::Error>((n, snap, decoded))
         });
 

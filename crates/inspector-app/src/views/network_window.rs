@@ -38,6 +38,8 @@ const RESP_SCROLL_MAX_H: f32 = 380.0;
 const RESP_BOX_VPAD: f32 = 16.0;
 const COLLAPSED_CARD_ESTIMATE_H: f32 = 108.0;
 const LIST_OVERDRAW_PX: f32 = 240.0;
+/// Threshold above which JSON parsing / plain-line wrapping is offloaded off the GPUI main thread.
+const ASYNC_PARSE_THRESHOLD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MethodFilter {
@@ -156,6 +158,7 @@ enum CachedResponseBody {
         truncated: bool,
         widest_idx: usize,
     },
+    Parsing,
     Empty,
 }
 
@@ -191,6 +194,7 @@ struct NestedScrollDecision {
 pub struct NetworkWindowView {
     app: Entity<InspectorApp>,
     _app_obs: Subscription,
+    _net_sig_obs: Subscription,
     observed_app: ObservedAppState,
     search_input: Entity<InputState>,
     _search_sub: Subscription,
@@ -225,6 +229,14 @@ pub struct NetworkWindowView {
 impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_observed = ObservedAppState::from_app(app.read(cx));
+        let net_sig = app.read(cx).network_signal.clone();
+        let net_sig_obs = cx.observe(&net_sig, |this, _, cx| {
+            let next = ObservedAppState::from_app(this.app.read(cx));
+            if next != this.observed_app {
+                this.observed_app = next;
+                cx.notify();
+            }
+        });
         let app_obs = cx.observe(&app, |this, app, cx| {
             let next = ObservedAppState::from_app(app.read(cx));
             if next != this.observed_app {
@@ -253,6 +265,7 @@ impl NetworkWindowView {
         Self {
             app,
             _app_obs: app_obs,
+            _net_sig_obs: net_sig_obs,
             observed_app: initial_observed,
             search_input,
             _search_sub: search_sub,
@@ -371,7 +384,7 @@ impl NetworkWindowView {
             return;
         }
         if self.pinned_request_id.is_none() {
-            self.frozen_records = self.app.read(cx).network_records.iter().cloned().collect();
+            self.frozen_records = self.app.read(cx).network_records_snapshot();
         }
         self.pinned_request_id = Some(request_id);
         self.toast_text = Some("📌 已固定当前视图，新请求不会引起列表闪烁滚动".into());
@@ -420,7 +433,11 @@ impl NetworkWindowView {
         lines
     }
 
-    fn ensure_cached_response(&mut self, rec: &Arc<NetworkRecord>) -> CachedResponseBody {
+    fn ensure_cached_response(
+        &mut self,
+        rec: &Arc<NetworkRecord>,
+        cx: &mut Context<Self>,
+    ) -> CachedResponseBody {
         let req_id = rec.request_id;
         let expand_gen = self.json_expand_gens.get(&req_id).copied().unwrap_or(0);
         if let Some(entry) = self.resp_cache.get(&req_id)
@@ -457,6 +474,76 @@ impl NetworkWindowView {
                 }
                 other => return other.clone(),
             }
+        }
+
+        // Offload large (>64KB) response parsing off the GPUI main thread to eliminate frame drops
+        if !rec.response_body_binary
+            && let Some(raw) = rec.response_body.as_deref()
+            && raw.len() > ASYNC_PARSE_THRESHOLD_BYTES
+        {
+            let rec_for_bg = rec.clone();
+            let expanded_paths = self
+                .expanded_json_paths
+                .get(&req_id)
+                .cloned()
+                .unwrap_or_default();
+            self.resp_cache.insert(
+                req_id,
+                CachedResponseEntry {
+                    record: rec.clone(),
+                    body: CachedResponseBody::Parsing,
+                },
+            );
+            let task = cx.background_executor().spawn(async move {
+                let raw = rec_for_bg.response_body.as_deref().unwrap_or("");
+                let body = if let Some(json_val) = parse_response_json(raw) {
+                    let parsed = Arc::new(json_val);
+                    let (rows, truncated) =
+                        flatten_json_tree(&parsed, &expanded_paths, MAX_JSON_TREE_ROWS);
+                    let widest_idx = find_widest_json_row(&rows);
+                    CachedResponseBody::Json {
+                        parsed,
+                        expand_gen,
+                        rows: Arc::new(rows),
+                        truncated,
+                        widest_idx,
+                    }
+                } else {
+                    let (lines, truncated, widest_idx) = split_plain_display_lines(
+                        raw,
+                        MAX_PLAIN_DISPLAY_LINES,
+                        PLAIN_LINE_WRAP_CHARS,
+                    );
+                    CachedResponseBody::Plain {
+                        lines: Arc::new(lines),
+                        truncated,
+                        widest_idx,
+                    }
+                };
+                (rec_for_bg, body)
+            });
+            cx.spawn(async move |this, cx| {
+                let (rec_done, body) = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    let current_still_matches = this
+                        .resp_cache
+                        .get(&req_id)
+                        .is_some_and(|e| Arc::ptr_eq(&e.record, &rec_done));
+                    if current_still_matches {
+                        this.resp_cache.insert(
+                            req_id,
+                            CachedResponseEntry {
+                                record: rec_done,
+                                body,
+                            },
+                        );
+                        this.dirty_list_ids.insert(req_id);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return CachedResponseBody::Parsing;
         }
 
         let body = if rec.response_body_binary {
@@ -1345,26 +1432,48 @@ fn render_json_tree_row(
 
 impl Render for NetworkWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let app_ref = self.app.read(cx);
-        let p = app_ref.palette();
-        let mode = app_ref.connection_mode().cloned();
-        let is_read_only = matches!(mode, Some(ConnectionMode::ReadOnlyFallback { .. }));
-        let is_connected = app_ref.session.is_some();
-        let capturing = app_ref.network_capturing;
-        let total_records = app_ref.network_records.len();
-        let total_body_bytes = app_ref.network_total_body_bytes;
-
-        let target_label = app_ref
-            .selected_process_idx
-            .and_then(|i| app_ref.processes.get(i))
-            .map(|proc_info| format!("{} (PID {})", proc_info.package_name, proc_info.pid))
-            .or_else(|| {
-                app_ref
-                    .snapshot
-                    .as_ref()
-                    .map(|s| format!("{} (PID {})", s.package_name, s.pid))
-            })
-            .unwrap_or_else(|| "未连接进程".into());
+        let (
+            p,
+            is_read_only,
+            is_connected,
+            capturing,
+            total_records,
+            total_body_bytes,
+            target_label,
+            live_records,
+        ) = {
+            let app_ref = self.app.read(cx);
+            let p = app_ref.palette();
+            let mode = app_ref.connection_mode().cloned();
+            let is_read_only = matches!(mode, Some(ConnectionMode::ReadOnlyFallback { .. }));
+            let is_connected = app_ref.session.is_some();
+            let capturing = app_ref.network_capturing;
+            let total_records = app_ref.network_record_count();
+            let total_body_bytes = app_ref.network_total_body_bytes;
+            let target_label = app_ref
+                .selected_process_idx
+                .and_then(|i| app_ref.processes.get(i))
+                .map(|proc_info| format!("{} (PID {})", proc_info.package_name, proc_info.pid))
+                .or_else(|| {
+                    app_ref
+                        .snapshot
+                        .as_ref()
+                        .map(|s| format!("{} (PID {})", s.package_name, s.pid))
+                })
+                .unwrap_or_else(|| "未连接进程".into());
+            let live_records: VecDeque<Arc<NetworkRecord>> =
+                app_ref.network_records_snapshot().into_iter().collect();
+            (
+                p,
+                is_read_only,
+                is_connected,
+                capturing,
+                total_records,
+                total_body_bytes,
+                target_label,
+                live_records,
+            )
+        };
 
         // If records were cleared externally (e.g. process disconnected), drop stale freeze snapshot.
         let frozen_slice = if self.pinned_request_id.is_some() && !self.frozen_records.is_empty() {
@@ -1373,7 +1482,7 @@ impl Render for NetworkWindowView {
             None
         };
         let (source_records, hidden_new_count) =
-            resolve_source_records(&app_ref.network_records, frozen_slice);
+            resolve_source_records(&live_records, frozen_slice);
         let pinned_request_id = self.pinned_request_id;
 
         let query = self.search_text.trim().to_string();
@@ -1419,7 +1528,7 @@ impl Render for NetworkWindowView {
                 open_curl_map.insert(req_id, lines);
             }
             if self.expanded_resp_ids.contains(&req_id) {
-                let body = self.ensure_cached_response(&row.rec);
+                let body = self.ensure_cached_response(&row.rec, cx);
                 open_resp_map.insert(req_id, body);
                 let handle = self.resp_scroll_handles.entry(req_id).or_default().clone();
                 open_resp_handles.insert(req_id, handle);
@@ -3076,6 +3185,11 @@ impl Render for NetworkWindowView {
                                                             )
                                                             .into_any_element()
                                                     }
+                                                    CachedResponseBody::Parsing => div()
+                                                        .py_1()
+                                                        .text_color(p.text_secondary)
+                                                        .child("正在后台解析大响应体...")
+                                                        .into_any_element(),
                                                     CachedResponseBody::Empty => div()
                                                         .py_1()
                                                         .text_color(p.text_tertiary)
@@ -3201,6 +3315,7 @@ mod tests {
             response_body_binary: false,
             response_content_type: Some("application/json".into()),
             error: None,
+            delta_update: false,
         }
     }
 

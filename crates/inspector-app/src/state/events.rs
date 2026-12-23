@@ -1,9 +1,28 @@
-use super::{AppScreen, BusyOp, InspectorApp};
+use super::{AppScreen, BusyOp, InspectorApp, WakeSignal};
 use gpui::{Context, Window};
 use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
 
 const MAX_ADB_LOGS: usize = 250;
+
+/// Forwards items from a blocking `std::sync::mpsc::Receiver` into a pass-through receiver while
+/// firing a coalesced async wakeup signal so the GPUI event pump sleeps at 0% CPU when idle.
+pub(super) fn bridge_with_wake<T: Send + 'static>(
+    raw_rx: mpsc::Receiver<T>,
+    wake_tx: async_channel::Sender<WakeSignal>,
+) -> mpsc::Receiver<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(item) = raw_rx.recv() {
+            if tx.send(item).is_err() {
+                break;
+            }
+            let _ = wake_tx.try_send(WakeSignal);
+        }
+    });
+    rx
+}
 
 impl InspectorApp {
     pub fn push_adb_log(&mut self, level: LogLevel, source: &str, message: impl Into<String>) {
@@ -12,6 +31,7 @@ impl InspectorApp {
             source: source.to_string(),
             pid: None,
             message: message.into(),
+            stack_fqcn: None,
         });
     }
 
@@ -39,6 +59,10 @@ impl InspectorApp {
         self.logcat_rx = None;
     }
 
+    pub(super) fn install_session_event_rx(&mut self, raw_rx: mpsc::Receiver<SessionEvent>) {
+        self.event_rx = Some(bridge_with_wake(raw_rx, self.wake_tx.clone()));
+    }
+
     pub(super) fn start_logcat_for(&mut self, serial: &str, cx: &mut Context<Self>) {
         if self.logcat_serial.as_deref() == Some(serial) && self.logcat_watcher.is_some() {
             return;
@@ -48,9 +72,11 @@ impl InspectorApp {
         self.logcat_rx = None;
 
         let serial_owned = serial.to_string();
-        let task = cx
-            .background_executor()
-            .spawn(async move { LogcatWatcher::start(&serial_owned) });
+        let wake_tx = self.wake_tx.clone();
+        let task = cx.background_executor().spawn(async move {
+            let (watcher, raw_rx) = LogcatWatcher::start(&serial_owned);
+            (watcher, bridge_with_wake(raw_rx, wake_tx))
+        });
         let expected_serial = serial.to_string();
         cx.spawn(async move |this, cx| {
             let (watcher, rx) = task.await;
@@ -66,14 +92,14 @@ impl InspectorApp {
         .detach();
     }
 
-    /// Lightweight timer draining push events (`PageChanged`) from the attached Android agent.
+    /// Event-driven async pump draining `PageChanged`, `NetworkEvent`, USB hotplug, and logcat
+    /// with ZERO idle polling timer (0 wakeups/sec when idle).
     pub(super) fn start_event_pump(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let wake_rx = self.wake_rx.clone();
         cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(220))
-                    .await;
+            while wake_rx.recv().await.is_ok() {
                 let alive = this.update_in(cx, |this, window, cx| {
+                    let mut main_ui_dirty = false;
                     let mut latest_change: Option<String> = None;
                     let mut disconnected: Option<String> = None;
                     let mut incoming_net = Vec::new();
@@ -93,10 +119,15 @@ impl InspectorApp {
                         }
                     }
                     if !incoming_net.is_empty() {
+                        let prev_count = this.network_order.len();
                         for rec in incoming_net {
                             this.upsert_network_record(rec);
                         }
-                        cx.notify();
+                        this.notify_network_signal(cx);
+                        // Only re-render main window when toolbar badge count actually changes
+                        if this.network_order.len() != prev_count {
+                            main_ui_dirty = true;
+                        }
                     }
                     if let Some(reason) = disconnected {
                         this.session_gen = this.session_gen.wrapping_add(1);
@@ -116,7 +147,7 @@ impl InspectorApp {
                         );
                         this.status_text =
                             format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈");
-                        cx.notify();
+                        main_ui_dirty = true;
                     } else if let Some(reason) = latest_change
                         && this.auto_refresh
                     {
@@ -145,6 +176,7 @@ impl InspectorApp {
                         }
                     }
                     if !incoming_logs.is_empty() {
+                        let prev_unread = this.unread_error_count;
                         let target_pid = this.snapshot.as_ref().map(|s| s.pid);
                         let mut saw_target_fatal = false;
                         for entry in incoming_logs {
@@ -161,7 +193,14 @@ impl InspectorApp {
                                 super::StatusLevel::Warn,
                                 "检测到目标进程错误/崩溃日志，点击右下角「日志」查看",
                             );
+                            main_ui_dirty = true;
                         }
+                        if this.show_log_panel || this.unread_error_count != prev_unread {
+                            main_ui_dirty = true;
+                        }
+                    }
+
+                    if main_ui_dirty {
                         cx.notify();
                     }
                 });
