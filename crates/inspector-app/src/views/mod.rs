@@ -9,8 +9,9 @@ pub mod spacing_grid;
 pub mod toolbar;
 
 use gpui::{
-    App, ClickEvent, Div, InteractiveElement, ParentElement, Rgba, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    Anchor, App, ClickEvent, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, anchored, deferred, div, px, rgb,
 };
 use inspector_protocol::WindowKind;
 
@@ -77,4 +78,30 @@ pub fn action_btn(
     } else {
         base.child(label)
     }
+}
+
+/// Renders a floating popover panel in GPUI's deferred overlay pass so sibling
+/// rows and lower workspace panes can never paint over it, while clamping to
+/// the window viewport and closing on outside mouse-down.
+pub fn popover_surface(
+    anchor: Anchor,
+    offset: Point<Pixels>,
+    panel: Stateful<Div>,
+    on_dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    deferred(
+        anchored()
+            .anchor(anchor)
+            .offset(offset)
+            .snap_to_window_with_margin(px(8.0))
+            .child(
+                panel
+                    .occlude()
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(on_dismiss),
+            ),
+    )
+    .with_priority(100)
 }
