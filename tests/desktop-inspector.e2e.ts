@@ -399,4 +399,76 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
     expect(hasAgentSocket(truth.serial, truth.pid)).toBe(true);
   });
+
+  test('opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange
+    await connectWorkspace(app, desktop, screen, truth);
+    const ideBtn = screen.getByTestId('btn-ide');
+    const sourceBtn = screen.getByTestId('btn-workspace-source-root');
+    const targetBtn = screen.getByTestId('workspace-target-label');
+    const modeBadge = screen.getByTestId('workspace-mode-badge');
+    const idePopover = screen.getByTestId('popover-ide-menu');
+    const sourcePopover = screen.getByTestId('popover-source-menu');
+    const procPopover = screen.getByTestId('popover-process-switcher');
+
+    const modeBadgeBox = await modeBadge.boundingBox();
+    expect(modeBadgeBox).not.toBeNull();
+    const outsidePoint = {
+      x: Math.round(modeBadgeBox!.x + modeBadgeBox!.width * 0.5),
+      y: Math.round(modeBadgeBox!.y + modeBadgeBox!.height * 0.5),
+    };
+
+    // Act & Assert 1: Open IDE menu, verify placement below trigger and click-through occlusion over row 2
+    await ideBtn.tap();
+    await expect(idePopover).toBeVisible();
+    await expect(screen.getByTestId('ide-opt-browse')).toBeVisible();
+    const ideBtnBox = await ideBtn.boundingBox();
+    const idePopBox = await idePopover.boundingBox();
+    expect(ideBtnBox).not.toBeNull();
+    expect(idePopBox).not.toBeNull();
+    expect(idePopBox!.y).toBeGreaterThanOrEqual(ideBtnBox!.y + ideBtnBox!.height);
+
+    const ideOpt0 = screen.getByTestId('ide-opt-0');
+    if (await ideOpt0.isVisible()) {
+      await ideOpt0.tap();
+      await expect(idePopover).toBeHidden();
+      await expect(sourcePopover).toBeHidden();
+      await expect(screen.getByTestId('status-bar-text')).toContainText('代码跳转 IDE 已设为');
+    } else {
+      await ideBtn.tap();
+      await expect(idePopover).toBeHidden();
+    }
+
+    // Act & Assert 2: Re-clicking an open trigger closes its popover without reopening
+    await ideBtn.tap();
+    await expect(idePopover).toBeVisible();
+    await ideBtn.tap();
+    await expect(idePopover).toBeHidden();
+
+    // Act & Assert 3: Switching to another toolbar trigger closes previous popover in one click, and outside click dismisses
+    await ideBtn.tap();
+    await expect(idePopover).toBeVisible();
+    await targetBtn.tap();
+    await expect(idePopover).toBeHidden();
+    await expect(procPopover).toBeVisible();
+    await screen.tapAt(outsidePoint);
+    await expect(procPopover).toBeHidden();
+
+    // Act & Assert 4: Open source directory popover above workspace panels and dismiss via outside click
+    await sourceBtn.tap();
+    await expect(sourcePopover).toBeVisible();
+    await expect(screen.getByTestId('src-menu-pick')).toBeVisible();
+    const sourceBtnBox = await sourceBtn.boundingBox();
+    const sourcePopBox = await sourcePopover.boundingBox();
+    expect(sourceBtnBox).not.toBeNull();
+    expect(sourcePopBox).not.toBeNull();
+    expect(sourcePopBox!.y).toBeGreaterThanOrEqual(sourceBtnBox!.y + sourceBtnBox!.height);
+    await screen.tapAt(outsidePoint);
+    await expect(sourcePopover).toBeHidden();
+  });
 });

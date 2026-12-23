@@ -1,10 +1,48 @@
 use crate::state::{BusyOp, InspectorApp};
-use crate::views::action_btn;
+use crate::views::{action_btn, popover_surface};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, rgb,
+    Anchor, App, ClickEvent, Context, Div, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, point, px, rgb,
 };
 use inspector_adb::ConnectionMode;
+
+/// Dropdown trigger button toggled on mouse-down (matching GPUI's capture-phase
+/// `on_mouse_down_out` lifecycle so clicking an open trigger closes it instead
+/// of reopening on mouse-up) while still advertising `Action::Click` for
+/// accessibility and keyboard activation.
+fn dropdown_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    bg_color: Rgba,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_keyboard_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let id = id.into();
+    let label = label.into();
+    div()
+        .id(id.clone())
+        .role(Role::Button)
+        .accessibility_id(id)
+        .aria_label(label.clone())
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(bg_color)
+        .border_1()
+        .border_color(rgb(0x334155))
+        .hover(|s| s.border_color(rgb(0x38bdf8)))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(0xf8fafc))
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .on_click(move |ev, window, cx| {
+            if !matches!(ev, ClickEvent::Mouse(_)) {
+                on_keyboard_click(ev, window, cx);
+            }
+        })
+        .child(label)
+}
 
 pub fn render(
     app: &InspectorApp,
@@ -65,6 +103,7 @@ pub fn render(
         ))
         .child({
             let full_target = format!("{device_label} · {target_label}");
+            let was_open = app.show_process_switcher;
             div()
                 .relative()
                 .child(
@@ -84,20 +123,36 @@ pub fn render(
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(0x93c5fd))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = !this.show_process_switcher;
-                            this.close_popovers();
-                            this.show_process_switcher = next;
-                            cx.notify();
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if this.show_process_switcher == was_open {
+                                    let next = !was_open;
+                                    this.close_popovers();
+                                    this.show_process_switcher = next;
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                            if !matches!(ev, ClickEvent::Mouse(_)) {
+                                let next = !this.show_process_switcher;
+                                this.close_popovers();
+                                this.show_process_switcher = next;
+                                cx.notify();
+                            }
                         }))
                         .child(format!("{full_target} ▾")),
                 )
                 .children(app.show_process_switcher.then(|| {
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(gpui::px(30.0))
-                        .w(gpui::px(280.0))
+                    let menu = div()
+                        .id("popover-process-switcher")
+                        .role(Role::Dialog)
+                        .accessibility_id("popover-process-switcher")
+                        .w(px(280.0))
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
                         .p_1()
                         .rounded_md()
                         .bg(rgb(0x0f172a))
@@ -109,8 +164,13 @@ pub fn render(
                         .text_xs()
                         .children(app.processes.iter().enumerate().map(|(idx, p)| {
                             let active = app.selected_process_idx == Some(idx);
+                            let label = p.display_label();
+                            let item_id = SharedString::from(format!("quick-proc-{idx}"));
                             div()
-                                .id(SharedString::from(format!("quick-proc-{idx}")))
+                                .id(item_id.clone())
+                                .role(Role::Button)
+                                .accessibility_id(item_id)
+                                .aria_label(label.clone())
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -124,8 +184,17 @@ pub fn render(
                                     }
                                     cx.notify();
                                 }))
-                                .child(p.display_label())
-                        }))
+                                .child(label)
+                        }));
+                    div().absolute().left_0().top_full().child(popover_surface(
+                        Anchor::TopLeft,
+                        point(px(0.0), px(4.0)),
+                        menu,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_process_switcher = false;
+                            cx.notify();
+                        }),
+                    ))
                 }))
         })
         .child(
@@ -215,14 +284,23 @@ pub fn render(
             can_reset_all,
             cx.listener(|this, _, window, cx| this.reset_all_edits(window, cx)),
         ))
-        .child(
+        .child({
+            let was_open = app.show_ide_menu;
             div()
                 .relative()
-                .child(action_btn(
+                .child(dropdown_btn(
                     "btn-ide",
                     format!("IDE: {} ▾", app.source_config.ide_display_name()),
                     rgb(0x1e293b),
-                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.show_ide_menu == was_open {
+                            let next = !was_open;
+                            this.close_popovers();
+                            this.show_ide_menu = next;
+                            cx.notify();
+                        }
+                    }),
                     cx.listener(|this, _, _, cx| {
                         let next = !this.show_ide_menu;
                         this.close_popovers();
@@ -231,11 +309,13 @@ pub fn render(
                     }),
                 ))
                 .children(app.show_ide_menu.then(|| {
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top(gpui::px(30.0))
-                        .w(gpui::px(220.0))
+                    let menu = div()
+                        .id("popover-ide-menu")
+                        .role(Role::Dialog)
+                        .accessibility_id("popover-ide-menu")
+                        .w(px(220.0))
+                        .max_h(px(320.0))
+                        .overflow_y_scroll()
                         .p_1()
                         .rounded_md()
                         .bg(rgb(0x0f172a))
@@ -251,8 +331,12 @@ pub fn render(
                                 .map(|s| s.to_string_lossy().to_string())
                                 .unwrap_or_else(|| path.display().to_string());
                             let p = path.clone();
+                            let item_id = SharedString::from(format!("ide-opt-{idx}"));
                             div()
-                                .id(SharedString::from(format!("ide-opt-{idx}")))
+                                .id(item_id.clone())
+                                .role(Role::Button)
+                                .accessibility_id(item_id)
+                                .aria_label(label.clone())
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -273,6 +357,9 @@ pub fn render(
                         .child(
                             div()
                                 .id("ide-opt-browse")
+                                .role(Role::Button)
+                                .accessibility_id("ide-opt-browse")
+                                .aria_label("选择其他 IDE…")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -286,9 +373,18 @@ pub fn render(
                                     this.pick_ide_app(window, cx);
                                 }))
                                 .child("选择其他 IDE…"),
-                        )
-                })),
-        );
+                        );
+                    div().absolute().right_0().top_full().child(popover_surface(
+                        Anchor::TopRight,
+                        point(px(0.0), px(4.0)),
+                        menu,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_ide_menu = false;
+                            cx.notify();
+                        }),
+                    ))
+                }))
+        });
 
     let current_root = app.current_project_root();
     let root_missing = current_root.as_ref().is_some_and(|p| !p.is_dir());
@@ -392,14 +488,23 @@ pub fn render(
                         }),
                 ),
         )
-        .child(
+        .child({
+            let was_open = app.show_source_menu;
             div()
                 .relative()
-                .child(action_btn(
+                .child(dropdown_btn(
                     "btn-workspace-source-root",
                     root_btn_label,
                     root_btn_bg,
-                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.show_source_menu == was_open {
+                            let next = !was_open;
+                            this.close_popovers();
+                            this.show_source_menu = next;
+                            cx.notify();
+                        }
+                    }),
                     cx.listener(|this, _, _, cx| {
                         let next = !this.show_source_menu;
                         this.close_popovers();
@@ -408,11 +513,13 @@ pub fn render(
                     }),
                 ))
                 .children(app.show_source_menu.then(|| {
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top(gpui::px(30.0))
-                        .w(gpui::px(280.0))
+                    let menu = div()
+                        .id("popover-source-menu")
+                        .role(Role::Dialog)
+                        .accessibility_id("popover-source-menu")
+                        .w(px(280.0))
+                        .max_h(px(360.0))
+                        .overflow_y_scroll()
                         .p_1()
                         .rounded_md()
                         .bg(rgb(0x0f172a))
@@ -446,14 +553,19 @@ pub fn render(
                                         .file_name()
                                         .map(|s| s.to_string_lossy().to_string())
                                         .unwrap_or_else(|| r.display().to_string());
+                                    let item_id = SharedString::from(format!("src-recent-{idx}"));
+                                    let text = format!("切换: {label}");
                                     div()
-                                        .id(SharedString::from(format!("src-recent-{idx}")))
+                                        .id(item_id.clone())
+                                        .role(Role::Button)
+                                        .accessibility_id(item_id)
+                                        .aria_label(text.clone())
                                         .px_2()
                                         .py_1()
                                         .rounded_sm()
                                         .hover(|s| s.bg(rgb(0x1e293b)))
                                         .cursor_pointer()
-                                        .child(format!("切换: {label}"))
+                                        .child(text)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.show_source_menu = false;
                                             this.set_project_root_dir(p.clone(), cx);
@@ -463,6 +575,9 @@ pub fn render(
                         .child(
                             div()
                                 .id("src-menu-pick")
+                                .role(Role::Button)
+                                .accessibility_id("src-menu-pick")
+                                .aria_label("更换源码目录…")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -480,6 +595,9 @@ pub fn render(
                         .children(current_root.as_ref().map(|_| {
                             div()
                                 .id("src-menu-reindex")
+                                .role(Role::Button)
+                                .accessibility_id("src-menu-reindex")
+                                .aria_label("重建源码索引")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -494,6 +612,9 @@ pub fn render(
                         .children(current_root.as_ref().map(|_| {
                             div()
                                 .id("src-menu-clear")
+                                .role(Role::Button)
+                                .accessibility_id("src-menu-clear")
+                                .aria_label("清除关联")
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
@@ -505,9 +626,18 @@ pub fn render(
                                     this.clear_project_root(cx);
                                 }))
                                 .child("清除关联")
-                        }))
-                })),
-        );
+                        }));
+                    div().absolute().right_0().top_full().child(popover_surface(
+                        Anchor::TopRight,
+                        point(px(0.0), px(4.0)),
+                        menu,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_source_menu = false;
+                            cx.notify();
+                        }),
+                    ))
+                }))
+        });
 
     div()
         .w_full()

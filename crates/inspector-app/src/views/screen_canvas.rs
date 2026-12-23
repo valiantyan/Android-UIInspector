@@ -1,9 +1,9 @@
 use crate::state::InspectorApp;
-use crate::views::panel_frame;
+use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Anchor, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     ObjectFit, ParentElement, Role, StatefulInteractiveElement, Styled, StyledImage, canvas, div,
-    img, px, rgb, rgba,
+    img, point, px, rgb, rgba,
 };
 use inspector_protocol::{Rect, UiNode};
 
@@ -157,8 +157,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .map(|s| s.hit_test_stack(dev_x, dev_y))
                     .filter(|st| !st.is_empty())
                 {
-                    let menu_x = local_x.clamp(4.0, (disp_w - 190.0).max(4.0));
-                    let menu_y = local_y.clamp(4.0, (disp_h - 140.0).max(4.0));
+                    let menu_x = local_x.clamp(0.0, disp_w);
+                    let menu_y = local_y.clamp(0.0, disp_h);
+                    this.close_popovers();
                     this.canvas_hit_menu = Some((menu_x, menu_y, stack));
                     cx.notify();
                 }
@@ -355,29 +356,44 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     )
                 })
                 .collect();
+            let menu = div()
+                .id("popover-canvas-hit-stack")
+                .role(Role::Dialog)
+                .accessibility_id("popover-canvas-hit-stack")
+                .w(px(210.0))
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .bg(rgba(0x0f172af5))
+                .border_1()
+                .border_color(rgb(0x38bdf8))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .text_xs()
+                        .text_color(rgb(0x94a3b8))
+                        .child("重叠控件（顶→底）"),
+                )
+                .children(items);
             Some(
                 div()
                     .absolute()
                     .left(px(*mx))
                     .top(px(*my))
-                    .w(px(210.0))
-                    .p_1()
-                    .rounded_md()
-                    .bg(rgba(0x0f172af0))
-                    .border_1()
-                    .border_color(rgb(0x38bdf8))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs()
-                            .text_color(rgb(0x94a3b8))
-                            .child("重叠控件（顶→底）"),
-                    )
-                    .children(items),
+                    .child(popover_surface(
+                        Anchor::TopLeft,
+                        point(px(0.0), px(0.0)),
+                        menu,
+                        cx.listener(|this, _, _, cx| {
+                            this.canvas_hit_menu = None;
+                            cx.notify();
+                        }),
+                    )),
             )
         }))
         .children(selected_bounds.and_then(|(r, name)| {
