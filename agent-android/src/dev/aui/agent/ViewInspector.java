@@ -9,7 +9,6 @@ import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.DisplayMetrics;
-import android.util.JsonWriter;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -29,7 +28,6 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -37,10 +35,27 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class ViewInspector {
     private static final int MAX_RES_CACHE = 4096;
+    private static final int MAX_CLASS_META_CACHE = 2048;
+    private static final String COMPOSE_VIEW_CLASS = "androidx.compose.ui.platform.AndroidComposeView";
     private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
     private static final ConcurrentHashMap<Class<?>, List<CustomPropPair>> CUSTOM_PROP_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, String> RES_ENTRY_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, String> LAYOUT_RES_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ClassMeta> CLASS_META_CACHE = new ConcurrentHashMap<>();
+
+    public static final class ClassMeta {
+        public final String className;
+        public final String simpleName;
+        public final boolean isCustom;
+        public final boolean isComposeHost;
+
+        ClassMeta(String className, String simpleName, boolean isCustom, boolean isComposeHost) {
+            this.className = className;
+            this.simpleName = simpleName;
+            this.isCustom = isCustom;
+            this.isComposeHost = isComposeHost;
+        }
+    }
 
     private static final class CustomPropPair {
         final String propName;
@@ -72,9 +87,8 @@ public final class ViewInspector {
         }
     }
 
-    public static boolean isFrameworkClass(Class<?> cls) {
-        if (cls == null) return true;
-        String name = cls.getName();
+    public static boolean isFrameworkClassName(String name) {
+        if (name == null) return true;
         return name.startsWith("android.")
                 || name.startsWith("androidx.")
                 || name.startsWith("com.android.")
@@ -88,8 +102,36 @@ public final class ViewInspector {
                 || name.startsWith("coil.");
     }
 
+    public static ClassMeta classMeta(Class<?> cls) {
+        ClassMeta cached = CLASS_META_CACHE.get(cls);
+        if (cached != null) return cached;
+        String name = cls.getName();
+        String simple = cls.getSimpleName();
+        boolean custom = !isFrameworkClassName(name);
+        boolean compose = false;
+        Class<?> c = cls;
+        while (c != null) {
+            if (COMPOSE_VIEW_CLASS.equals(c.getName())) {
+                compose = true;
+                break;
+            }
+            c = c.getSuperclass();
+        }
+        ClassMeta meta = new ClassMeta(name, simple, custom, compose);
+        if (CLASS_META_CACHE.size() >= MAX_CLASS_META_CACHE) {
+            CLASS_META_CACHE.clear();
+        }
+        CLASS_META_CACHE.put(cls, meta);
+        return meta;
+    }
+
+    public static boolean isFrameworkClass(Class<?> cls) {
+        if (cls == null) return true;
+        return !classMeta(cls).isCustom;
+    }
+
     public static boolean isCustomView(View view) {
-        return !isFrameworkClass(view.getClass());
+        return classMeta(view.getClass()).isCustom;
     }
 
     public static long mix(long h, long v) {
@@ -124,14 +166,20 @@ public final class ViewInspector {
             if (resId == 0) return null;
             String cached = LAYOUT_RES_CACHE.get(resId);
             if (cached != null) return cached.isEmpty() ? null : cached;
-            String entry = view.getResources().getResourceEntryName(resId);
-            String pkg = view.getResources().getResourcePackageName(resId);
-            String resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
+            String resolved;
+            try {
+                String entry = view.getResources().getResourceEntryName(resId);
+                String pkg = view.getResources().getResourcePackageName(resId);
+                resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
+            } catch (Throwable ignored) {
+                // Cache misses as empty string so missing resource IDs never re-throw each snapshot
+                resolved = "";
+            }
             if (LAYOUT_RES_CACHE.size() >= MAX_RES_CACHE) {
                 LAYOUT_RES_CACHE.clear();
             }
             LAYOUT_RES_CACHE.put(resId, resolved);
-            return resolved;
+            return resolved.isEmpty() ? null : resolved;
         } catch (Throwable ignored) {
             return null;
         }
@@ -159,42 +207,7 @@ public final class ViewInspector {
         return ComposeInspector.collectPropertiesForNode(target);
     }
 
-    public static void writeJsonArray(JsonWriter w, JSONArray arr) throws java.io.IOException {
-        w.beginArray();
-        for (int i = 0; i < arr.length(); i++) {
-            writeJsonValue(w, arr.opt(i));
-        }
-        w.endArray();
-    }
-
-    public static void writeJsonObject(JsonWriter w, JSONObject obj) throws java.io.IOException {
-        w.beginObject();
-        Iterator<String> keys = obj.keys();
-        while (keys.hasNext()) {
-            String k = keys.next();
-            w.name(k);
-            writeJsonValue(w, obj.opt(k));
-        }
-        w.endObject();
-    }
-
-    private static void writeJsonValue(JsonWriter w, Object v) throws java.io.IOException {
-        if (v == null || v == JSONObject.NULL) {
-            w.nullValue();
-        } else if (v instanceof Boolean) {
-            w.value((Boolean) v);
-        } else if (v instanceof Number) {
-            w.value((Number) v);
-        } else if (v instanceof String) {
-            w.value((String) v);
-        } else if (v instanceof JSONObject) {
-            writeJsonObject(w, (JSONObject) v);
-        } else if (v instanceof JSONArray) {
-            writeJsonArray(w, (JSONArray) v);
-        } else {
-            w.value(String.valueOf(v));
-        }
-    }
+    // Unused android.util.JsonWriter helpers removed; FastJsonWriter handles JSONArray/JSONObject directly.
 
     public static Integer parseColor(String hex) {
         if (hex == null) return null;

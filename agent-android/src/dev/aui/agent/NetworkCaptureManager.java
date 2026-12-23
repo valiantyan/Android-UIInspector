@@ -34,14 +34,20 @@ public final class NetworkCaptureManager {
         void onNetworkRecord(JSONObject recordJson);
     }
 
+    private static final byte[] HISTORY_PREFIX_TRUE =
+            "{\"msg\":\"NetworkHistory\",\"capturing\":true,\"records\":[".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HISTORY_PREFIX_FALSE =
+            "{\"msg\":\"NetworkHistory\",\"capturing\":false,\"records\":[".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HISTORY_SUFFIX = "]}".getBytes(StandardCharsets.UTF_8);
+
     private static final class StoredEntry {
         final long requestId;
-        JSONObject json;
+        byte[] utf8Json;
         long bodyBytesCost;
 
-        StoredEntry(long requestId, JSONObject json, long bodyBytesCost) {
+        StoredEntry(long requestId, byte[] utf8Json, long bodyBytesCost) {
             this.requestId = requestId;
-            this.json = json;
+            this.utf8Json = utf8Json;
             this.bodyBytesCost = bodyBytesCost;
         }
     }
@@ -132,6 +138,10 @@ public final class NetworkCaptureManager {
         return NEXT_ID.getAndIncrement();
     }
 
+    public static boolean hasActiveListener() {
+        return activeListener != null;
+    }
+
     public static void setListener(Listener listener) {
         activeListener = listener;
     }
@@ -150,21 +160,31 @@ public final class NetworkCaptureManager {
         }
     }
 
-    public static JSONArray snapshotHistoryJson() {
-        JSONArray arr = new JSONArray();
+    /** Streams pre-encoded UTF-8 JSON records straight into {@code out} without building a DOM. */
+    public static void writeHistoryResponseToBaos(WindowCollector.ExposedBaos out) {
+        out.reset();
+        byte[] prefix = CAPTURING.get() ? HISTORY_PREFIX_TRUE : HISTORY_PREFIX_FALSE;
+        out.write(prefix, 0, prefix.length);
+        boolean first = true;
         synchronized (LOCK) {
             for (StoredEntry entry : HISTORY) {
-                arr.put(entry.json);
+                if (entry.utf8Json == null || entry.utf8Json.length == 0) continue;
+                if (!first) {
+                    out.write(',');
+                } else {
+                    first = false;
+                }
+                out.write(entry.utf8Json, 0, entry.utf8Json.length);
             }
         }
-        return arr;
+        out.write(HISTORY_SUFFIX, 0, HISTORY_SUFFIX.length);
     }
 
     public static void emitRecord(JSONObject recordJson, long requestId, long bodyCostBytes) {
         emitRecordUpdate(recordJson, recordJson, requestId, bodyCostBytes);
     }
 
-    /** Stores `fullJson` in O(1) history map and pushes `eventJson` (optionally a delta without duplicate req body). */
+    /** Stores pre-encoded UTF-8 bytes in O(1) history map and pushes `eventJson` if listening. */
     public static void emitRecordUpdate(
             JSONObject fullJson,
             JSONObject eventJson,
@@ -174,15 +194,16 @@ public final class NetworkCaptureManager {
         if (!CAPTURING.get()) {
             return;
         }
+        byte[] encoded = fullJson.toString().getBytes(StandardCharsets.UTF_8);
         synchronized (LOCK) {
             StoredEntry existing = BY_ID.get(requestId);
             if (existing != null) {
                 totalBodyBytes = Math.max(0L, totalBodyBytes - existing.bodyBytesCost);
-                existing.json = fullJson;
+                existing.utf8Json = encoded;
                 existing.bodyBytesCost = bodyCostBytes;
                 totalBodyBytes += bodyCostBytes;
             } else {
-                StoredEntry created = new StoredEntry(requestId, fullJson, bodyCostBytes);
+                StoredEntry created = new StoredEntry(requestId, encoded, bodyCostBytes);
                 HISTORY.addLast(created);
                 BY_ID.put(requestId, created);
                 totalBodyBytes += bodyCostBytes;
@@ -196,7 +217,7 @@ public final class NetworkCaptureManager {
             }
         }
         Listener listener = activeListener;
-        if (listener != null) {
+        if (listener != null && eventJson != null) {
             try {
                 listener.onNetworkRecord(eventJson);
             } catch (Throwable ignored) {}

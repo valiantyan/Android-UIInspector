@@ -116,12 +116,20 @@ fn main() {
     let _ = list_processes(&dev.serial).expect("perf list_processes");
     let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
     println!("[Perf] Discovery (devices + processes + track-jdwp): {disc_ms:.1}ms");
+    assert!(
+        disc_ms < 150.0,
+        "Discovery SLO violated: {disc_ms:.1}ms >= 150.0ms"
+    );
 
     let t_reuse = Instant::now();
     let (session_reuse, _) = InspectorSession::connect_auto(&dev, &target).expect("perf reuse");
     let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
     drop(session_reuse);
     println!("[Perf] Direct localabstract reconnect (zero adb forward): {reuse_ms:.1}ms");
+    assert!(
+        reuse_ms < 25.0,
+        "Reconnect SLO violated: {reuse_ms:.1}ms >= 25.0ms"
+    );
 
     let t_snap = Instant::now();
     let (snap, shot) = session.fetch_snapshot().expect("fetch_snapshot");
@@ -175,8 +183,31 @@ fn main() {
         "[Perf] On-demand GetNodeProperties: {props_ms:.1}ms ({} props)",
         sample_props.len()
     );
+    assert!(
+        props_ms < 25.0,
+        "GetNodeProperties SLO violated: {props_ms:.1}ms >= 25.0ms"
+    );
 
-    // 20 consecutive skeleton snapshots p50/p95
+    // 20 consecutive skeleton snapshots WITHOUT screenshot (tree walk + FastJson + zlib)
+    let mut tree_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t0 = Instant::now();
+        let (s, _) = session
+            .fetch_snapshot_with_options(None, false)
+            .expect("bench tree snapshot");
+        assert!(!s.windows.is_empty());
+        tree_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    tree_times.sort_by(|a, b| a.total_cmp(b));
+    let tree_p50 = tree_times[tree_times.len() / 2];
+    let tree_p95 = tree_times[(tree_times.len() * 95 / 100).min(tree_times.len() - 1)];
+    println!("[Perf] 20x GetSnapshot (NO screenshot): p50={tree_p50:.1}ms, p95={tree_p95:.1}ms");
+    assert!(
+        tree_p50 < 25.0,
+        "GetSnapshot (no shot) p50 SLO violated: {tree_p50:.1}ms >= 25.0ms"
+    );
+
+    // 20 consecutive skeleton snapshots WITH pipelined PixelCopy+JPEG
     let mut snap_times = Vec::with_capacity(20);
     for _ in 0..20 {
         let t0 = Instant::now();
@@ -188,6 +219,10 @@ fn main() {
     let p50 = snap_times[snap_times.len() / 2];
     let p95 = snap_times[(snap_times.len() * 95 / 100).min(snap_times.len() - 1)];
     println!("[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50={p50:.1}ms, p95={p95:.1}ms");
+    assert!(
+        p50 < 50.0 && p95 < 80.0,
+        "GetSnapshot (with shot) SLO violated: p50={p50:.1}ms (limit 50), p95={p95:.1}ms (limit 80)"
+    );
 
     let pick_target = nodes
         .iter()
@@ -215,16 +250,18 @@ fn main() {
     session
         .set_network_capture(true)
         .expect("set_network_capture(true) failed");
+    let t_net = Instant::now();
     let (net_history, capturing) = session
         .fetch_network_history()
         .expect("fetch_network_history failed");
+    let net_ms = t_net.elapsed().as_secs_f64() * 1000.0;
     assert!(capturing, "Expected network capture to be enabled");
     let completed_with_body = net_history
         .iter()
         .filter(|r| r.response_body.as_ref().is_some_and(|b| !b.is_empty()))
         .count();
     println!(
-        "[6b] Network RPC OK: capturing={capturing}, buffered_records={}, with_text_body={completed_with_body}",
+        "[6b] Network RPC OK in {net_ms:.1}ms: capturing={capturing}, buffered_records={}, with_text_body={completed_with_body}",
         net_history.len()
     );
     if let Some(first) = net_history
@@ -329,7 +366,10 @@ fn main() {
                 "Repo path does not exist: {}",
                 repo.display()
             );
+            let t_idx = Instant::now();
             let idx = SourceIndex::build(repo);
+            let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
+            let t_res = Instant::now();
             let mut resolved = 0usize;
             for n in nodes
                 .iter()
@@ -340,13 +380,14 @@ fn main() {
                     resolved += 1;
                 }
             }
+            let res_ms = t_res.elapsed().as_secs_f64() * 1000.0;
             assert!(
                 resolved > 0,
                 "SourceIndex resolved 0 nodes under {}",
                 repo.display()
             );
             println!(
-                "[10] SourceIndex verified: resolved {resolved} sample nodes under {}",
+                "[10] SourceIndex verified (build={idx_ms:.1}ms, 10-node resolve={res_ms:.1}ms): resolved {resolved} sample nodes under {}",
                 repo.display()
             );
         }

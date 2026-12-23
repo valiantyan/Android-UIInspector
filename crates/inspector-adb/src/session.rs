@@ -502,10 +502,18 @@ impl InspectorSession {
         &self,
         property_node_id: Option<u64>,
     ) -> io::Result<(Snapshot, Vec<u8>)> {
+        self.fetch_snapshot_with_options(property_node_id, true)
+    }
+
+    pub fn fetch_snapshot_with_options(
+        &self,
+        property_node_id: Option<u64>,
+        include_screenshot: bool,
+    ) -> io::Result<(Snapshot, Vec<u8>)> {
         match &self.inner {
             SessionInner::Agent(client) => {
                 let (msg, png) = client.request(&AgentRequest::GetSnapshot {
-                    include_screenshot: true,
+                    include_screenshot,
                     include_properties: false,
                     property_node_id,
                 })?;

@@ -5,6 +5,7 @@ import android.util.Log;
 
 import org.json.JSONObject;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -13,6 +14,7 @@ import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Zero-dependency reflective OkHttp 3/4/5 hook.
@@ -125,14 +127,68 @@ public final class OkHttpHook {
         }
     }
 
-    private static Object invokeNoArg(Object target, String name) {
-        if (target == null) return null;
-        try {
-            Method m = target.getClass().getMethod(name);
-            return m.invoke(target);
-        } catch (Throwable ignored) {
-            return null;
+    private static final class OkioBufferMeta {
+        final Constructor<?> ctor;
+        final Method readByteArray;
+
+        OkioBufferMeta(Constructor<?> ctor, Method readByteArray) {
+            this.ctor = ctor;
+            this.readByteArray = readByteArray;
         }
+    }
+
+    private static final Object MISSING_REF = new Object();
+    private static final ConcurrentHashMap<Class<?>, Object> PROCEED_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> PEEK_BODY_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> BYTES_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> HEADER_SIZE_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> HEADER_NAME_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> HEADER_VAL_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> LOAD_COOKIES_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Object> WRITE_TO_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<ClassLoader, Object> OKIO_BUFFER_CACHE = new ConcurrentHashMap<>();
+
+    private static Method lookupCachedOneArg(ConcurrentHashMap<Class<?>, Object> cache, Class<?> cls, String name) {
+        Object cached = cache.get(cls);
+        if (cached != null) return cached == MISSING_REF ? null : (Method) cached;
+        Method found = null;
+        for (Method m : cls.getMethods()) {
+            if (name.equals(m.getName()) && m.getParameterTypes().length == 1) {
+                found = m;
+                break;
+            }
+        }
+        cache.put(cls, found != null ? found : MISSING_REF);
+        return found;
+    }
+
+    private static Method lookupCachedExact(ConcurrentHashMap<Class<?>, Object> cache, Class<?> cls, String name, Class<?>... params) {
+        Object cached = cache.get(cls);
+        if (cached != null) return cached == MISSING_REF ? null : (Method) cached;
+        Method found = null;
+        try {
+            found = cls.getMethod(name, params);
+        } catch (Throwable ignored) {}
+        cache.put(cls, found != null ? found : MISSING_REF);
+        return found;
+    }
+
+    private static OkioBufferMeta lookupOkioBuffer(ClassLoader cl) {
+        Object cached = OKIO_BUFFER_CACHE.get(cl);
+        if (cached != null) return cached == MISSING_REF ? null : (OkioBufferMeta) cached;
+        OkioBufferMeta meta = null;
+        try {
+            Class<?> bufferCls = Class.forName("okio.Buffer", false, cl);
+            Constructor<?> ctor = bufferCls.getDeclaredConstructor();
+            Method readByteArray = bufferCls.getMethod("readByteArray");
+            meta = new OkioBufferMeta(ctor, readByteArray);
+        } catch (Throwable ignored) {}
+        OKIO_BUFFER_CACHE.put(cl, meta != null ? meta : MISSING_REF);
+        return meta;
+    }
+
+    private static Object invokeNoArg(Object target, String name) {
+        return ComposeInspector.invokeZeroArg(target, name);
     }
 
     private static final class AuiInterceptorHandler implements InvocationHandler {
@@ -224,10 +280,11 @@ public final class OkHttpHook {
                         null,
                         msg
                 );
-                JSONObject failedDelta = NetworkCaptureManager.buildDeltaUpdateJson(
-                        requestId, startedAtMs, dur, "Failed", "OkHttp", httpMethod, urlStr,
-                        null, null, null, null, null, msg
-                );
+                JSONObject failedDelta = NetworkCaptureManager.hasActiveListener()
+                        ? NetworkCaptureManager.buildDeltaUpdateJson(
+                                requestId, startedAtMs, dur, "Failed", "OkHttp", httpMethod, urlStr,
+                                null, null, null, null, null, msg)
+                        : null;
                 NetworkCaptureManager.emitRecordUpdate(failed, failedDelta, requestId, reqCost);
                 throw err;
             }
@@ -269,10 +326,11 @@ public final class OkHttpHook {
                         respContentType,
                         null
                 );
-                JSONObject completedDelta = NetworkCaptureManager.buildDeltaUpdateJson(
-                        requestId, startedAtMs, dur, "Completed", "OkHttp", httpMethod, urlStr,
-                        statusCode, statusMsg, respHeaders, respBody, respContentType, null
-                );
+                JSONObject completedDelta = NetworkCaptureManager.hasActiveListener()
+                        ? NetworkCaptureManager.buildDeltaUpdateJson(
+                                requestId, startedAtMs, dur, "Completed", "OkHttp", httpMethod, urlStr,
+                                statusCode, statusMsg, respHeaders, respBody, respContentType, null)
+                        : null;
                 NetworkCaptureManager.emitRecordUpdate(completed, completedDelta, requestId, totalCost);
             } catch (Throwable ignored) {}
 
@@ -280,8 +338,9 @@ public final class OkHttpHook {
         }
 
         private static Object invokeChecked(Object target, String name) throws Throwable {
+            Method m = ComposeInspector.findMethod(target.getClass(), name);
+            if (m == null) throw new NoSuchMethodException(target.getClass().getName() + "." + name + "()");
             try {
-                Method m = target.getClass().getMethod(name);
                 return m.invoke(target);
             } catch (InvocationTargetException ite) {
                 throw ite.getCause() != null ? ite.getCause() : ite;
@@ -290,13 +349,7 @@ public final class OkHttpHook {
 
         private static Object proceed(Object chain, Object request) throws Throwable {
             try {
-                Method proceedMethod = null;
-                for (Method m : chain.getClass().getMethods()) {
-                    if ("proceed".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                        proceedMethod = m;
-                        break;
-                    }
-                }
+                Method proceedMethod = lookupCachedOneArg(PROCEED_CACHE, chain.getClass(), "proceed");
                 if (proceedMethod == null) {
                     throw new NoSuchMethodException("Chain.proceed(Request)");
                 }
@@ -310,9 +363,11 @@ public final class OkHttpHook {
             List<String[]> list = new ArrayList<>();
             if (headersObj == null) return list;
             try {
-                Method sizeM = headersObj.getClass().getMethod("size");
-                Method nameM = headersObj.getClass().getMethod("name", int.class);
-                Method valM = headersObj.getClass().getMethod("value", int.class);
+                Class<?> cls = headersObj.getClass();
+                Method sizeM = lookupCachedExact(HEADER_SIZE_CACHE, cls, "size");
+                Method nameM = lookupCachedExact(HEADER_NAME_CACHE, cls, "name", int.class);
+                Method valM = lookupCachedExact(HEADER_VAL_CACHE, cls, "value", int.class);
+                if (sizeM == null || nameM == null || valM == null) return list;
                 int n = (Integer) sizeM.invoke(headersObj);
                 for (int i = 0; i < n; i++) {
                     String k = String.valueOf(nameM.invoke(headersObj, i));
@@ -327,13 +382,7 @@ public final class OkHttpHook {
             if (cookieJar == null || httpUrl == null) return;
             if (findHeader(headers, "Cookie") != null) return;
             try {
-                Method loadM = null;
-                for (Method m : cookieJar.getClass().getMethods()) {
-                    if ("loadForRequest".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                        loadM = m;
-                        break;
-                    }
-                }
+                Method loadM = lookupCachedOneArg(LOAD_COOKIES_CACHE, cookieJar.getClass(), "loadForRequest");
                 if (loadM == null) return;
                 Object cookiesObj = loadM.invoke(cookieJar, httpUrl);
                 if (!(cookiesObj instanceof List)) return;
@@ -393,18 +442,13 @@ public final class OkHttpHook {
             }
 
             try {
-                Class<?> bufferCls = Class.forName("okio.Buffer", false, appCl);
-                Object buffer = bufferCls.getDeclaredConstructor().newInstance();
-                Method writeTo = null;
-                for (Method m : reqBodyObj.getClass().getMethods()) {
-                    if ("writeTo".equals(m.getName()) && m.getParameterTypes().length == 1) {
-                        writeTo = m;
-                        break;
-                    }
-                }
+                OkioBufferMeta okio = lookupOkioBuffer(appCl);
+                if (okio == null) return null;
+                Method writeTo = lookupCachedOneArg(WRITE_TO_CACHE, reqBodyObj.getClass(), "writeTo");
                 if (writeTo == null) return null;
+                Object buffer = okio.ctor.newInstance();
                 writeTo.invoke(reqBodyObj, buffer);
-                byte[] bytes = (byte[]) bufferCls.getMethod("readByteArray").invoke(buffer);
+                byte[] bytes = (byte[]) okio.readByteArray.invoke(buffer);
                 return NetworkCaptureManager.decodeBody(bytes, Math.max(contentLen, bytes.length), false, contentType, null);
             } catch (Throwable ignored) {
                 return contentLen > 0
@@ -431,11 +475,14 @@ public final class OkHttpHook {
             }
 
             try {
-                Method peekM = response.getClass().getMethod("peekBody", long.class);
+                Method peekM = lookupCachedExact(PEEK_BODY_CACHE, response.getClass(), "peekBody", long.class);
+                if (peekM == null) return null;
                 long limit = NetworkCaptureManager.MAX_TEXT_BODY_BYTES + 1L;
                 Object peeked = peekM.invoke(response, limit);
                 if (peeked == null) return null;
-                byte[] bytes = (byte[]) peeked.getClass().getMethod("bytes").invoke(peeked);
+                Method bytesM = lookupCachedExact(BYTES_CACHE, peeked.getClass(), "bytes");
+                if (bytesM == null) return null;
+                byte[] bytes = (byte[]) bytesM.invoke(peeked);
                 boolean truncated = bytes.length > NetworkCaptureManager.MAX_TEXT_BODY_BYTES;
                 return NetworkCaptureManager.decodeBody(
                         bytes,

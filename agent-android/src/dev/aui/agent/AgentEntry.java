@@ -195,13 +195,19 @@ public final class AgentEntry {
                     boolean includeShot = req.optBoolean("include_screenshot", true);
                     boolean includeProps = req.optBoolean("include_properties", false);
                     long propNodeId = req.optLong("property_node_id", 0L);
+                    final ScreenCapturer.PendingCopy[] pendingHolder = new ScreenCapturer.PendingCopy[1];
                     ScreenCapturer.CapturePlan plan = NodeRegistry.runOnMainThread(() -> {
                         WindowCollector.WindowContext ctx = WindowCollector.captureWindowContext();
+                        ScreenCapturer.CapturePlan p = includeShot ? ScreenCapturer.preparePlanOnMainThread(ctx) : null;
+                        // Kick off non-blocking GPU PixelCopy before serializing the view tree
+                        if (p != null) {
+                            pendingHolder[0] = ScreenCapturer.startPrimaryCopyOnMainThread(p);
+                        }
                         WindowCollector.collectSnapshotBodyToBaos(ctx, includeProps, propNodeId, snapBaos);
-                        return includeShot ? ScreenCapturer.preparePlanOnMainThread(ctx) : null;
+                        return p;
                     }, 5000);
                     byte[] shotBytes = plan != null
-                            ? ScreenCapturer.executePlanOffMainThread(plan)
+                            ? ScreenCapturer.executePlanOffMainThread(plan, pendingHolder[0])
                             : null;
                     boolean hasShot = shotBytes != null && shotBytes.length > 0;
 
@@ -306,12 +312,10 @@ public final class AgentEntry {
                 }
                 case "GetNetworkHistory": {
                     NetworkCaptureManager.rescanOkHttpIfNoneAsync();
-                    JSONArray records = NetworkCaptureManager.snapshotHistoryJson();
-                    JSONObject resp = new JSONObject();
-                    resp.put("msg", "NetworkHistory");
-                    resp.put("records", records);
-                    resp.put("capturing", NetworkCaptureManager.isCapturing());
-                    FrameIo.writeJson(out, writeLock, resp.toString());
+                    NetworkCaptureManager.writeHistoryResponseToBaos(frameBaos);
+                    synchronized (writeLock) {
+                        FrameIo.writeJsonBytesLocked(out, frameBaos.buffer(), frameBaos.length());
+                    }
                     break;
                 }
                 case "ClearNetworkHistory": {

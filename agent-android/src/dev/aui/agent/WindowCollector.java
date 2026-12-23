@@ -8,7 +8,6 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Process;
 import android.util.DisplayMetrics;
-import android.util.JsonWriter;
 import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
@@ -16,16 +15,12 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.TextView;
 
-import org.json.JSONArray;
 import org.json.JSONException;
-import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -36,6 +31,35 @@ import java.util.Map;
 
 public final class WindowCollector {
     private static final int MAX_TOTAL_NODES = 1500;
+    private static final byte[] K_PKG = FastJsonWriter.keyBytes("package_name");
+    private static final byte[] K_PID = FastJsonWriter.keyBytes("pid");
+    private static final byte[] K_SW = FastJsonWriter.keyBytes("screen_width");
+    private static final byte[] K_SH = FastJsonWriter.keyBytes("screen_height");
+    private static final byte[] K_DENSITY = FastJsonWriter.keyBytes("density");
+    private static final byte[] K_RO = FastJsonWriter.keyBytes("read_only_mode");
+    private static final byte[] K_DIRTY = FastJsonWriter.keyBytes("dirty_node_ids");
+    private static final byte[] K_WINDOWS = FastJsonWriter.keyBytes("windows");
+    private static final byte[] K_WIN_ID = FastJsonWriter.keyBytes("window_id");
+    private static final byte[] K_KIND = FastJsonWriter.keyBytes("kind");
+    private static final byte[] K_TITLE = FastJsonWriter.keyBytes("title");
+    private static final byte[] K_BOUNDS = FastJsonWriter.keyBytes("bounds");
+    private static final byte[] K_LEFT = FastJsonWriter.keyBytes("left");
+    private static final byte[] K_TOP = FastJsonWriter.keyBytes("top");
+    private static final byte[] K_RIGHT = FastJsonWriter.keyBytes("right");
+    private static final byte[] K_BOTTOM = FastJsonWriter.keyBytes("bottom");
+    private static final byte[] K_ROOT = FastJsonWriter.keyBytes("root");
+    private static final byte[] K_NODE_ID = FastJsonWriter.keyBytes("node_id");
+    private static final byte[] K_CLASS = FastJsonWriter.keyBytes("class_name");
+    private static final byte[] K_SIMPLE = FastJsonWriter.keyBytes("simple_name");
+    private static final byte[] K_RES_ID = FastJsonWriter.keyBytes("res_id_name");
+    private static final byte[] K_LAYOUT = FastJsonWriter.keyBytes("source_layout_res");
+    private static final byte[] K_FRAG = FastJsonWriter.keyBytes("fragment_name");
+    private static final byte[] K_TEXT = FastJsonWriter.keyBytes("text_preview");
+    private static final byte[] K_DESC = FastJsonWriter.keyBytes("content_desc");
+    private static final byte[] K_TRANS = FastJsonWriter.keyBytes("transparent_bg");
+    private static final byte[] K_VISIBLE = FastJsonWriter.keyBytes("visible");
+    private static final byte[] K_PROPS = FastJsonWriter.keyBytes("properties");
+    private static final byte[] K_CHILDREN = FastJsonWriter.keyBytes("children");
     private static volatile boolean activityThreadResolved = false;
     private static volatile Method currentActivityThreadMethod = null;
     private static volatile Field mActivitiesField = null;
@@ -257,7 +281,7 @@ public final class WindowCollector {
         );
     }
 
-    /** Streams the Snapshot JSON body directly with JsonWriter (zero JSONObject DOM, reused Rect/loc). */
+    /** Streams Snapshot JSON directly as UTF-8 bytes with O(1) top-down bounds & visibility pruning. */
     public static void collectSnapshotBodyToBaos(
             WindowContext ctx,
             boolean includeProperties,
@@ -274,34 +298,31 @@ public final class WindowCollector {
         int[] scratchLoc = new int[2];
         Rect scratchRect = new Rect();
         int[] budget = new int[]{MAX_TOTAL_NODES};
+        long screenArea = (long) ctx.realSize[0] * (long) ctx.realSize[1];
 
-        OutputStreamWriter osw = new OutputStreamWriter(out, StandardCharsets.UTF_8);
-        JsonWriter w = new JsonWriter(osw);
+        FastJsonWriter w = new FastJsonWriter(out);
         w.beginObject();
-        w.name("package_name").value(pkg);
-        w.name("pid").value(Process.myPid());
-        w.name("screen_width").value(ctx.realSize[0]);
-        w.name("screen_height").value(ctx.realSize[1]);
-        w.name("density").value(dm.density > 0 ? dm.density : 3.0f);
-        w.name("read_only_mode").value(false);
+        w.key(K_PKG).value(pkg);
+        w.key(K_PID).value(Process.myPid());
+        w.key(K_SW).value(ctx.realSize[0]);
+        w.key(K_SH).value(ctx.realSize[1]);
+        w.key(K_DENSITY).value(dm.density > 0 ? dm.density : 3.0f);
+        w.key(K_RO).value(false);
+        w.key(K_DIRTY).writeJsonArray(PropertyMutator.getAliveDirtyNodeIds());
 
-        w.name("dirty_node_ids");
-        ViewInspector.writeJsonArray(w, PropertyMutator.getAliveDirtyNodeIds());
-
-        w.name("windows").beginArray();
+        w.key(K_WINDOWS).beginArray();
         for (View root : ctx.roots) {
             if (budget[0] <= 0) break;
             writeWindowNode(
                     w, root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap,
-                    budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+                    budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
         }
         w.endArray();
         w.endObject();
-        w.flush();
     }
 
     private static void writeWindowNode(
-            JsonWriter w,
+            FastJsonWriter w,
             View root,
             Map<View, Activity> decorToActivity,
             Map<View, String> dialogDecorToClass,
@@ -310,7 +331,8 @@ public final class WindowCollector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
-            Rect scratchRect
+            Rect scratchRect,
+            long screenArea
     ) throws IOException, JSONException {
         root.getLocationOnScreen(scratchLoc);
         int left = scratchLoc[0];
@@ -321,22 +343,24 @@ public final class WindowCollector {
         String title = resolveWindowTitle(root, matchedActivity, matchedDialogClass);
 
         w.beginObject();
-        w.name("window_id").value(NodeRegistry.idFor(root));
-        w.name("kind").value(kind);
-        w.name("title").value(title);
-        w.name("bounds").beginObject();
-        w.name("left").value(left);
-        w.name("top").value(top);
-        w.name("right").value(left + root.getWidth());
-        w.name("bottom").value(top + root.getHeight());
+        w.key(K_WIN_ID).value(NodeRegistry.idFor(root));
+        w.key(K_KIND).value(kind);
+        w.key(K_TITLE).value(title);
+        w.key(K_BOUNDS).beginObject();
+        w.key(K_LEFT).value(left);
+        w.key(K_TOP).value(top);
+        w.key(K_RIGHT).value(left + root.getWidth());
+        w.key(K_BOTTOM).value(top + root.getHeight());
         w.endObject();
-        w.name("root");
-        writeViewNode(w, root, fragmentMap, 0, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect);
+        w.key(K_ROOT);
+        writeViewNode(
+                w, root, fragmentMap, 0, budget, includeProperties, propertyNodeId,
+                scratchLoc, scratchRect, 0, 0, 0, 0, true, true, screenArea);
         w.endObject();
     }
 
     static void writeViewNode(
-            JsonWriter w,
+            FastJsonWriter w,
             View view,
             Map<View, String> fragmentMap,
             int depth,
@@ -344,104 +368,156 @@ public final class WindowCollector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
-            Rect scratchRect
+            Rect scratchRect,
+            int parentScreenX,
+            int parentScreenY,
+            int parentScrollX,
+            int parentScrollY,
+            boolean parentTransformed,
+            boolean parentVisible,
+            long screenArea
     ) throws IOException, JSONException {
         budget[0]--;
-        view.getLocationOnScreen(scratchLoc);
-        int locX = scratchLoc[0];
-        int locY = scratchLoc[1];
+        boolean hasIdentity = !parentTransformed
+                && depth > 0
+                && view.getTranslationX() == 0f
+                && view.getTranslationY() == 0f
+                && view.getScaleX() == 1f
+                && view.getScaleY() == 1f
+                && view.getRotation() == 0f
+                && view.getRotationX() == 0f
+                && view.getRotationY() == 0f
+                && view.getAnimation() == null;
+        int locX;
+        int locY;
+        boolean childTransformed;
+        if (hasIdentity) {
+            locX = parentScreenX + view.getLeft() - parentScrollX;
+            locY = parentScreenY + view.getTop() - parentScrollY;
+            childTransformed = false;
+        } else {
+            view.getLocationOnScreen(scratchLoc);
+            locX = scratchLoc[0];
+            locY = scratchLoc[1];
+            childTransformed = true;
+        }
 
         long nodeId = NodeRegistry.idFor(view);
-        boolean custom = ViewInspector.isCustomView(view);
+        ViewInspector.ClassMeta meta = ViewInspector.classMeta(view.getClass());
         String resId = ViewInspector.getResourceEntryName(view);
         String layoutRes = ViewInspector.getSourceLayoutResName(view);
         String fragName = fragmentMap != null ? fragmentMap.get(view) : null;
 
+        int vw = view.getWidth();
+        int vh = view.getHeight();
+        int bw;
+        int bh;
+        if (hasIdentity) {
+            bw = vw;
+            bh = vh;
+        } else {
+            float sx = view.getScaleX();
+            float sy = view.getScaleY();
+            bw = Math.round(vw * Math.abs(sx));
+            bh = Math.round(vh * Math.abs(sy));
+        }
+
+        boolean selfVisible = parentVisible
+                && view.getVisibility() == View.VISIBLE
+                && view.getAlpha() > 0f;
+        boolean visible = selfVisible
+                && bw > 0
+                && bh > 0
+                && view.getGlobalVisibleRect(scratchRect)
+                && scratchRect.width() > 0
+                && scratchRect.height() > 0;
+
+        int childCount = (view instanceof ViewGroup) ? ((ViewGroup) view).getChildCount() : 0;
+        boolean isLeaf = childCount == 0 && !meta.isComposeHost;
+
         w.beginObject();
-        w.name("node_id").value(nodeId);
-        w.name("kind").value(custom ? "CustomView" : "XmlView");
-        w.name("class_name").value(view.getClass().getName());
-        w.name("simple_name").value(view.getClass().getSimpleName());
-        if (resId != null) w.name("res_id_name").value(resId);
-        if (layoutRes != null) w.name("source_layout_res").value(layoutRes);
-        if (fragName != null) w.name("fragment_name").value(fragName);
+        w.key(K_NODE_ID).value(nodeId);
+        w.key(K_KIND).value(meta.isCustom ? "CustomView" : "XmlView");
+        w.key(K_CLASS).value(meta.className);
+        w.key(K_SIMPLE).value(meta.simpleName);
+        if (resId != null) w.key(K_RES_ID).value(resId);
+        if (layoutRes != null) w.key(K_LAYOUT).value(layoutRes);
+        if (fragName != null) w.key(K_FRAG).value(fragName);
         if (view instanceof TextView) {
             CharSequence t = ((TextView) view).getText();
             if (t != null && t.length() > 0) {
                 String s = t.toString();
-                w.name("text_preview").value(s.length() > 40 ? s.substring(0, 40) + "…" : s);
+                w.key(K_TEXT).value(s.length() > 40 ? s.substring(0, 40) + "…" : s);
             }
         }
         CharSequence desc = view.getContentDescription();
         if (desc != null && desc.length() > 0) {
-            w.name("content_desc").value(desc.toString());
+            w.key(K_DESC).value(desc.toString());
         }
-        if (ViewInspector.isTransparentBackground(view)) {
-            w.name("transparent_bg").value(true);
+        if (visible && isLeaf && screenArea > 0L
+                && (long) bw * (long) bh * 10L >= screenArea * 9L
+                && ViewInspector.isTransparentBackground(view)) {
+            w.key(K_TRANS).value(true);
         }
 
-        float sx = view.getScaleX();
-        float sy = view.getScaleY();
-        int bw = Math.round(view.getWidth() * Math.abs(sx));
-        int bh = Math.round(view.getHeight() * Math.abs(sy));
-        w.name("bounds").beginObject();
-        w.name("left").value(locX);
-        w.name("top").value(locY);
-        w.name("right").value(locX + Math.max(0, bw));
-        w.name("bottom").value(locY + Math.max(0, bh));
+        w.key(K_BOUNDS).beginObject();
+        w.key(K_LEFT).value(locX);
+        w.key(K_TOP).value(locY);
+        w.key(K_RIGHT).value(locX + Math.max(0, bw));
+        w.key(K_BOTTOM).value(locY + Math.max(0, bh));
         w.endObject();
-        w.name("visible").value(isViewActuallyVisible(view, scratchRect));
+        w.key(K_VISIBLE).value(visible);
 
         if (includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
-            w.name("properties");
-            ViewInspector.writeJsonArray(w, ViewInspector.collectProperties(view));
+            w.key(K_PROPS).writeJsonArray(ViewInspector.collectProperties(view));
         }
 
-        w.name("children").beginArray();
+        w.key(K_CHILDREN).beginArray();
         if (depth < 64 && budget[0] > 0) {
             java.util.Set<View> embeddedInterop = null;
-            if (ComposeInspector.isComposeHostView(view)) {
+            if (meta.isComposeHost) {
                 embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
                 ComposeInspector.writeComposeChildren(
                         w, view, locX, locY, fragmentMap, embeddedInterop, depth, budget,
-                        includeProperties, propertyNodeId, scratchLoc, scratchRect);
+                        includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
             }
-            if (view instanceof ViewGroup) {
+            if (childCount > 0) {
                 ViewGroup vg = (ViewGroup) view;
-                int count = vg.getChildCount();
-                if (count > 0) {
-                    boolean needsZSort = false;
-                    float prevZ = Float.NEGATIVE_INFINITY;
-                    for (int i = 0; i < count; i++) {
-                        View child = vg.getChildAt(i);
-                        if (child == null) continue;
-                        float z = child.getZ();
-                        if (z < prevZ) {
-                            needsZSort = true;
-                            break;
-                        }
-                        prevZ = z;
+                int myScrollX = childTransformed ? 0 : vg.getScrollX();
+                int myScrollY = childTransformed ? 0 : vg.getScrollY();
+                boolean needsZSort = false;
+                float prevZ = Float.NEGATIVE_INFINITY;
+                for (int i = 0; i < childCount; i++) {
+                    View child = vg.getChildAt(i);
+                    if (child == null) continue;
+                    float z = child.getZ();
+                    if (z < prevZ) {
+                        needsZSort = true;
+                        break;
                     }
-                    if (needsZSort) {
-                        View[] sorted = new View[count];
-                        int n = 0;
-                        for (int i = 0; i < count; i++) {
-                            View child = vg.getChildAt(i);
-                            if (child != null) sorted[n++] = child;
-                        }
-                        Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
-                        for (int i = 0; i < n && budget[0] > 0; i++) {
-                            if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
-                            writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget,
-                                    includeProperties, propertyNodeId, scratchLoc, scratchRect);
-                        }
-                    } else {
-                        for (int i = 0; i < count && budget[0] > 0; i++) {
-                            View child = vg.getChildAt(i);
-                            if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
-                                writeViewNode(w, child, fragmentMap, depth + 1, budget,
-                                        includeProperties, propertyNodeId, scratchLoc, scratchRect);
-                            }
+                    prevZ = z;
+                }
+                if (needsZSort) {
+                    View[] sorted = new View[childCount];
+                    int n = 0;
+                    for (int i = 0; i < childCount; i++) {
+                        View child = vg.getChildAt(i);
+                        if (child != null) sorted[n++] = child;
+                    }
+                    Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
+                    for (int i = 0; i < n && budget[0] > 0; i++) {
+                        if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
+                        writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget,
+                                includeProperties, propertyNodeId, scratchLoc, scratchRect,
+                                locX, locY, myScrollX, myScrollY, childTransformed, selfVisible, screenArea);
+                    }
+                } else {
+                    for (int i = 0; i < childCount && budget[0] > 0; i++) {
+                        View child = vg.getChildAt(i);
+                        if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
+                            writeViewNode(w, child, fragmentMap, depth + 1, budget,
+                                    includeProperties, propertyNodeId, scratchLoc, scratchRect,
+                                    locX, locY, myScrollX, myScrollY, childTransformed, selfVisible, screenArea);
                         }
                     }
                 }
@@ -449,157 +525,6 @@ public final class WindowCollector {
         }
         w.endArray();
         w.endObject();
-    }
-
-    public static JSONObject collectSnapshot(WindowContext ctx) throws JSONException {
-        Application app = ctx.app;
-        String pkg = app != null ? app.getPackageName() : "unknown";
-        DisplayMetrics dm = app != null
-                ? app.getResources().getDisplayMetrics()
-                : new DisplayMetrics();
-
-        JSONArray windowsArr = new JSONArray();
-        for (View root : ctx.roots) {
-            windowsArr.put(buildWindowJson(root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap));
-        }
-
-        JSONObject snap = new JSONObject();
-        snap.put("package_name", pkg);
-        snap.put("pid", Process.myPid());
-        snap.put("screen_width", ctx.realSize[0]);
-        snap.put("screen_height", ctx.realSize[1]);
-        snap.put("density", dm.density > 0 ? dm.density : 3.0f);
-        snap.put("read_only_mode", false);
-        snap.put("dirty_node_ids", PropertyMutator.getAliveDirtyNodeIds());
-        snap.put("windows", windowsArr);
-        return snap;
-    }
-
-    private static JSONObject buildWindowJson(
-            View root,
-            Map<View, Activity> decorToActivity,
-            Map<View, String> dialogDecorToClass,
-            Map<View, String> fragmentMap
-    ) throws JSONException {
-        int[] loc = new int[2];
-        root.getLocationOnScreen(loc);
-        JSONObject bounds = new JSONObject();
-        bounds.put("left", loc[0]);
-        bounds.put("top", loc[1]);
-        bounds.put("right", loc[0] + root.getWidth());
-        bounds.put("bottom", loc[1] + root.getHeight());
-
-        Activity matchedActivity = decorToActivity.get(root);
-        String matchedDialogClass = dialogDecorToClass.get(root);
-        String kind = classifyWindowKind(root, matchedActivity, matchedDialogClass);
-        String title = resolveWindowTitle(root, matchedActivity, matchedDialogClass);
-
-        JSONObject win = new JSONObject();
-        win.put("window_id", NodeRegistry.idFor(root));
-        win.put("kind", kind);
-        win.put("title", title);
-        win.put("bounds", bounds);
-        win.put("root", buildViewNodeJson(root, fragmentMap, 0, new int[]{MAX_TOTAL_NODES}));
-        return win;
-    }
-
-    public static JSONObject buildViewNodeJson(View view, Map<View, String> fragmentMap, int depth) throws JSONException {
-        return buildViewNodeJson(view, fragmentMap, depth, new int[]{MAX_TOTAL_NODES});
-    }
-
-    public static JSONObject buildViewNodeJson(View view, Map<View, String> fragmentMap, int depth, int[] budget) throws JSONException {
-        budget[0]--;
-        int[] loc = new int[2];
-        view.getLocationOnScreen(loc);
-
-        boolean custom = ViewInspector.isCustomView(view);
-        String kind = custom ? "CustomView" : "XmlView";
-        String resId = ViewInspector.getResourceEntryName(view);
-        String layoutRes = ViewInspector.getSourceLayoutResName(view);
-        String fragName = fragmentMap != null ? fragmentMap.get(view) : null;
-
-        JSONObject obj = new JSONObject();
-        obj.put("node_id", NodeRegistry.idFor(view));
-        obj.put("kind", kind);
-        obj.put("class_name", view.getClass().getName());
-        obj.put("simple_name", view.getClass().getSimpleName());
-        if (resId != null) obj.put("res_id_name", resId);
-        if (layoutRes != null) obj.put("source_layout_res", layoutRes);
-        if (fragName != null) obj.put("fragment_name", fragName);
-        if (view instanceof TextView) {
-            CharSequence t = ((TextView) view).getText();
-            if (t != null && t.length() > 0) {
-                String s = t.toString();
-                obj.put("text_preview", s.length() > 40 ? s.substring(0, 40) + "…" : s);
-            }
-        }
-
-        // Reflect scale transforms in bounds when View is scaled around pivot
-        float sx = view.getScaleX();
-        float sy = view.getScaleY();
-        int bw = Math.round(view.getWidth() * Math.abs(sx));
-        int bh = Math.round(view.getHeight() * Math.abs(sy));
-        JSONObject rect = new JSONObject();
-        rect.put("left", loc[0]);
-        rect.put("top", loc[1]);
-        rect.put("right", loc[0] + Math.max(0, bw));
-        rect.put("bottom", loc[1] + Math.max(0, bh));
-        obj.put("bounds", rect);
-        obj.put("visible", isViewActuallyVisible(view));
-        obj.put("properties", ViewInspector.collectProperties(view));
-
-        JSONArray children = new JSONArray();
-        if (depth < 64 && budget[0] > 0) {
-            java.util.Set<View> embeddedInterop = null;
-            if (ComposeInspector.isComposeHostView(view)) {
-                embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
-                JSONArray composeKids = ComposeInspector.collectComposeChildren(
-                        view, loc[0], loc[1], fragmentMap, embeddedInterop, depth);
-                for (int i = 0; i < composeKids.length(); i++) {
-                    children.put(composeKids.get(i));
-                }
-            }
-            if (view instanceof ViewGroup) {
-                ViewGroup vg = (ViewGroup) view;
-                int count = vg.getChildCount();
-                if (count > 0) {
-                    boolean needsZSort = false;
-                    float prevZ = Float.NEGATIVE_INFINITY;
-                    for (int i = 0; i < count; i++) {
-                        View child = vg.getChildAt(i);
-                        if (child == null) continue;
-                        float z = child.getZ();
-                        if (z < prevZ) {
-                            needsZSort = true;
-                            break;
-                        }
-                        prevZ = z;
-                    }
-                    if (needsZSort) {
-                        View[] sorted = new View[count];
-                        int n = 0;
-                        for (int i = 0; i < count; i++) {
-                            View child = vg.getChildAt(i);
-                            if (child != null) sorted[n++] = child;
-                        }
-                        Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
-                        for (int i = 0; i < n && budget[0] > 0; i++) {
-                            if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
-                            children.put(buildViewNodeJson(sorted[i], fragmentMap, depth + 1, budget));
-                        }
-                    } else {
-                        for (int i = 0; i < count && budget[0] > 0; i++) {
-                            View child = vg.getChildAt(i);
-                            if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
-                                children.put(buildViewNodeJson(child, fragmentMap, depth + 1, budget));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        obj.put("children", children);
-        return obj;
     }
 
     private static String classifyWindowKind(View root, Activity matchedActivity, String matchedDialogClass) {

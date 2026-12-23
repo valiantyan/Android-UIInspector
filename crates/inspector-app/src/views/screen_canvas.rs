@@ -2,12 +2,12 @@ use crate::state::{CanvasHoverState, InspectorApp};
 use crate::views::theme::{glass_chip, glass_segment_track};
 use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, Role,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, point, px, rgb,
-    rgba,
+    Anchor, BorderStyle, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, outline, point, px,
+    rgb, rgba, size,
 };
-use inspector_protocol::{Rect, UiNode};
+use inspector_protocol::Rect;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -195,14 +195,31 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .selected_node()
         .map(|n| (n.bounds, n.simple_name.clone()));
 
-    let mut overlay_rects: Vec<Rect> = Vec::new();
-    if app.show_all_bounds
-        && let Some(snap) = &app.snapshot
-    {
-        for w in snap.windows.iter().rev() {
-            collect_visible_rects(&w.root, &mut overlay_rects, 0);
-        }
-    }
+    let bounds_overlay = app.show_all_bounds.then(|| {
+        let rects = app.cached_visible_rects.clone();
+        canvas(
+            |_bounds, _window, _cx| {},
+            move |stage_bounds, _, window, _cx| {
+                let border = rgba(0x38bdf855);
+                for &r in rects.iter() {
+                    if let Some((x, y, w, h)) = clip_rect_to_stage(r, screen_w, screen_h, scale) {
+                        let quad_bounds = Bounds {
+                            origin: point(
+                                stage_bounds.origin.x + px(x),
+                                stage_bounds.origin.y + px(y),
+                            ),
+                            size: size(px(w.max(1.0)), px(h.max(1.0))),
+                        };
+                        window.paint_quad(outline(quad_bounds, border, BorderStyle::Solid));
+                    }
+                }
+            },
+        )
+        .size_full()
+        .absolute()
+        .top_0()
+        .left_0()
+    });
 
     let bounds_store = app.screen_render_bounds.clone();
     let bounds_tracker = canvas(
@@ -378,19 +395,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .object_fit(ObjectFit::Fill)
         }))
         .child(bounds_tracker)
-        .children(overlay_rects.into_iter().take(240).filter_map(|r| {
-            let (x, y, w, h) = clip_rect_to_stage(r, screen_w, screen_h, scale)?;
-            Some(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w.max(1.0)))
-                    .h(px(h.max(1.0)))
-                    .border_1()
-                    .border_color(rgba(0x38bdf855)),
-            )
-        }))
+        .children(bounds_overlay)
         .child(hover_overlay)
         .children(app.canvas_hit_menu.as_ref().and_then(|(mx, my, ids)| {
             let snap = app.snapshot.as_ref()?;
@@ -798,18 +803,6 @@ fn sample_bgra_hex(img: &gpui::RenderImage, norm_x: f32, norm_y: f32) -> Option<
     let g = bytes[off + 1];
     let r = bytes[off + 2];
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
-}
-
-fn collect_visible_rects(node: &UiNode, out: &mut Vec<Rect>, depth: usize) {
-    if !node.visible || depth > 24 || out.len() >= 240 {
-        return;
-    }
-    if node.bounds.width() > 0 && node.bounds.height() > 0 {
-        out.push(node.bounds);
-    }
-    for c in &node.children {
-        collect_visible_rects(c, out, depth + 1);
-    }
 }
 
 struct RulerGuide {

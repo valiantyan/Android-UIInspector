@@ -161,40 +161,122 @@ public final class ScreenCapturer {
         return new CapturePlan(outW, outH, scale, targets);
     }
 
-    /** Executes PixelCopy on the caller's background thread, falling back to View.draw on main thread. */
-    public static byte[] executePlanOffMainThread(CapturePlan plan) {
-        // Fast path: single full-screen window -> PixelCopy directly into pooled Bitmap, zero composite copy
-        if (plan.targets.size() == 1) {
-            WindowTarget target = plan.targets.get(0);
-            int dstW = Math.max(1, Math.round(target.width * plan.scale));
-            int dstH = Math.max(1, Math.round(target.height * plan.scale));
-            if (target.left == 0 && target.top == 0 && dstW == plan.outW && dstH == plan.outH) {
-                Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
-                int status = tryPixelCopyInto(target, direct);
-                if (status == PixelCopy.SUCCESS) {
-                    byte[] jpeg = compressAndReturn(direct);
-                    return jpeg;
-                }
-                if (status == COPY_TIMED_OUT) {
-                    // Never reuse or recycle while an async PixelCopy may still write to it
-                    return null;
-                }
-                // Software fallback reusing the same bitmap
-                direct.eraseColor(Color.BLACK);
-                Canvas canvas = new Canvas(direct);
-                if (drawRootSoftwareFallback(direct, canvas, target, plan.scale)) {
-                    return compressAndReturn(direct);
-                }
-                return null;
-            }
+    public static final class PendingCopy {
+        final Bitmap bitmap;
+        final CountDownLatch latch;
+        final AtomicInteger result;
+        final long startNanos;
+
+        PendingCopy(Bitmap bitmap, CountDownLatch latch, AtomicInteger result, long startNanos) {
+            this.bitmap = bitmap;
+            this.latch = latch;
+            this.result = result;
+            this.startNanos = startNanos;
         }
 
-        Bitmap composite = acquirePooledBitmap(plan.outW, plan.outH);
-        composite.eraseColor(Color.BLACK);
+        int awaitStatus() {
+            long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            long remainingMs = Math.max(1L, PIXEL_COPY_TIMEOUT_MS - elapsedMs);
+            try {
+                if (latch.await(remainingMs, TimeUnit.MILLISECONDS)) {
+                    return result.get();
+                }
+                return COPY_TIMED_OUT;
+            } catch (Throwable ignored) {
+                return COPY_UNAVAILABLE;
+            }
+        }
+    }
+
+    private static boolean isFullCanvasTarget(WindowTarget target, CapturePlan plan) {
+        int dstW = Math.max(1, Math.round(target.width * plan.scale));
+        int dstH = Math.max(1, Math.round(target.height * plan.scale));
+        return target.left == 0 && target.top == 0 && dstW == plan.outW && dstH == plan.outH;
+    }
+
+    /**
+     * Kicks off non-blocking PixelCopy for a full-screen primary window on the main thread so the
+     * GPU readback overlaps with {@link WindowCollector#collectSnapshotBodyToBaos}.
+     */
+    public static PendingCopy startPrimaryCopyOnMainThread(CapturePlan plan) {
+        if (plan == null || plan.targets.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return null;
+        }
+        WindowTarget primary = plan.targets.get(0);
+        if (!isFullCanvasTarget(primary, plan)) {
+            return null;
+        }
+        if (primary.window == null && (primary.surface == null || !primary.surface.isValid())) {
+            return null;
+        }
+        Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+        try {
+            Handler handler = getPixelCopyHandler();
+            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
+                copyResult.set(result);
+                latch.countDown();
+            };
+            long startNanos = System.nanoTime();
+            if (primary.window != null) {
+                PixelCopy.request(primary.window, direct, listener, handler);
+            } else {
+                PixelCopy.request(primary.surface, direct, listener, handler);
+            }
+            return new PendingCopy(direct, latch, copyResult, startNanos);
+        } catch (Throwable ignored) {
+            returnPooledBitmap(direct);
+            return null;
+        }
+    }
+
+    /** Executes remaining PixelCopy & overlay compositing off the main thread without copying primary. */
+    public static byte[] executePlanOffMainThread(CapturePlan plan, PendingCopy pendingPrimary) {
+        Bitmap composite;
+        int startIndex = 0;
+
+        if (pendingPrimary != null && !plan.targets.isEmpty()) {
+            int status = pendingPrimary.awaitStatus();
+            if (status == PixelCopy.SUCCESS) {
+                composite = pendingPrimary.bitmap;
+                startIndex = 1;
+                if (plan.targets.size() == 1) {
+                    return compressAndReturn(composite);
+                }
+            } else if (status == COPY_TIMED_OUT) {
+                // Never reuse or recycle while an async PixelCopy may still write to it
+                return null;
+            } else {
+                composite = pendingPrimary.bitmap;
+                composite.eraseColor(Color.BLACK);
+            }
+        } else if (plan.targets.size() == 1 && isFullCanvasTarget(plan.targets.get(0), plan)) {
+            WindowTarget target = plan.targets.get(0);
+            Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
+            int status = tryPixelCopyInto(target, direct);
+            if (status == PixelCopy.SUCCESS) {
+                return compressAndReturn(direct);
+            }
+            if (status == COPY_TIMED_OUT) {
+                return null;
+            }
+            direct.eraseColor(Color.BLACK);
+            Canvas canvas = new Canvas(direct);
+            if (drawRootSoftwareFallback(direct, canvas, target, plan.scale)) {
+                return compressAndReturn(direct);
+            }
+            return null;
+        } else {
+            composite = acquirePooledBitmap(plan.outW, plan.outH);
+            composite.eraseColor(Color.BLACK);
+        }
+
         Canvas canvas = new Canvas(composite);
         boolean anyDrawTimedOut = false;
 
-        for (WindowTarget target : plan.targets) {
+        for (int i = startIndex; i < plan.targets.size(); i++) {
+            WindowTarget target = plan.targets.get(i);
             int dstW = Math.max(1, Math.round(target.width * plan.scale));
             int dstH = Math.max(1, Math.round(target.height * plan.scale));
             int dstLeft = Math.round(target.left * plan.scale);

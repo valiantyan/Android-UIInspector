@@ -413,9 +413,9 @@ impl InspectorApp {
                 return Ok::<_, std::io::Error>(None);
             }
             // Agent already synchronized on the next Choreographer frame; fetch skeleton + selected node props
-            let (snap, decoded) =
+            let prepared =
                 fetch_snapshot_with_selected_props(&session, Some(node_id), svg_renderer)?;
-            Ok(Some((snap, decoded)))
+            Ok(Some(prepared))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -425,7 +425,7 @@ impl InspectorApp {
                     return;
                 }
                 match res {
-                    Ok(Some((snap, decoded))) => {
+                    Ok(Some(prepared)) => {
                         if this.edit_seq.load(Ordering::Acquire) != seq {
                             return;
                         }
@@ -444,7 +444,7 @@ impl InspectorApp {
                         }
                         this.dirty_nodes.insert(node_id);
                         this.dirty_edits = !this.dirty_nodes.is_empty();
-                        this.apply_snapshot(snap, decoded, window, cx);
+                        this.apply_prepared_snapshot(prepared, window, cx);
                         this.set_status(
                             StatusLevel::Success,
                             format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
@@ -481,9 +481,9 @@ impl InspectorApp {
                 Some(node_id) => session.reset_node(node_id)?,
                 None => session.reset_all()?,
             };
-            let (snap, decoded) =
+            let prepared =
                 fetch_snapshot_with_selected_props(&session, preferred_node, svg_renderer)?;
-            Ok::<_, std::io::Error>((n, snap, decoded))
+            Ok::<_, std::io::Error>((n, prepared))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -493,7 +493,7 @@ impl InspectorApp {
                     return;
                 }
                 match res {
-                    Ok((n, snap, decoded)) => {
+                    Ok((n, prepared)) => {
                         match target_node {
                             Some(node_id) => {
                                 this.dirty_nodes.remove(&node_id);
@@ -515,7 +515,7 @@ impl InspectorApp {
                                 );
                             }
                         }
-                        this.apply_snapshot(snap, decoded, window, cx);
+                        this.apply_prepared_snapshot(prepared, window, cx);
                     }
                     Err(e) => {
                         this.status_text = if target_node.is_some() {
