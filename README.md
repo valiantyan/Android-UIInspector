@@ -8,6 +8,10 @@
 
 ![Android UI Inspector 工作区](./docs/screenshots/workspace.png)
 
+### 独立网络请求窗口：多行高亮 cURL、可折叠 JSON 树与固定防抖
+
+![Android UI Inspector 网络请求窗口](./docs/screenshots/network-window.png)
+
 ### 启动页：设备热插拔发现、可调试进程筛选与可选源码关联
 
 ![Android UI Inspector 启动页](./docs/screenshots/launcher.png)
@@ -32,14 +36,14 @@
   - 支持 `dp | px` 单位切换与 2×2 `Padding / Margin` 网格热改，实时修改宽高、可见性、颜色、文字、字号与位移/缩放/旋转（Compose 安全支持 `GraphicsLayer` 变换热改）；所有改动仅在手机内存生效，内置 `Diff` 抽屉支持 XML/Compose 片段复制、单节点还原与一键全部还原。
 - **零配置网络抓包与独立 cURL 查看窗口**
   - 复用现有 JVMTI 探针通道，免手机代理、免装 CA 证书即可在进程内直接捕获目标 Debug App 的 `OkHttp`（Retrofit 等）与 `HttpURLConnection` / `HttpsURLConnection` 明文请求，严格单进程隔离。
-  - 进入工作区后自动后台静默采集（内存保留最近 500 条，文本/JSON 单条上限 2MB + 32MB 总缓冲预算防 OOM，二进制仅展示类型与大小）；点击顶栏「网络请求」按钮弹出独立窗口并排对照，每条卡片默认紧凑展示 URL、点击 URL 展开完整多行语法高亮 `curl` 并支持一键复制，点击「查看结果」可展开可独立上下滚动且默认全收起的语法高亮 JSON 折叠树与响应 Headers；支持卡片「📌 固定」冻结当前视图防新请求闪烁滚动、URL 模糊搜索高亮定位与方法筛选。
+  - 进入工作区后自动后台静默采集（内存保留最近 500 条，文本/JSON 单条上限 2MB + 32MB 总缓冲预算防 OOM，二进制仅展示类型与大小）；点击顶栏「网络请求」按钮弹出独立窗口并排对照，采用虚拟化列表与按需懒计算缓存保证数百条记录顺滑滚动；每条卡片默认紧凑展示 URL、点击 URL 展开完整多行语法高亮 `curl` 并支持一键复制，点击「查看结果」可展开虚拟化定高、带双向滚动条且默认全收起的语法高亮 JSON 折叠树与响应 Headers；支持卡片「📌 固定」冻结当前视图防新请求闪烁滚动、URL 模糊搜索高亮定位与方法筛选。
 - **切页自动同步、零插件源码跳转与崩溃日志**
   - 开启自动同步后，手机端切页或弹窗自动防抖刷新快照；内置实时 ADB / 崩溃日志抽屉，支持按级别/Agent 过滤与未读错误提醒。
   - 按包名可选关联本地 Android 源码目录（本地只读并行倒排索引，自动拦截根目录与系统/家目录误扫），点击控件、`OnClick` 或顶部 `Activity / Fragment` 徽标直接唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Zed 定位对应文件与行号。
 
 ## 安装使用（macOS Apple Silicon / arm64）
 
-1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.2.2-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
+1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.3.1-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
 2. 当前发行包采用 ad-hoc 本地签名，首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
    ```bash
    xattr -cr "/Applications/Android UI Inspector.app"
