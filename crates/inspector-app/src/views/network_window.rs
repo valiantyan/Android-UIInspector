@@ -8,14 +8,22 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{CurlDisplayLine, NetworkRecord, NetworkState, format_byte_size};
-use std::collections::HashSet;
+use serde_json::Value as JsonValue;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[cfg(target_os = "macos")]
 const MONO_FONT: &str = "Menlo";
 #[cfg(not(target_os = "macos"))]
 const MONO_FONT: &str = "monospace";
+
+/// Caps rendered JSON tree rows so expanding a multi-megabyte payload stays responsive on the UI thread.
+const MAX_JSON_TREE_ROWS: usize = 4_000;
+/// Caps paths collected by "全部展开" so pathological payloads cannot freeze the window.
+const MAX_EXPAND_ALL_PATHS: usize = 2_000;
+const RESP_SCROLL_MAX_H: f32 = 420.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MethodFilter {
@@ -48,6 +56,42 @@ impl MethodFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonPrimitive {
+    Null,
+    Bool(bool),
+    Number(String),
+    StringLiteral(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonRowKind {
+    CollapsedContainer {
+        open_delim: &'static str,
+        close_delim: &'static str,
+        summary: String,
+    },
+    OpenContainer {
+        open_delim: &'static str,
+    },
+    CloseContainer {
+        close_delim: &'static str,
+    },
+    EmptyContainer {
+        delims: &'static str,
+    },
+    Primitive(JsonPrimitive),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsonTreeRow {
+    path: String,
+    depth: usize,
+    key: Option<String>,
+    kind: JsonRowKind,
+    trailing_comma: bool,
+}
+
 pub struct NetworkWindowView {
     app: Entity<InspectorApp>,
     _app_obs: Subscription,
@@ -58,8 +102,18 @@ pub struct NetworkWindowView {
     only_matches: bool,
     active_match_cursor: usize,
     pending_scroll_to_match: bool,
-    expanded_ids: HashSet<u64>,
+    /// Request IDs whose full multi-line cURL is expanded (default: URL only).
+    expanded_curl_ids: HashSet<u64>,
+    /// Request IDs whose response panel is expanded (default: hidden).
+    expanded_resp_ids: HashSet<u64>,
+    /// Request IDs whose response headers block is expanded.
     expanded_header_ids: HashSet<u64>,
+    /// Per-request expanded JSON node paths (default: empty = all collapsed).
+    expanded_json_paths: HashMap<u64, HashSet<String>>,
+    /// When set, the visible request list is frozen to `frozen_records` so live incoming
+    /// requests never shift or flicker the user's current position.
+    pinned_request_id: Option<u64>,
+    frozen_records: Vec<NetworkRecord>,
     list_scroll_handle: ScrollHandle,
     toast_text: Option<String>,
 }
@@ -95,8 +149,12 @@ impl NetworkWindowView {
             only_matches: false,
             active_match_cursor: 0,
             pending_scroll_to_match: false,
-            expanded_ids: HashSet::new(),
+            expanded_curl_ids: HashSet::new(),
+            expanded_resp_ids: HashSet::new(),
             expanded_header_ids: HashSet::new(),
+            expanded_json_paths: HashMap::new(),
+            pinned_request_id: None,
+            frozen_records: Vec::new(),
             list_scroll_handle: ScrollHandle::new(),
             toast_text: None,
         }
@@ -108,9 +166,16 @@ impl NetworkWindowView {
         cx.notify();
     }
 
-    fn toggle_expand(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if !self.expanded_ids.remove(&request_id) {
-            self.expanded_ids.insert(request_id);
+    fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_curl_ids.remove(&request_id) {
+            self.expanded_curl_ids.insert(request_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_resp_ids.remove(&request_id) {
+            self.expanded_resp_ids.insert(request_id);
         }
         cx.notify();
     }
@@ -121,6 +186,314 @@ impl NetworkWindowView {
         }
         cx.notify();
     }
+
+    fn toggle_json_node(&mut self, request_id: u64, path: String, cx: &mut Context<Self>) {
+        let set = self.expanded_json_paths.entry(request_id).or_default();
+        if !set.remove(&path) {
+            set.insert(path);
+        }
+        cx.notify();
+    }
+
+    fn expand_all_json(&mut self, request_id: u64, raw_body: &str, cx: &mut Context<Self>) {
+        if let Some(val) = parse_response_json(raw_body) {
+            let paths = collect_expandable_json_paths(&val, MAX_EXPAND_ALL_PATHS);
+            self.expanded_json_paths.insert(request_id, paths);
+            cx.notify();
+        }
+    }
+
+    fn collapse_all_json(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if let Some(set) = self.expanded_json_paths.get_mut(&request_id) {
+            set.clear();
+        }
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if self.pinned_request_id == Some(request_id) {
+            self.unpin(cx);
+            return;
+        }
+        if self.pinned_request_id.is_none() {
+            self.frozen_records = self.app.read(cx).network_records.iter().cloned().collect();
+        }
+        self.pinned_request_id = Some(request_id);
+        self.toast_text = Some("📌 已固定当前视图，新请求不会引起列表闪烁滚动".into());
+        cx.notify();
+    }
+
+    fn unpin(&mut self, cx: &mut Context<Self>) {
+        self.pinned_request_id = None;
+        self.frozen_records.clear();
+        self.toast_text = Some("已取消固定，列表已恢复实时同步".into());
+        cx.notify();
+    }
+
+    fn reset_local_ui_state(&mut self) {
+        self.expanded_curl_ids.clear();
+        self.expanded_resp_ids.clear();
+        self.expanded_header_ids.clear();
+        self.expanded_json_paths.clear();
+        self.pinned_request_id = None;
+        self.frozen_records.clear();
+    }
+}
+
+/// Resolves the records to display and how many newer live records are buffered in the background.
+/// While pinned, keeps the frozen snapshot order untouched (zero list shift) while refreshing any
+/// in-flight record whose response completed after pinning.
+fn resolve_source_records(
+    live: &VecDeque<NetworkRecord>,
+    frozen: Option<&[NetworkRecord]>,
+) -> (Vec<NetworkRecord>, usize) {
+    let Some(frozen_slice) = frozen else {
+        return (live.iter().cloned().collect(), 0);
+    };
+    let live_by_id: HashMap<u64, &NetworkRecord> = live.iter().map(|r| (r.request_id, r)).collect();
+    let mut frozen_ids = HashSet::with_capacity(frozen_slice.len());
+    let resolved: Vec<NetworkRecord> = frozen_slice
+        .iter()
+        .map(|snap| {
+            frozen_ids.insert(snap.request_id);
+            live_by_id
+                .get(&snap.request_id)
+                .map(|latest| (*latest).clone())
+                .unwrap_or_else(|| snap.clone())
+        })
+        .collect();
+    let hidden_new_count = live
+        .iter()
+        .filter(|r| !frozen_ids.contains(&r.request_id))
+        .count();
+    (resolved, hidden_new_count)
+}
+
+fn parse_response_json(raw: &str) -> Option<JsonValue> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    serde_json::from_str::<JsonValue>(trimmed).ok()
+}
+
+fn collect_expandable_json_paths(value: &JsonValue, max_paths: usize) -> HashSet<String> {
+    fn walk(val: &JsonValue, path: &str, out: &mut HashSet<String>, max_paths: usize) {
+        if out.len() >= max_paths {
+            return;
+        }
+        match val {
+            JsonValue::Object(map) if !map.is_empty() => {
+                out.insert(path.to_string());
+                for (k, v) in map {
+                    if out.len() >= max_paths {
+                        break;
+                    }
+                    walk(v, &format!("{path}.{k}"), out, max_paths);
+                }
+            }
+            JsonValue::Array(arr) if !arr.is_empty() => {
+                out.insert(path.to_string());
+                for (idx, v) in arr.iter().enumerate() {
+                    if out.len() >= max_paths {
+                        break;
+                    }
+                    walk(v, &format!("{path}[{idx}]"), out, max_paths);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    walk(value, "$", &mut out, max_paths);
+    out
+}
+
+fn flatten_json_tree(
+    value: &JsonValue,
+    expanded: &HashSet<String>,
+    max_rows: usize,
+) -> (Vec<JsonTreeRow>, bool) {
+    struct Ctx<'a> {
+        expanded: &'a HashSet<String>,
+        max_rows: usize,
+        rows: Vec<JsonTreeRow>,
+        truncated: bool,
+    }
+
+    fn walk(
+        ctx: &mut Ctx<'_>,
+        key: Option<String>,
+        val: &JsonValue,
+        path: String,
+        depth: usize,
+        trailing_comma: bool,
+    ) {
+        if ctx.rows.len() >= ctx.max_rows {
+            ctx.truncated = true;
+            return;
+        }
+        match val {
+            JsonValue::Null => ctx.rows.push(JsonTreeRow {
+                path,
+                depth,
+                key,
+                kind: JsonRowKind::Primitive(JsonPrimitive::Null),
+                trailing_comma,
+            }),
+            JsonValue::Bool(b) => ctx.rows.push(JsonTreeRow {
+                path,
+                depth,
+                key,
+                kind: JsonRowKind::Primitive(JsonPrimitive::Bool(*b)),
+                trailing_comma,
+            }),
+            JsonValue::Number(n) => ctx.rows.push(JsonTreeRow {
+                path,
+                depth,
+                key,
+                kind: JsonRowKind::Primitive(JsonPrimitive::Number(n.to_string())),
+                trailing_comma,
+            }),
+            JsonValue::String(s) => {
+                let literal = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+                ctx.rows.push(JsonTreeRow {
+                    path,
+                    depth,
+                    key,
+                    kind: JsonRowKind::Primitive(JsonPrimitive::StringLiteral(literal)),
+                    trailing_comma,
+                });
+            }
+            JsonValue::Object(map) => {
+                if map.is_empty() {
+                    ctx.rows.push(JsonTreeRow {
+                        path,
+                        depth,
+                        key,
+                        kind: JsonRowKind::EmptyContainer { delims: "{}" },
+                        trailing_comma,
+                    });
+                    return;
+                }
+                if !ctx.expanded.contains(&path) {
+                    ctx.rows.push(JsonTreeRow {
+                        path,
+                        depth,
+                        key,
+                        kind: JsonRowKind::CollapsedContainer {
+                            open_delim: "{",
+                            close_delim: "}",
+                            summary: format!("{} keys", map.len()),
+                        },
+                        trailing_comma,
+                    });
+                    return;
+                }
+                ctx.rows.push(JsonTreeRow {
+                    path: path.clone(),
+                    depth,
+                    key,
+                    kind: JsonRowKind::OpenContainer { open_delim: "{" },
+                    trailing_comma: false,
+                });
+                let len = map.len();
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if ctx.rows.len() >= ctx.max_rows {
+                        ctx.truncated = true;
+                        return;
+                    }
+                    walk(
+                        ctx,
+                        Some(k.clone()),
+                        v,
+                        format!("{path}.{k}"),
+                        depth + 1,
+                        idx + 1 < len,
+                    );
+                }
+                if ctx.rows.len() < ctx.max_rows {
+                    ctx.rows.push(JsonTreeRow {
+                        path: format!("{path}#close"),
+                        depth,
+                        key: None,
+                        kind: JsonRowKind::CloseContainer { close_delim: "}" },
+                        trailing_comma,
+                    });
+                } else {
+                    ctx.truncated = true;
+                }
+            }
+            JsonValue::Array(arr) => {
+                if arr.is_empty() {
+                    ctx.rows.push(JsonTreeRow {
+                        path,
+                        depth,
+                        key,
+                        kind: JsonRowKind::EmptyContainer { delims: "[]" },
+                        trailing_comma,
+                    });
+                    return;
+                }
+                if !ctx.expanded.contains(&path) {
+                    ctx.rows.push(JsonTreeRow {
+                        path,
+                        depth,
+                        key,
+                        kind: JsonRowKind::CollapsedContainer {
+                            open_delim: "[",
+                            close_delim: "]",
+                            summary: format!("{} items", arr.len()),
+                        },
+                        trailing_comma,
+                    });
+                    return;
+                }
+                ctx.rows.push(JsonTreeRow {
+                    path: path.clone(),
+                    depth,
+                    key,
+                    kind: JsonRowKind::OpenContainer { open_delim: "[" },
+                    trailing_comma: false,
+                });
+                let len = arr.len();
+                for (idx, v) in arr.iter().enumerate() {
+                    if ctx.rows.len() >= ctx.max_rows {
+                        ctx.truncated = true;
+                        return;
+                    }
+                    walk(
+                        ctx,
+                        None,
+                        v,
+                        format!("{path}[{idx}]"),
+                        depth + 1,
+                        idx + 1 < len,
+                    );
+                }
+                if ctx.rows.len() < ctx.max_rows {
+                    ctx.rows.push(JsonTreeRow {
+                        path: format!("{path}#close"),
+                        depth,
+                        key: None,
+                        kind: JsonRowKind::CloseContainer { close_delim: "]" },
+                        trailing_comma,
+                    });
+                } else {
+                    ctx.truncated = true;
+                }
+            }
+        }
+    }
+
+    let mut ctx = Ctx {
+        expanded,
+        max_rows,
+        rows: Vec::new(),
+        truncated: false,
+    };
+    walk(&mut ctx, None, value, "$".to_string(), 0, false);
+    (ctx.rows, ctx.truncated)
 }
 
 fn format_timestamp_hms(ms: i64, tz_offset_ms: i32) -> String {
@@ -185,8 +558,7 @@ fn status_badge(
     }
 }
 
-/// Splits long text into ~40-line chunks so GPUI renders large 1-2MB JSON bodies smoothly
-/// without dropping or truncating any object in the response.
+/// Splits long non-JSON text into ~40-line chunks so GPUI renders large bodies smoothly.
 fn split_display_chunks(text: &str) -> Vec<String> {
     const LINES_PER_CHUNK: usize = 40;
     const MAX_CHUNK_BYTES: usize = 16 * 1024;
@@ -236,23 +608,12 @@ fn render_curl_syntax_block(
 ) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("net-curl-code-{req_id}")))
+        .role(Role::Region)
+        .accessibility_id(SharedString::from(format!("net-curl-code-{req_id}")))
+        .aria_label("完整 cURL")
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .px_3()
-        .py_2p5()
-        .rounded(px(8.0))
-        .bg(if highlight_card {
-            p.amber_soft_bg
-        } else {
-            p.input_bg
-        })
-        .border_1()
-        .border_color(if highlight_card {
-            p.amber_soft_border
-        } else {
-            p.border_hairline
-        })
         .font_family(MONO_FONT)
         .text_xs()
         .flex()
@@ -261,7 +622,6 @@ fn render_curl_syntax_block(
         .children(lines.into_iter().enumerate().map(|(line_idx, line)| {
             let indent_px = if line.indent { px(14.0) } else { px(0.0) };
             let slash = line.trailing_slash;
-            // Line 0 carries the matched URL; give it an extra strong tint when the card matched.
             let line_bg = if highlight_card && line_idx == 0 {
                 p.amber_soft_border
             } else {
@@ -337,6 +697,231 @@ fn render_curl_syntax_block(
         }))
 }
 
+fn render_json_tree_row(
+    p: GlassPalette,
+    req_id: u64,
+    row_idx: usize,
+    row: JsonTreeRow,
+    cx: &mut Context<NetworkWindowView>,
+) -> gpui::AnyElement {
+    let indent_px = px((row.depth as f32) * 16.0);
+    let comma_el = row.trailing_comma.then(|| {
+        div()
+            .flex_shrink_0()
+            .text_color(p.text_secondary)
+            .child(",")
+    });
+    let key_pair = row.key.as_ref().map(|k| {
+        let key_lit = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
+        (
+            div()
+                .flex_shrink_0()
+                .text_color(p.purple_text)
+                .child(key_lit),
+            div()
+                .flex_shrink_0()
+                .text_color(p.text_secondary)
+                .child(": "),
+        )
+    });
+
+    match row.kind {
+        JsonRowKind::CollapsedContainer {
+            open_delim,
+            close_delim,
+            summary,
+        } => {
+            let toggle_path = row.path.clone();
+            let aria_name = match &row.key {
+                Some(k) => format!("JSON 节点 {k} {open_delim} {summary} {close_delim}"),
+                None => format!("JSON 节点 {open_delim} {summary} {close_delim}"),
+            };
+            let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
+            div()
+                .id(node_id.clone())
+                .role(Role::Button)
+                .accessibility_id(node_id)
+                .aria_label(aria_name)
+                .aria_expanded(false)
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .pl(indent_px)
+                .py_0p5()
+                .px_1()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.row_hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_json_node(req_id, toggle_path.clone(), cx);
+                }))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(12.0))
+                        .text_color(p.text_tertiary)
+                        .child("▸"),
+                )
+                .when_some(key_pair, |d, (k_el, colon_el)| {
+                    d.child(k_el).child(colon_el)
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(open_delim),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .rounded(px(4.0))
+                        .bg(p.subcard_bg)
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .text_color(p.text_secondary)
+                        .child(summary),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(close_delim),
+                )
+                .children(comma_el)
+                .into_any_element()
+        }
+        JsonRowKind::OpenContainer { open_delim } => {
+            let toggle_path = row.path.clone();
+            let aria_name = match &row.key {
+                Some(k) => format!("JSON 节点 {k} {open_delim}"),
+                None => format!("JSON 节点 {open_delim}"),
+            };
+            let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
+            div()
+                .id(node_id.clone())
+                .role(Role::Button)
+                .accessibility_id(node_id)
+                .aria_label(aria_name)
+                .aria_expanded(true)
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .pl(indent_px)
+                .py_0p5()
+                .px_1()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.row_hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_json_node(req_id, toggle_path.clone(), cx);
+                }))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(12.0))
+                        .text_color(p.text_tertiary)
+                        .child("▾"),
+                )
+                .when_some(key_pair, |d, (k_el, colon_el)| {
+                    d.child(k_el).child(colon_el)
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(open_delim),
+                )
+                .into_any_element()
+        }
+        JsonRowKind::CloseContainer { close_delim } => div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .pl(indent_px + px(16.0))
+            .py_0p5()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(p.text_secondary)
+                    .child(close_delim),
+            )
+            .children(comma_el)
+            .into_any_element(),
+        JsonRowKind::EmptyContainer { delims } => div()
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .pl(indent_px + px(16.0))
+            .py_0p5()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .when_some(key_pair, |d, (k_el, colon_el)| {
+                d.child(k_el).child(colon_el)
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(p.text_secondary)
+                    .child(delims),
+            )
+            .children(comma_el)
+            .into_any_element(),
+        JsonRowKind::Primitive(prim) => {
+            let val_el = match prim {
+                JsonPrimitive::Null => div()
+                    .min_w_0()
+                    .text_color(p.text_tertiary)
+                    .child("null")
+                    .into_any_element(),
+                JsonPrimitive::Bool(b) => div()
+                    .min_w_0()
+                    .text_color(p.amber_text)
+                    .child(if b { "true" } else { "false" })
+                    .into_any_element(),
+                JsonPrimitive::Number(n) => div()
+                    .min_w_0()
+                    .text_color(p.accent_text)
+                    .child(n)
+                    .into_any_element(),
+                JsonPrimitive::StringLiteral(s) => div()
+                    .min_w_0()
+                    .text_color(p.green_text)
+                    .child(s)
+                    .into_any_element(),
+            };
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .pl(indent_px + px(16.0))
+                .py_0p5()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .when_some(key_pair, |d, (k_el, colon_el)| {
+                    d.child(k_el).child(colon_el)
+                })
+                .child(val_el)
+                .children(comma_el)
+                .into_any_element()
+        }
+    }
+}
+
 impl Render for NetworkWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app_ref = self.app.read(cx);
@@ -360,6 +945,16 @@ impl Render for NetworkWindowView {
             })
             .unwrap_or_else(|| "未连接进程".into());
 
+        // If records were cleared externally (e.g. process disconnected), drop stale freeze snapshot.
+        let frozen_slice = if self.pinned_request_id.is_some() && !self.frozen_records.is_empty() {
+            Some(self.frozen_records.as_slice())
+        } else {
+            None
+        };
+        let (source_records, hidden_new_count) =
+            resolve_source_records(&app_ref.network_records, frozen_slice);
+        let pinned_request_id = self.pinned_request_id;
+
         let query = self.search_text.trim().to_string();
         let search_active = !query.is_empty();
         let method_filter = self.method_filter;
@@ -367,22 +962,26 @@ impl Render for NetworkWindowView {
 
         // Keep chronological order so surrounding context stays visible by default,
         // highlighting every URL-matched card and allowing instant jump via ScrollHandle.
-        let mut display_rows: Vec<(NetworkRecord, String, bool)> = Vec::new();
+        let mut display_rows: Vec<(NetworkRecord, String, bool, Option<usize>)> = Vec::new();
         let mut match_row_indices: Vec<usize> = Vec::new();
-        for rec in &app_ref.network_records {
+        for rec in source_records {
             if !method_filter.matches(&rec.method) {
                 continue;
             }
             let curl = rec.format_curl();
-            let matched = search_active && matches_network_url(rec, &query);
+            let matched = search_active && matches_network_url(&rec, &query);
             if search_active && only_matches && !matched {
                 continue;
             }
             let row_idx = display_rows.len();
-            if matched {
+            let match_ordinal = if matched {
+                let ord = match_row_indices.len();
                 match_row_indices.push(row_idx);
-            }
-            display_rows.push((rec.clone(), curl, matched));
+                Some(ord)
+            } else {
+                None
+            };
+            display_rows.push((rec, curl, matched, match_ordinal));
         }
 
         let match_count = match_row_indices.len();
@@ -522,12 +1121,14 @@ impl Render for NetworkWindowView {
                         "btn-net-clear",
                         "清空",
                         GlassBtnKind::TintDanger,
-                        total_records > 0,
-                        move |_, _, cx| {
+                        total_records > 0 || pinned_request_id.is_some(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.reset_local_ui_state();
                             app_for_clear.update(cx, |app, cx| {
                                 app.clear_network_records(cx);
                             });
-                        },
+                            cx.notify();
+                        }),
                     )),
             );
 
@@ -835,6 +1436,61 @@ impl Render for NetworkWindowView {
                 .child("当前处于纯 ADB 只读降级模式（非可调试进程或未挂载 JVMTI 探针），无法拦截进程内网络请求。切换至可调试 Debug 进程后将自动开启采集。")
         });
 
+        let pin_banner = pinned_request_id.map(|_| {
+            let banner_msg = if hidden_new_count > 0 {
+                format!(
+                    "📌 视图已固定 · 后台新捕获 +{hidden_new_count} 条请求（当前位置静止不跳动）"
+                )
+            } else {
+                "📌 视图已固定 · 新请求将在后台暂存，不会导致当前查看位置闪烁或滚动".to_string()
+            };
+            div()
+                .id("net-pin-banner")
+                .role(Role::Status)
+                .accessibility_id("net-pin-banner")
+                .aria_label(banner_msg.clone())
+                .flex_shrink_0()
+                .w_full()
+                .px_3p5()
+                .py_1p5()
+                .bg(p.accent_soft_bg)
+                .border_b_1()
+                .border_color(p.accent_soft_border)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent_text)
+                        .child(banner_msg),
+                )
+                .child(
+                    div()
+                        .id("btn-net-unpin-banner")
+                        .role(Role::Button)
+                        .accessibility_id("btn-net-unpin-banner")
+                        .aria_label("取消固定并同步")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(p.pill_bg())
+                        .border_1()
+                        .border_color(p.border_accent)
+                        .hover(move |s| s.bg(p.pill_hover_bg()))
+                        .text_color(p.text_primary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.unpin(cx);
+                        }))
+                        .child("取消固定并同步"),
+                )
+        });
+
         let list_content = if display_rows.is_empty() {
             div()
                 .flex_1()
@@ -861,7 +1517,7 @@ impl Render for NetworkWindowView {
                         .text_xs()
                         .text_color(p.text_secondary)
                         .child(if total_records == 0 {
-                            "在目标 Debug App 中触发 OkHttp / Retrofit / HttpURLConnection 请求后将自动输出 cURL（不支持 WebView / Flutter / 纯 Native 流量）。"
+                            "在目标 Debug App 中触发 OkHttp / Retrofit / HttpURLConnection 请求后将自动捕获 URL 与 cURL（不支持 WebView / Flutter / 纯 Native 流量）。"
                         } else {
                             "尝试清空搜索关键词或切换方法筛选查看全部请求。"
                         }),
@@ -880,10 +1536,12 @@ impl Render for NetworkWindowView {
                 .flex_col()
                 .gap_2p5()
                 .children(display_rows.into_iter().enumerate().map(
-                    |(row_idx, (rec, curl, is_match))| {
+                    |(row_idx, (rec, curl, is_match, match_ordinal))| {
                     let req_id = rec.request_id;
-                    let is_open = self.expanded_ids.contains(&req_id);
+                    let is_curl_open = self.expanded_curl_ids.contains(&req_id);
+                    let is_resp_open = self.expanded_resp_ids.contains(&req_id);
                     let headers_open = self.expanded_header_ids.contains(&req_id);
+                    let is_pinned = pinned_request_id == Some(req_id);
                     let is_active_match = active_row_idx == Some(row_idx);
                     let (m_bg, m_border, m_fg) = method_badge_style(p, &rec.method);
                     let (st_text, st_bg, st_border, st_fg) = status_badge(p, &rec);
@@ -895,25 +1553,51 @@ impl Render for NetworkWindowView {
                     let has_resp = rec.has_response();
 
                     let curl_lines = rec.curl_lines();
+                    let req_header_count = rec.request_headers.len();
                     let curl_for_copy = curl;
                     let resp_pretty = rec.pretty_response_body();
                     let resp_for_copy = resp_pretty.clone();
                     let binary_summary = rec.binary_response_summary();
                     let resp_header_count = rec.response_headers.len();
+                    let raw_body_for_json = if rec.response_body_binary {
+                        None
+                    } else {
+                        rec.response_body.clone()
+                    };
+                    let parsed_json = raw_body_for_json
+                        .as_deref()
+                        .and_then(parse_response_json);
 
                     let card_bg = if is_match {
                         gpui::Background::from(p.amber_soft_bg)
                     } else {
                         p.surface_bg()
                     };
-                    let card_border = if is_active_match {
+                    let card_border = if is_pinned {
+                        p.border_accent
+                    } else if is_active_match {
                         p.amber_text
                     } else if is_match {
                         p.amber_soft_border
-                    } else if is_open {
-                        p.border_accent
+                    } else if is_curl_open || is_resp_open {
+                        p.border_strong
                     } else {
                         p.border_hairline
+                    };
+
+                    let resp_btn_label = if !has_resp {
+                        "等待响应"
+                    } else if is_resp_open {
+                        "▾ 收起结果"
+                    } else {
+                        "▸ 查看结果"
+                    };
+                    let resp_btn_aria = if !has_resp {
+                        "等待响应"
+                    } else if is_resp_open {
+                        "收起结果"
+                    } else {
+                        "查看结果"
                     };
 
                     div()
@@ -929,27 +1613,15 @@ impl Render for NetworkWindowView {
                         .shadow(p.panel_shadows())
                         .overflow_hidden()
                         .child(
-                            // Clickable cURL card header (default hides result; clicking toggles response)
                             div()
-                                .id(SharedString::from(format!("net-curl-trigger-{req_id}")))
-                                .role(Role::Button)
-                                .accessibility_id(SharedString::from(format!(
-                                    "net-curl-trigger-{req_id}"
-                                )))
-                                .aria_label(format!("{} {}", rec.method, rec.url))
-                                .aria_expanded(is_open)
                                 .flex_shrink_0()
                                 .w_full()
                                 .p_3()
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.row_hover_bg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_expand(req_id, cx);
-                                }))
                                 .child(
+                                    // Top meta & actions bar
                                     div()
                                         .flex()
                                         .flex_wrap()
@@ -1010,9 +1682,16 @@ impl Render for NetworkWindowView {
                                                 }))
                                                 .children(is_match.then(|| {
                                                     let badge_text = if is_active_match {
-                                                        "★ 当前定位"
+                                                        format!(
+                                                            "🔍 匹配 {}/{}",
+                                                            match_ordinal.unwrap_or(0) + 1,
+                                                            match_count
+                                                        )
                                                     } else {
-                                                        "★ 匹配命中"
+                                                        format!(
+                                                            "🔍 匹配 #{}",
+                                                            match_ordinal.unwrap_or(0) + 1
+                                                        )
                                                     };
                                                     div()
                                                         .id(SharedString::from(format!(
@@ -1022,23 +1701,23 @@ impl Render for NetworkWindowView {
                                                         .accessibility_id(SharedString::from(
                                                             format!("net-match-badge-{req_id}"),
                                                         ))
-                                                        .aria_label(badge_text)
+                                                        .aria_label(badge_text.clone())
                                                         .px_1p5()
                                                         .py_0p5()
                                                         .rounded(px(6.0))
-                                                        .bg(if is_active_match {
+                                                        .bg(p.amber_soft_bg)
+                                                        .border_1()
+                                                        .border_color(if is_active_match {
                                                             p.amber_text
                                                         } else {
                                                             p.amber_soft_border
                                                         })
-                                                        .border_1()
-                                                        .border_color(p.amber_text)
-                                                        .text_color(if is_active_match {
-                                                            p.text_on_accent
+                                                        .text_color(p.amber_text)
+                                                        .font_weight(if is_active_match {
+                                                            FontWeight::SEMIBOLD
                                                         } else {
-                                                            p.amber_text
+                                                            FontWeight::MEDIUM
                                                         })
-                                                        .font_weight(FontWeight::SEMIBOLD)
                                                         .child(badge_text)
                                                 }))
                                                 .children(rec.response_body_truncated.then(|| {
@@ -1061,18 +1740,109 @@ impl Render for NetworkWindowView {
                                         .child(
                                             div()
                                                 .flex()
+                                                .flex_wrap()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap_1p5()
                                                 .child(
-                                                    div().text_color(p.text_tertiary).child(
-                                                        if !has_resp {
-                                                            "等待响应"
-                                                        } else if is_open {
-                                                            "▾ 收起结果"
+                                                    // Pin/freeze button preventing list jump/flicker
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-net-pin-{req_id}"
+                                                        )))
+                                                        .role(Role::Button)
+                                                        .accessibility_id(SharedString::from(
+                                                            format!("btn-net-pin-{req_id}"),
+                                                        ))
+                                                        .aria_label(if is_pinned {
+                                                            "已固定"
                                                         } else {
-                                                            "▸ 点击 cURL 看结果"
-                                                        },
-                                                    ),
+                                                            "固定"
+                                                        })
+                                                        .px_2p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(if is_pinned {
+                                                            gpui::Background::from(p.accent_soft_bg)
+                                                        } else {
+                                                            p.pill_bg()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_pinned {
+                                                            p.border_accent
+                                                        } else {
+                                                            p.border_hairline
+                                                        })
+                                                        .hover(move |s| {
+                                                            s.border_color(p.border_accent)
+                                                        })
+                                                        .text_color(if is_pinned {
+                                                            p.accent_text
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .font_weight(if is_pinned {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_pin(req_id, cx);
+                                                            },
+                                                        ))
+                                                        .child(if is_pinned {
+                                                            "📌 已固定"
+                                                        } else {
+                                                            "📌 固定"
+                                                        }),
+                                                )
+                                                .child(
+                                                    // Independent response toggle button
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-net-resp-{req_id}"
+                                                        )))
+                                                        .role(Role::Button)
+                                                        .accessibility_id(SharedString::from(
+                                                            format!("btn-net-resp-{req_id}"),
+                                                        ))
+                                                        .aria_label(resp_btn_aria)
+                                                        .aria_expanded(is_resp_open)
+                                                        .px_2p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(if is_resp_open {
+                                                            gpui::Background::from(p.accent_soft_bg)
+                                                        } else {
+                                                            p.pill_bg()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if is_resp_open {
+                                                            p.accent_soft_border
+                                                        } else {
+                                                            p.border_hairline
+                                                        })
+                                                        .text_color(if !has_resp {
+                                                            p.text_tertiary
+                                                        } else if is_resp_open {
+                                                            p.accent_text
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            s.border_color(p.border_accent)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_response(req_id, cx);
+                                                            },
+                                                        ))
+                                                        .child(resp_btn_label),
                                                 )
                                                 .child(
                                                     div()
@@ -1111,15 +1881,134 @@ impl Render for NetworkWindowView {
                                                 ),
                                         ),
                                 )
-                                .child(render_curl_syntax_block(p, curl_lines, req_id, is_match)),
+                                .child(
+                                    // Optimization 1: URL-only card by default; click to expand/collapse full cURL
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "net-curl-trigger-{req_id}"
+                                        )))
+                                        .role(Role::Button)
+                                        .accessibility_id(SharedString::from(format!(
+                                            "net-curl-trigger-{req_id}"
+                                        )))
+                                        .aria_label(format!("{} {}", rec.method, rec.url))
+                                        .aria_expanded(is_curl_open)
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(px(8.0))
+                                        .bg(if is_match {
+                                            p.amber_soft_bg
+                                        } else {
+                                            p.input_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if is_match {
+                                            p.amber_soft_border
+                                        } else if is_curl_open {
+                                            p.border_accent
+                                        } else {
+                                            p.border_hairline
+                                        })
+                                        .hover(move |s| s.border_color(p.border_accent))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_curl(req_id, cx);
+                                        }))
+                                        .child(if !is_curl_open {
+                                            let hint = if req_header_count > 0 {
+                                                format!("展开 cURL ({req_header_count} Headers)")
+                                            } else {
+                                                "展开 cURL".to_string()
+                                            };
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_xs()
+                                                                .text_color(p.text_tertiary)
+                                                                .child("▸"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .font_family(MONO_FONT)
+                                                                .text_xs()
+                                                                .text_color(p.green_text)
+                                                                .truncate()
+                                                                .child(rec.url.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(p.text_tertiary)
+                                                        .child(hint),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .pb_1()
+                                                        .border_b_1()
+                                                        .border_color(p.divider)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .text_xs()
+                                                        .text_color(p.text_tertiary)
+                                                        .child("▾ 完整 cURL（点击收起为 URL）")
+                                                        .child(format!(
+                                                            "{req_header_count} Headers"
+                                                        )),
+                                                )
+                                                .child(render_curl_syntax_block(
+                                                    p,
+                                                    curl_lines,
+                                                    req_id,
+                                                    is_match,
+                                                ))
+                                                .into_any_element()
+                                        }),
+                                ),
                         )
-                        .children(is_open.then(|| {
+                        .children(is_resp_open.then(|| {
                             let headers_text: String = rec
                                 .response_headers
                                 .iter()
                                 .map(|h| format!("{}: {}", h.name, h.value))
                                 .collect::<Vec<_>>()
                                 .join("\n");
+                            let has_json_tree = parsed_json.is_some();
+                            let raw_for_expand_all = raw_body_for_json.clone();
 
                             div()
                                 .id(SharedString::from(format!("net-resp-panel-{req_id}")))
@@ -1150,6 +2039,7 @@ impl Render for NetworkWindowView {
                                         .child(
                                             div()
                                                 .flex()
+                                                .flex_wrap()
                                                 .items_center()
                                                 .gap_3()
                                                 .child(
@@ -1189,6 +2079,71 @@ impl Render for NetworkWindowView {
                                                                 "查看响应 Headers ({resp_header_count})"
                                                             )
                                                         })
+                                                }))
+                                                .children(has_json_tree.then(|| {
+                                                    let raw_clone = raw_for_expand_all
+                                                        .clone()
+                                                        .unwrap_or_default();
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "btn-net-json-expand-all-{req_id}"
+                                                                )))
+                                                                .role(Role::Button)
+                                                                .accessibility_id(
+                                                                    SharedString::from(format!(
+                                                                        "btn-net-json-expand-all-{req_id}"
+                                                                    )),
+                                                                )
+                                                                .aria_label("全部展开")
+                                                                .cursor_pointer()
+                                                                .text_color(p.text_secondary)
+                                                                .hover(move |s| {
+                                                                    s.text_color(p.text_primary)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.expand_all_json(
+                                                                            req_id,
+                                                                            &raw_clone,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("全部展开"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "btn-net-json-collapse-all-{req_id}"
+                                                                )))
+                                                                .role(Role::Button)
+                                                                .accessibility_id(
+                                                                    SharedString::from(format!(
+                                                                        "btn-net-json-collapse-all-{req_id}"
+                                                                    )),
+                                                                )
+                                                                .aria_label("全部收起")
+                                                                .cursor_pointer()
+                                                                .text_color(p.text_secondary)
+                                                                .hover(move |s| {
+                                                                    s.text_color(p.text_primary)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.collapse_all_json(
+                                                                            req_id, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("全部收起"),
+                                                        )
                                                 })),
                                         )
                                         .children(resp_for_copy.map(|body_copy| {
@@ -1265,27 +2220,110 @@ impl Render for NetworkWindowView {
                                         .text_color(p.text_secondary)
                                         .child(summary)
                                         .into_any_element()
-                                } else if let Some(pretty) = resp_pretty {
-                                    let chunks = split_display_chunks(&pretty);
+                                } else if let Some(json_val) = parsed_json {
+                                    let empty_set = HashSet::new();
+                                    let expanded_set = self
+                                        .expanded_json_paths
+                                        .get(&req_id)
+                                        .unwrap_or(&empty_set);
+                                    let (rows, truncated) = flatten_json_tree(
+                                        &json_val,
+                                        expanded_set,
+                                        MAX_JSON_TREE_ROWS,
+                                    );
+                                    let rendered_rows: Vec<gpui::AnyElement> = rows
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, row)| {
+                                            render_json_tree_row(p, req_id, idx, row, cx)
+                                        })
+                                        .collect();
+
+                                    // `.occlude()` blocks scroll wheel bleed-through to the outer
+                                    // request list; `overflow_y_scrollbar()` gives a real vertical
+                                    // scrollbar and proper `max_h` viewport clamping.
                                     div()
-                                        .id(SharedString::from(format!("net-resp-body-{req_id}")))
+                                        .id(SharedString::from(format!(
+                                            "net-resp-body-wrap-{req_id}"
+                                        )))
                                         .flex_shrink_0()
                                         .w_full()
-                                        .max_h(px(460.0))
-                                        .overflow_y_scroll()
-                                        .p_2p5()
                                         .rounded(px(8.0))
                                         .bg(p.input_bg)
                                         .border_1()
                                         .border_color(p.border_hairline)
-                                        .font_family(MONO_FONT)
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .text_color(p.text_primary)
-                                        .children(chunks.into_iter().map(|chunk| {
-                                            div().flex_shrink_0().w_full().min_w_0().child(chunk)
-                                        }))
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-resp-body-{req_id}"
+                                                )))
+                                                .w_full()
+                                                .max_h(px(RESP_SCROLL_MAX_H))
+                                                .p_2p5()
+                                                .pr_4()
+                                                .font_family(MONO_FONT)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .text_color(p.text_primary)
+                                                .overflow_y_scrollbar()
+                                                .id(SharedString::from(format!(
+                                                    "net-resp-scroll-{req_id}"
+                                                )))
+                                                .children(rendered_rows)
+                                                .children(truncated.then(|| {
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .pt_1p5()
+                                                        .text_color(p.amber_text)
+                                                        .child(format!(
+                                                            "… 已展开前 {MAX_JSON_TREE_ROWS} 行（为保障流畅已截断，可收起部分分支或点击「复制结果」查看完整 JSON）"
+                                                        ))
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else if let Some(pretty) = resp_pretty {
+                                    let chunks = split_display_chunks(&pretty);
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "net-resp-body-wrap-{req_id}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .rounded(px(8.0))
+                                        .bg(p.input_bg)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .overflow_hidden()
+                                        .occlude()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "net-resp-body-{req_id}"
+                                                )))
+                                                .w_full()
+                                                .max_h(px(RESP_SCROLL_MAX_H))
+                                                .p_2p5()
+                                                .pr_4()
+                                                .font_family(MONO_FONT)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .text_color(p.text_primary)
+                                                .overflow_y_scrollbar()
+                                                .id(SharedString::from(format!(
+                                                    "net-resp-scroll-{req_id}"
+                                                )))
+                                                .children(chunks.into_iter().map(|chunk| {
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .child(chunk)
+                                                })),
+                                        )
                                         .into_any_element()
                                 } else {
                                     div()
@@ -1313,7 +2351,7 @@ impl Render for NetworkWindowView {
             .text_xs()
             .child({
                 let status_label = self.toast_text.clone().unwrap_or_else(|| {
-                    "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制多行可执行 cURL".into()
+                    "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「📌 固定」冻结防跳动".into()
                 });
                 div()
                     .id("net-status-toast")
@@ -1330,10 +2368,17 @@ impl Render for NetworkWindowView {
                     .child(status_label)
             })
             .child({
-                let counter_str = format!(
-                    "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
-                    format_byte_size(total_body_bytes as u64)
-                );
+                let counter_str = if hidden_new_count > 0 {
+                    format!(
+                        "{shown_count} / {total_records} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB",
+                        format_byte_size(total_body_bytes as u64)
+                    )
+                } else {
+                    format!(
+                        "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
+                        format_byte_size(total_body_bytes as u64)
+                    )
+                };
                 div()
                     .id("net-status-counter")
                     .role(Role::Status)
@@ -1355,6 +2400,7 @@ impl Render for NetworkWindowView {
             .child(header_bar)
             .children(fallback_banner)
             .child(filter_bar)
+            .children(pin_banner)
             .child(list_content)
             .child(status_bar)
     }
@@ -1365,16 +2411,16 @@ mod tests {
     use super::*;
     use inspector_protocol::HttpHeader;
 
-    fn sample_rec() -> NetworkRecord {
+    fn sample_rec_with_id(id: u64, url: &str) -> NetworkRecord {
         NetworkRecord {
-            request_id: 1,
-            started_at_ms: 1_700_000_000_000,
+            request_id: id,
+            started_at_ms: 1_700_000_000_000 + id as i64,
             tz_offset_ms: 0,
             duration_ms: Some(120),
             state: NetworkState::Completed,
             stack: "OkHttp".into(),
             method: "GET".into(),
-            url: "https://qa-bff.vansound.com/api/me/uploads/v2?limit=1".into(),
+            url: url.into(),
             request_headers: vec![HttpHeader {
                 name: "dev-brand".into(),
                 value: "OPPO".into(),
@@ -1390,8 +2436,11 @@ mod tests {
                 name: "x-trace-id".into(),
                 value: "trace_9981".into(),
             }],
-            response_body: Some(r#"{"code":"0000","data":{"totalUnread":5}}"#.into()),
-            response_body_bytes: 40,
+            response_body: Some(
+                r#"{"code":"0000","data":{"items":[{"id":"HASHTAG_102","title":"原声吉他"}],"total":1}}"#
+                    .into(),
+            ),
+            response_body_bytes: 92,
             response_body_truncated: false,
             response_body_binary: false,
             response_content_type: Some("application/json".into()),
@@ -1401,14 +2450,111 @@ mod tests {
 
     #[test]
     fn search_matches_url_only_and_ignores_headers_or_response_body() {
-        let rec = sample_rec();
+        let rec = sample_rec_with_id(1, "https://qa-bff.vansound.com/api/me/uploads/v2?limit=1");
         assert!(matches_network_url(&rec, "me/uploads/"));
         assert!(matches_network_url(&rec, "uploads v2"));
         assert!(matches_network_url(&rec, "VANSOUND.COM/API/ME"));
-        // Must NOT match headers, response headers, or response body
         assert!(!matches_network_url(&rec, "OPPO"));
-        assert!(!matches_network_url(&rec, "totalUnread"));
+        assert!(!matches_network_url(&rec, "HASHTAG_102"));
         assert!(!matches_network_url(&rec, "trace_9981"));
         assert!(!matches_network_url(&rec, "uploads nonexistent"));
+    }
+
+    #[test]
+    fn json_tree_starts_all_collapsed_and_expands_node_by_node() {
+        let raw =
+            r#"{"code":"0000","data":{"items":[{"id":"HASHTAG_102","flag":false}],"total":1}}"#;
+        let val = parse_response_json(raw).expect("valid json");
+
+        // Initially empty expanded set -> single collapsed root row
+        let mut expanded = HashSet::new();
+        let (rows, truncated) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
+        assert!(!truncated);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "$");
+        assert_eq!(
+            rows[0].kind,
+            JsonRowKind::CollapsedContainer {
+                open_delim: "{",
+                close_delim: "}",
+                summary: "2 keys".into(),
+            }
+        );
+
+        // Expand root `$`: reveals `code` primitive and collapsed `data` node, not inner `items`
+        expanded.insert("$".into());
+        let (rows, _) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
+        assert_eq!(rows.len(), 4); // `{`, `"code"`, `"data": { 2 keys }`, `}`
+        assert_eq!(rows[1].key.as_deref(), Some("code"));
+        assert_eq!(rows[2].path, "$.data");
+        assert!(matches!(
+            rows[2].kind,
+            JsonRowKind::CollapsedContainer { .. }
+        ));
+
+        // Expand `$.data`: reveals collapsed `items` array (`1 items`) and `total` number
+        expanded.insert("$.data".into());
+        let (rows, _) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
+        assert!(rows.iter().any(|r| r.path == "$.data.items"
+            && matches!(
+                &r.kind,
+                JsonRowKind::CollapsedContainer { summary, .. } if summary == "1 items"
+            )));
+        assert!(!rows.iter().any(|r| r.path == "$.data.items[0]"));
+
+        // Expand all collects every container path and exposes leaf fields
+        let all_paths = collect_expandable_json_paths(&val, MAX_EXPAND_ALL_PATHS);
+        assert!(all_paths.contains("$"));
+        assert!(all_paths.contains("$.data"));
+        assert!(all_paths.contains("$.data.items"));
+        assert!(all_paths.contains("$.data.items[0]"));
+        let (rows, _) = flatten_json_tree(&val, &all_paths, MAX_JSON_TREE_ROWS);
+        assert!(rows.iter().any(|r| r.path == "$.data.items[0].id"));
+        assert!(rows.iter().any(|r| r.path == "$.data.items[0].flag"));
+    }
+
+    #[test]
+    fn json_tree_respects_row_cap_and_rejects_non_json() {
+        assert!(parse_response_json("<html>not json</html>").is_none());
+        let val = parse_response_json(r#"{"a":1,"b":2,"c":3,"d":4}"#).unwrap();
+        let expanded = collect_expandable_json_paths(&val, 10);
+        let (rows, truncated) = flatten_json_tree(&val, &expanded, 3);
+        assert!(truncated);
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place() {
+        let mut live = VecDeque::new();
+        let mut r2 = sample_rec_with_id(2, "https://api.example.com/v2");
+        r2.state = NetworkState::Pending;
+        r2.status_code = None;
+        r2.response_body = None;
+        let r1 = sample_rec_with_id(1, "https://api.example.com/v1");
+        live.push_front(r1);
+        live.push_front(r2);
+
+        // User pins while seeing [id=2 (pending), id=1]
+        let frozen: Vec<NetworkRecord> = live.iter().cloned().collect();
+
+        // Two new requests arrive at the front AND id=2 finishes in place
+        live.push_front(sample_rec_with_id(3, "https://api.example.com/v3"));
+        live.push_front(sample_rec_with_id(4, "https://api.example.com/v4"));
+        if let Some(rec2) = live.iter_mut().find(|r| r.request_id == 2) {
+            rec2.state = NetworkState::Completed;
+            rec2.status_code = Some(200);
+            rec2.response_body = Some(r#"{"ok":true}"#.into());
+        }
+
+        let (resolved, hidden_new) = resolve_source_records(&live, Some(&frozen));
+        assert_eq!(hidden_new, 2);
+        // Order and length stay identical to snapshot (zero scroll shift)
+        assert_eq!(
+            resolved.iter().map(|r| r.request_id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        // In-flight record #2 received its completed response in place
+        assert_eq!(resolved[0].status_code, Some(200));
+        assert_eq!(resolved[0].response_body.as_deref(), Some(r#"{"ok":true}"#));
     }
 }
