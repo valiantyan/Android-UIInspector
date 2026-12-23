@@ -342,7 +342,8 @@ pub fn render(
                             let kind = badge.kind;
                             let badge_id = SharedString::from(format!("page-badge-{idx}"));
                             let badge_aria = format!("{} {}", badge.kind, badge.short_name);
-                            div()
+                            let has_source = app.has_valid_source_root();
+                            let base = div()
                                 .id(badge_id.clone())
                                 .role(Role::Button)
                                 .accessibility_id(badge_id)
@@ -352,16 +353,11 @@ pub fn render(
                                 .rounded_md()
                                 .bg(rgb(0x1e293b))
                                 .border_1()
-                                .border_color(tag_bg)
-                                .hover(|s| s.border_color(rgb(0x38bdf8)))
-                                .cursor_pointer()
+                                .border_color(if has_source { tag_bg } else { rgb(0x334155) })
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
                                 .text_xs()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.jump_to_fqcn(&fqcn, kind, window, cx);
-                                }))
                                 .child(
                                     div()
                                         .px_1()
@@ -372,10 +368,27 @@ pub fn render(
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(0x7dd3fc))
+                                        .text_color(if has_source {
+                                            rgb(0x7dd3fc)
+                                        } else {
+                                            rgb(0x94a3b8)
+                                        })
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(format!("{} ↗", badge.short_name)),
-                                )
+                                        .child(if has_source {
+                                            format!("{} ↗", badge.short_name)
+                                        } else {
+                                            badge.short_name.clone()
+                                        }),
+                                );
+                            if has_source {
+                                base.hover(|s| s.border_color(rgb(0x38bdf8)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.jump_to_fqcn(&fqcn, kind, window, cx);
+                                    }))
+                            } else {
+                                base
+                            }
                         }),
                 ),
         )

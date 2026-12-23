@@ -3,7 +3,7 @@ mod ide;
 mod index;
 mod resolve;
 
-pub use config::SourceConfig;
+pub use config::{SourceConfig, validate_source_root};
 pub use ide::{detect_default_ide, detect_installed_ides, open_in_ide};
 pub use index::SourceIndex;
 pub use resolve::{
@@ -200,6 +200,31 @@ mod tests {
         // Missing IDE path fails instead of faking success
         let missing = root.join("DoesNotExist.app");
         assert!(open_in_ide(&missing, &loc_kt).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_source_root_safety_guardrails() {
+        let root = make_temp_project("guard");
+        assert!(validate_source_root(&root).is_ok());
+
+        let empty_dir = std::env::temp_dir().join(format!(
+            "aui_empty_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(validate_source_root(&empty_dir).is_err());
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        assert!(validate_source_root(&PathBuf::from("/")).is_err());
+        if let Some(home) = std::env::var_os("HOME") {
+            assert!(validate_source_root(&PathBuf::from(home)).is_err());
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

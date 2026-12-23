@@ -185,7 +185,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
+                        .children(app.has_valid_source_root().then(|| {
                             div()
                                 .id(SharedString::from(format!("win-jump-{w_idx}")))
                                 .px_1()
@@ -198,8 +198,8 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                                     cx.stop_propagation();
                                     this.jump_to_fqcn(&win_fqcn, win_tag, window, cx);
                                 }))
-                                .child("↗"),
-                        )
+                                .child("↗")
+                        }))
                         .child(
                             div()
                                 .px_1p5()

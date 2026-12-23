@@ -89,11 +89,18 @@ pub fn render(
     };
 
     let read_only_snap = app.snapshot.as_ref().is_some_and(|s| s.read_only_mode);
+    let has_source = app.has_valid_source_root();
     let is_framework_node = is_framework_class(&node.class_name);
     let jump_class_label = if is_framework_node {
-        "跳转所属页 ↗"
-    } else {
+        if has_source {
+            "跳转所属页 ↗"
+        } else {
+            "跳转所属页"
+        }
+    } else if has_source {
         "跳转类 ↗"
+    } else {
+        "跳转类"
     };
     let on_click_listener_cls = node
         .properties
@@ -161,7 +168,7 @@ pub fn render(
                         .text_color(rgb(0x94a3b8))
                         .child(format!("所属 {page_kind}")),
                 )
-                .child(
+                .child(if has_source {
                     div()
                         .id("btn-jump-owner-page")
                         .min_w_0()
@@ -173,8 +180,15 @@ pub fn render(
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump_to_fqcn(&jump_fqcn, &jump_kind, window, cx);
                         }))
-                        .child(format!("{short_page} ↗")),
-                )
+                        .child(format!("{short_page} ↗"))
+                } else {
+                    div()
+                        .id("btn-jump-owner-page")
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(0x64748b))
+                        .child(short_page)
+                })
         }))
         .child(
             div()
@@ -262,17 +276,26 @@ pub fn render(
                 .children(on_click_listener_cls.map(|cls| {
                     let short_cls = cls.rsplit('.').next().unwrap_or(&cls).to_string();
                     let cls_jump = cls.clone();
-                    div()
-                        .id("btn-jump-onclick")
-                        .min_w_0()
-                        .truncate()
-                        .cursor_pointer()
-                        .text_color(rgb(0x34d399))
-                        .hover(|s| s.text_color(rgb(0x6ee7b7)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_fqcn(&cls_jump, "OnClick", window, cx);
-                        }))
-                        .child(format!("OnClick: {short_cls} ↗"))
+                    if has_source {
+                        div()
+                            .id("btn-jump-onclick")
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .text_color(rgb(0x34d399))
+                            .hover(|s| s.text_color(rgb(0x6ee7b7)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_fqcn(&cls_jump, "OnClick", window, cx);
+                            }))
+                            .child(format!("OnClick: {short_cls} ↗"))
+                    } else {
+                        div()
+                            .id("btn-jump-onclick")
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(0x64748b))
+                            .child(format!("OnClick: {short_cls}"))
+                    }
                 }))
                 .child(
                     div()
@@ -280,44 +303,83 @@ pub fn render(
                         .items_center()
                         .gap_1p5()
                         .pt_0p5()
-                        .child(
-                            div()
+                        .child({
+                            let base = div()
                                 .id("btn-jump-code")
                                 .role(Role::Button)
                                 .accessibility_id("btn-jump-code")
-                                .aria_label("跳转源码")
+                                .aria_label(if has_source {
+                                    "跳转源码"
+                                } else {
+                                    "未关联源码，无法跳转"
+                                })
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .bg(rgb(0x2563eb))
-                                .hover(|s| s.bg(rgb(0x3b82f6)))
-                                .cursor_pointer()
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.jump_to_code(window, cx);
-                                }))
-                                .child("跳转源码 ↗"),
-                        )
-                        .child(
-                            div()
+                                .bg(if has_source {
+                                    rgb(0x2563eb)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .text_color(if has_source {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x64748b)
+                                });
+                            if has_source {
+                                base.hover(|s| s.bg(rgb(0x3b82f6)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.jump_to_code(window, cx);
+                                    }))
+                                    .child("跳转源码 ↗")
+                            } else {
+                                base.child("跳转源码")
+                            }
+                        })
+                        .child({
+                            let base = div()
                                 .id("btn-jump-class")
                                 .role(Role::Button)
                                 .accessibility_id("btn-jump-class")
-                                .aria_label(jump_class_label)
+                                .aria_label(if has_source {
+                                    jump_class_label
+                                } else {
+                                    "未关联源码，无法跳转"
+                                })
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .bg(rgb(0x4338ca))
-                                .hover(|s| s.bg(rgb(0x4f46e5)))
-                                .cursor_pointer()
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.jump_to_class_definition(window, cx);
-                                }))
-                                .child(jump_class_label),
-                        )
+                                .bg(if has_source {
+                                    rgb(0x4338ca)
+                                } else {
+                                    rgb(0x1e293b)
+                                })
+                                .text_color(if has_source {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x64748b)
+                                });
+                            if has_source {
+                                base.hover(|s| s.bg(rgb(0x4f46e5)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.jump_to_class_definition(window, cx);
+                                    }))
+                                    .child(jump_class_label)
+                            } else {
+                                base.child(jump_class_label)
+                            }
+                        })
                         .child(reset_node_btn),
-                ),
+                )
+                .children((!has_source).then(|| {
+                    div()
+                        .id("hint-no-source-jump")
+                        .text_xs()
+                        .text_color(rgb(0x64748b))
+                        .child("未关联源码，无法跳转代码（可在顶栏「源码 ▾」中按需关联）")
+                })),
         );
 
     let groups = [
@@ -338,9 +400,9 @@ pub fn render(
             .iter()
             .filter(|p| {
                 p.group == grp
-                    // res_id & class_name are already prominently displayed in identity_card
+                    // res_id, class_name & on_click_listener are already prominently displayed in identity_card
                     && !(grp == PropertyGroup::Identity
-                        && matches!(p.key.as_str(), "res_id" | "class_name"))
+                        && matches!(p.key.as_str(), "res_id" | "class_name" | "on_click_listener"))
             })
             .collect();
         if items.is_empty() {

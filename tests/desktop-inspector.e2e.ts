@@ -351,12 +351,14 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     await expect(incPaddingLeft).toBeVisible({ timeout: 10_000 });
 
     // Act & Assert 1: Hot-edit then restore via single-node reset button
+    await incPaddingLeft.scrollIntoView();
     await incPaddingLeft.tap();
     await expect(dirtyIndicator).toContainText('存在内存热修改', { timeout: 10_000 });
     await screen.getByTestId('btn-reset-node').tap();
     await expect(dirtyIndicator).not.toContainText('存在内存热修改', { timeout: 10_000 });
 
     // Act & Assert 2: Hot-edit again then restore via toolbar reset-all button
+    await incPaddingLeft.scrollIntoView();
     await incPaddingLeft.tap();
     await expect(dirtyIndicator).toContainText('存在内存热修改', { timeout: 10_000 });
     await screen.getByTestId('btn-reset-all').tap();
@@ -373,11 +375,15 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     // Arrange
     await connectWorkspace(app, desktop, screen, truth);
 
-    // Act & Assert 2: returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app
-    await screen.getByTestId('btn-toggle-unit').tap();
-    await expect(screen.getByTestId('btn-toggle-unit')).toContainText('px | dp');
-    await screen.getByTestId('btn-toggle-unit').tap();
-    await expect(screen.getByTestId('btn-toggle-unit')).toContainText('dp | px');
+    // Act & Assert 1: Toggle dp <-> px unit display regardless of persisted initial unit
+    const unitBtn = screen.getByTestId('btn-toggle-unit');
+    const initialUnit = (await unitBtn.textContent()) ?? '';
+    const toggledUnit = initialUnit.includes('dp') ? '当前单位 px' : '当前单位 dp';
+    const restoredUnit = initialUnit.includes('dp') ? '当前单位 dp' : '当前单位 px';
+    await unitBtn.tap();
+    await expect(unitBtn).toContainText(toggledUnit);
+    await unitBtn.tap();
+    await expect(unitBtn).toContainText(restoredUnit);
 
     await screen.getByTestId('btn-back-launcher').tap();
     await expect(screen.getByTestId('launcher-start-btn')).toContainText('开始调试', {
