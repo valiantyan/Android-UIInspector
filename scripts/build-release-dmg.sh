@@ -5,6 +5,11 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="$(grep -m1 '^version = "' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/assets/Info.plist")"
+if [[ "$PLIST_VERSION" != "$VERSION" ]]; then
+  echo "Version mismatch: Cargo.toml ($VERSION) != assets/Info.plist ($PLIST_VERSION)" >&2
+  exit 1
+fi
 DIST_DIR="$ROOT_DIR/target/release-dist"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 APP_NAME="Android UI Inspector.app"
@@ -25,38 +30,7 @@ if [[ -f "$ROOT_DIR/assets/icon/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/assets/icon/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
-cat > "$APP_DIR/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>zh_CN</string>
-  <key>CFBundleExecutable</key>
-  <string>inspector-app</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIdentifier</key>
-  <string>dev.aui.inspector</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>Android UI Inspector</string>
-  <key>CFBundleDisplayName</key>
-  <string>Android UI Inspector</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
-  <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
-  <key>NSHighResolutionCapable</key>
-  <true/>
-</dict>
-</plist>
-PLIST
+cp "$ROOT_DIR/assets/Info.plist" "$APP_DIR/Contents/Info.plist"
 
 # Ad-hoc sign so Apple Silicon executes the bundle cleanly
 codesign --force --deep --sign - "$APP_DIR"
