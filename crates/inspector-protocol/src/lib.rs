@@ -1,6 +1,6 @@
 pub mod network;
 
-pub use network::{HttpHeader, NetworkRecord, NetworkState, format_byte_size};
+pub use network::{CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, format_byte_size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
