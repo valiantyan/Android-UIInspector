@@ -125,9 +125,10 @@ pub struct InspectorApp {
     pub log_scroll_handle: ScrollHandle,
     pub pending_log_scroll_bottom: bool,
 
-    pub network_records: VecDeque<NetworkRecord>,
+    pub network_records: VecDeque<Arc<NetworkRecord>>,
     pub network_total_body_bytes: usize,
     pub network_capturing: bool,
+    pub network_version: u64,
     pub network_window: Option<WindowHandle<Root>>,
 
     pub snapshot: Option<Snapshot>,
@@ -514,6 +515,7 @@ impl InspectorApp {
             network_records: VecDeque::new(),
             network_total_body_bytes: 0,
             network_capturing: true,
+            network_version: 0,
             network_window: None,
             snapshot: None,
             cached_page_badges: Vec::new(),
