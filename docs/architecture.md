@@ -55,6 +55,7 @@
 | `assets/icon/{app_icon.png,AppIcon.icns}` | 应用图标资源 | 透明背景超椭圆 macOS 应用图标，随 `.app` bundle 打包 |
 | `scripts/build-desktop-app.sh` | 本地应用打包 | 编译并组装 `Android UI Inspector.app` |
 | `scripts/build-release-dmg.sh` | 发布包构建 | 生成 `target/release-dist/Android-UI-Inspector-<ver>-macos-arm64.dmg` 与 `SHA256SUMS` |
+| `scripts/publish-release.sh` | 本地兜底发版脚本 | 云端 `macos-latest` runner 容量不足时，本地校验 `main` 与 `CHANGELOG.md`、打包并发布 GitHub Release |
 | `.github/workflows/release.yml` | 自动发版工作流 | 推 `v*` tag 时校验 `main` 与 `CHANGELOG.md`，自动构建并发布 GitHub Release |
 | `~/Library/Application Support/Android-UIInspector/config.json` | 本地配置 | 记录用户选择的 IDE 路径、自定义 `adb` 路径与按包名记忆的本地 Android 源码根目录 |
 | `$TMPDIR/android_ui_inspector_stage/` | 宿主机暂存目录 | 按 FNV-1a 内容哈希缓存待 `adb push` 的探针文件 |

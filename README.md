@@ -69,7 +69,7 @@ cargo run -p inspector-app
 ./scripts/build-sample-app.sh
 adb install -r target/sample-app/inspector-demo-debug.apk
 
-# 5. 构建 macOS arm64 DMG 发布包与 SHA256SUMS
+# 5. 构建 macOS arm64 DMG 发布包与 SHA256SUMS（云端发版 runner 排队失败时亦可用 ./scripts/publish-release.sh 本地兜底发布）
 ./scripts/build-release-dmg.sh
 ```
 
