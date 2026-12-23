@@ -65,6 +65,8 @@ pub struct NetworkRecord {
     pub response_content_type: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub delta_update: bool,
 }
 
 impl NetworkRecord {
@@ -323,6 +325,7 @@ mod tests {
             response_body_binary: false,
             response_content_type: Some("application/json".into()),
             error: None,
+            delta_update: false,
         }
     }
 

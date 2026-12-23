@@ -129,7 +129,7 @@ pub fn render(
     } else {
         "还原全部热改".to_string()
     };
-    let network_count = app.network_records.len();
+    let network_count = app.network_record_count();
     let network_btn_label = if network_count > 0 {
         format!("网络请求 ({network_count})")
     } else {

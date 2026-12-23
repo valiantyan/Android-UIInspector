@@ -100,6 +100,8 @@ mod tests {
             fragment_name: None,
             compose_source: None,
             text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
             bounds: Rect::default(),
             visible: true,
             properties: vec![],
@@ -124,14 +126,17 @@ mod tests {
         );
         // Line 7 is the real `android:id="@+id/tv_title"`, ignoring line 2 constraint ref and multi-line comment
         assert_eq!(loc.line, 7);
+        // Direct source_layout_res lookup must NOT eagerly scan all XML files
+        assert!(!idx.is_xml_id_index_initialized());
 
-        // Menu XML ID resolves via inverted index
+        // Menu XML ID resolves via lazily built inverted index
         let mut nav_node = base_node();
         nav_node.res_id_name = Some("vs_nav_me".into());
         let menu_loc = idx
             .resolve_node_source(&nav_node, None)
             .expect("should find menu item");
         assert!(menu_loc.path.ends_with("res/menu/bottom_nav.xml"));
+        assert!(idx.is_xml_id_index_initialized());
 
         // Missing third-party layout falls back to nearest local ancestor
         let mut aar_child = base_node();

@@ -6,11 +6,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.zip.Deflater;
 
 public final class FrameIo {
     public static final byte FRAME_JSON = 1;
     public static final byte FRAME_PNG = 2;
+    public static final byte FRAME_JSON_ZLIB = 3;
     private static final int MAX_FRAME_LEN = 64 * 1024 * 1024;
+    private static final int COMPRESS_THRESHOLD = 1024;
 
     public static final class Frame {
         public final byte kind;
@@ -21,6 +24,8 @@ public final class FrameIo {
             this.payload = payload;
         }
     }
+
+    private static final ThreadLocal<byte[]> COMPRESS_BUF = new ThreadLocal<>();
 
     private FrameIo() {}
 
@@ -41,9 +46,8 @@ public final class FrameIo {
         return new Frame(kind, payload);
     }
 
-    /** Caller must hold writeLock. Writes 5-byte header + payload without duplicating large buffers. */
-    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload) throws IOException {
-        int len = payload.length;
+    /** Caller must hold writeLock. Writes 5-byte header + payload slice without copying. */
+    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload, int len) throws IOException {
         byte[] header = new byte[]{
                 kind,
                 (byte) ((len >>> 24) & 0xFF),
@@ -53,22 +57,80 @@ public final class FrameIo {
         };
         out.write(header);
         if (len > 0) {
-            out.write(payload);
+            out.write(payload, 0, len);
         }
         out.flush();
     }
 
+    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload) throws IOException {
+        writeFrameLocked(out, kind, payload, payload.length);
+    }
+
     public static void writeFrame(OutputStream out, Object writeLock, byte kind, byte[] payload) throws IOException {
         synchronized (writeLock) {
-            writeFrameLocked(out, kind, payload);
+            writeFrameLocked(out, kind, payload, payload.length);
+        }
+    }
+
+    /** Caller must hold writeLock. Compresses JSON payloads >= 1KB using fast zlib when smaller. */
+    public static void writeJsonBytesLocked(OutputStream out, byte[] utf8, int len) throws IOException {
+        if (len >= COMPRESS_THRESHOLD) {
+            byte[] comp = tryCompressFast(utf8, len);
+            if (comp != null) {
+                int compLen = lastCompressedLen.get();
+                if (compLen > 0 && compLen < len) {
+                    writeFrameLocked(out, FRAME_JSON_ZLIB, comp, compLen);
+                    return;
+                }
+            }
+        }
+        writeFrameLocked(out, FRAME_JSON, utf8, len);
+    }
+
+    private static final ThreadLocal<Integer> lastCompressedLen = new ThreadLocal<>();
+
+    private static byte[] tryCompressFast(byte[] input, int inputLen) {
+        try {
+            byte[] buf = COMPRESS_BUF.get();
+            if (buf == null || buf.length < inputLen) {
+                buf = new byte[Math.max(inputLen, 8192)];
+                COMPRESS_BUF.set(buf);
+            }
+            Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+            try {
+                deflater.setInput(input, 0, inputLen);
+                deflater.finish();
+                int total = 0;
+                while (!deflater.finished()) {
+                    if (total >= buf.length) {
+                        // Compressed output would not be smaller than raw input
+                        return null;
+                    }
+                    int n = deflater.deflate(buf, total, buf.length - total);
+                    if (n <= 0) {
+                        break;
+                    }
+                    total += n;
+                }
+                lastCompressedLen.set(total);
+                return buf;
+            } finally {
+                deflater.end();
+            }
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
     public static void writeJson(OutputStream out, Object writeLock, String json) throws IOException {
-        writeFrame(out, writeLock, FRAME_JSON, json.getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        synchronized (writeLock) {
+            writeJsonBytesLocked(out, bytes, bytes.length);
+        }
     }
 
     public static void writeJsonLocked(OutputStream out, String json) throws IOException {
-        writeFrameLocked(out, FRAME_JSON, json.getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        writeJsonBytesLocked(out, bytes, bytes.length);
     }
 }

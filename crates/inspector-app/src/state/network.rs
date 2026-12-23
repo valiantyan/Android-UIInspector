@@ -1,4 +1,4 @@
-use super::{InspectorApp, StatusLevel};
+use super::{InspectorApp, NetworkSignal, StatusLevel};
 use crate::views::network_window::NetworkWindowView;
 use gpui::{
     AppContext as _, Bounds, Context, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
@@ -22,38 +22,85 @@ fn record_body_bytes(record: &NetworkRecord) -> usize {
         + record.response_body.as_ref().map_or(0, String::len)
 }
 
+fn merge_delta_record(prev: &NetworkRecord, mut next: NetworkRecord) -> NetworkRecord {
+    if next.delta_update {
+        if next.request_headers.is_empty() && !prev.request_headers.is_empty() {
+            next.request_headers = prev.request_headers.clone();
+        }
+        if next.request_body.is_none() && prev.request_body.is_some() {
+            next.request_body = prev.request_body.clone();
+            next.request_body_bytes = prev.request_body_bytes;
+            next.request_body_truncated = prev.request_body_truncated;
+            next.request_body_binary = prev.request_body_binary;
+            next.request_content_type = prev.request_content_type.clone();
+        }
+        next.delta_update = false;
+    }
+    next
+}
+
 impl InspectorApp {
-    pub fn reset_network_state(&mut self) {
-        self.network_records.clear();
+    pub fn network_record_count(&self) -> usize {
+        self.network_order.len()
+    }
+
+    pub fn network_records_snapshot(&self) -> Vec<Arc<NetworkRecord>> {
+        self.network_order
+            .iter()
+            .filter_map(|id| self.network_by_id.get(id).cloned())
+            .collect()
+    }
+
+    pub(super) fn notify_network_signal(&self, cx: &mut Context<Self>) {
+        let next = NetworkSignal {
+            version: self.network_version,
+            capturing: self.network_capturing,
+            total_count: self.network_order.len(),
+        };
+        let sig = self.network_signal.clone();
+        sig.update(cx, |s, cx| {
+            if *s != next {
+                *s = next;
+                cx.notify();
+            }
+        });
+    }
+
+    pub fn reset_network_state(&mut self, cx: &mut Context<Self>) {
+        self.network_order.clear();
+        self.network_by_id.clear();
         self.network_total_body_bytes = 0;
         self.network_capturing = true;
         self.network_version = self.network_version.wrapping_add(1);
+        self.notify_network_signal(cx);
     }
 
+    /// O(1) upsert with delta merging for `Completed`/`Failed` updates that omit duplicate req body.
     pub fn upsert_network_record(&mut self, record: NetworkRecord) {
-        let new_cost = record_body_bytes(&record);
-        let arc_record = Arc::new(record);
-        if let Some(existing) = self
-            .network_records
-            .iter_mut()
-            .find(|r| r.request_id == arc_record.request_id)
-        {
-            let old_cost = record_body_bytes(existing);
+        let req_id = record.request_id;
+        if let Some(prev) = self.network_by_id.get(&req_id) {
+            let old_cost = record_body_bytes(prev);
+            let merged = merge_delta_record(prev, record);
+            let new_cost = record_body_bytes(&merged);
             self.network_total_body_bytes = self
                 .network_total_body_bytes
                 .saturating_sub(old_cost)
                 .saturating_add(new_cost);
-            *existing = arc_record;
+            self.network_by_id.insert(req_id, Arc::new(merged));
         } else {
-            self.network_records.push_front(arc_record);
+            let new_cost = record_body_bytes(&record);
+            self.network_order.push_front(req_id);
+            self.network_by_id.insert(req_id, Arc::new(record));
             self.network_total_body_bytes = self.network_total_body_bytes.saturating_add(new_cost);
         }
 
-        while self.network_records.len() > MAX_NETWORK_RECORDS
-            || (self.network_records.len() > 1
+        while self.network_order.len() > MAX_NETWORK_RECORDS
+            || (self.network_order.len() > 1
                 && self.network_total_body_bytes > MAX_NETWORK_TOTAL_BODY_BYTES)
         {
-            if let Some(evicted) = self.network_records.pop_back() {
+            if let Some(evicted_id) = self.network_order.pop_back()
+                && let Some(evicted) = self.network_by_id.remove(&evicted_id)
+            {
                 let evicted_cost = record_body_bytes(&evicted);
                 self.network_total_body_bytes =
                     self.network_total_body_bytes.saturating_sub(evicted_cost);
@@ -85,6 +132,7 @@ impl InspectorApp {
                     for rec in records {
                         this.upsert_network_record(rec);
                     }
+                    this.notify_network_signal(cx);
                     cx.notify();
                 });
             }
@@ -95,6 +143,7 @@ impl InspectorApp {
     pub fn set_network_capture_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.network_capturing = enabled;
         self.network_version = self.network_version.wrapping_add(1);
+        self.notify_network_signal(cx);
         if let Some(session) = self.session.clone() {
             cx.background_executor()
                 .spawn(async move {
@@ -114,9 +163,11 @@ impl InspectorApp {
     }
 
     pub fn clear_network_records(&mut self, cx: &mut Context<Self>) {
-        self.network_records.clear();
+        self.network_order.clear();
+        self.network_by_id.clear();
         self.network_total_body_bytes = 0;
         self.network_version = self.network_version.wrapping_add(1);
+        self.notify_network_signal(cx);
         if let Some(session) = self.session.clone() {
             cx.background_executor()
                 .spawn(async move {
@@ -192,8 +243,8 @@ impl InspectorApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::NetworkState;
-    use std::collections::VecDeque;
+    use inspector_protocol::{HttpHeader, NetworkState};
+    use std::collections::{HashMap, VecDeque};
 
     fn make_record(id: u64, body_len: usize) -> NetworkRecord {
         NetworkRecord {
@@ -203,14 +254,17 @@ mod tests {
             duration_ms: Some(25),
             state: NetworkState::Completed,
             stack: "OkHttp".into(),
-            method: "GET".into(),
+            method: "POST".into(),
             url: format!("https://api.example.com/item/{id}"),
-            request_headers: vec![],
-            request_body: None,
-            request_body_bytes: 0,
+            request_headers: vec![HttpHeader {
+                name: "X-Demo".into(),
+                value: "1".into(),
+            }],
+            request_body: Some("{\"a\":1}".into()),
+            request_body_bytes: 7,
             request_body_truncated: false,
             request_body_binary: false,
-            request_content_type: None,
+            request_content_type: Some("application/json".into()),
             status_code: Some(200),
             status_message: Some("OK".into()),
             response_headers: vec![],
@@ -220,30 +274,61 @@ mod tests {
             response_body_binary: false,
             response_content_type: Some("application/json".into()),
             error: None,
+            delta_update: false,
         }
     }
 
     #[test]
     fn enforces_total_body_budget_by_evicting_oldest_records() {
-        let mut records = VecDeque::new();
+        let mut order = VecDeque::new();
+        let mut by_id = HashMap::new();
         let mut total = 0usize;
         // 20 records * 2MB = 40MB > 32MB budget -> oldest evicted until <= 32MB (16 records)
         for id in 1..=20 {
-            let rec = make_record(id, 2 * 1024 * 1024);
+            let mut rec = make_record(id, 2 * 1024 * 1024);
+            rec.request_body = None;
             let cost = record_body_bytes(&rec);
-            records.push_front(rec);
+            order.push_front(id);
+            by_id.insert(id, Arc::new(rec));
             total += cost;
-            while records.len() > MAX_NETWORK_RECORDS
-                || (records.len() > 1 && total > MAX_NETWORK_TOTAL_BODY_BYTES)
+            while order.len() > MAX_NETWORK_RECORDS
+                || (order.len() > 1 && total > MAX_NETWORK_TOTAL_BODY_BYTES)
             {
-                if let Some(evicted) = records.pop_back() {
+                if let Some(evicted_id) = order.pop_back()
+                    && let Some(evicted) = by_id.remove(&evicted_id)
+                {
                     total = total.saturating_sub(record_body_bytes(&evicted));
                 }
             }
         }
-        assert_eq!(records.len(), 16);
-        assert_eq!(records.front().unwrap().request_id, 20);
-        assert_eq!(records.back().unwrap().request_id, 5);
+        assert_eq!(order.len(), 16);
+        assert_eq!(by_id.len(), 16);
+        assert_eq!(*order.front().unwrap(), 20);
+        assert_eq!(*order.back().unwrap(), 5);
         assert!(total <= MAX_NETWORK_TOTAL_BODY_BYTES);
+    }
+
+    #[test]
+    fn merges_delta_update_preserving_pending_request_headers_and_body() {
+        let pending = NetworkRecord {
+            state: NetworkState::Pending,
+            status_code: None,
+            response_body: None,
+            response_body_bytes: 0,
+            ..make_record(7, 0)
+        };
+        let delta = NetworkRecord {
+            request_headers: vec![],
+            request_body: None,
+            request_body_bytes: 0,
+            request_content_type: None,
+            delta_update: true,
+            ..make_record(7, 128)
+        };
+        let merged = merge_delta_record(&pending, delta);
+        assert!(!merged.delta_update);
+        assert_eq!(merged.request_headers.len(), 1);
+        assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
+        assert_eq!(merged.response_body.as_ref().map(String::len), Some(128));
     }
 }

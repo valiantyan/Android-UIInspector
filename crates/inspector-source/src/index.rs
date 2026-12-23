@@ -1,20 +1,44 @@
 use ignore::WalkBuilder;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
-/// Cached file-path + XML `@+id/` inverted index for an Android workspace.
-/// Stores each absolute path once inside `layouts` / `code_files` to halve memory usage.
+type XmlIdIndex = HashMap<String, Vec<(usize, usize)>>;
+
+/// Cached file-path index + lazily populated parallel XML `@+id/` inverted index for an Android workspace.
+/// `SourceIndex::build` reads ZERO XML files so cold indexing stays fast even on 3,000+ layout repos.
 #[derive(Debug, Clone)]
 pub struct SourceIndex {
     pub root: PathBuf,
     pub(crate) layouts: Vec<PathBuf>,
     pub(crate) layouts_by_name: HashMap<String, Vec<usize>>,
-    pub(crate) xml_id_index: HashMap<String, Vec<(usize, usize)>>,
+    xml_id_index: Arc<OnceLock<XmlIdIndex>>,
     pub(crate) code_files: Vec<PathBuf>,
     pub(crate) files_by_name: HashMap<String, Vec<usize>>,
-    pub(crate) package_dirs: HashSet<String>,
+    pub(crate) files_by_package_dir: HashMap<String, Vec<usize>>,
+}
+
+struct ThreadLocalCollector<'a> {
+    shared_layouts: &'a Mutex<Vec<PathBuf>>,
+    shared_code: &'a Mutex<Vec<PathBuf>>,
+    local_layouts: Vec<PathBuf>,
+    local_code: Vec<PathBuf>,
+}
+
+impl Drop for ThreadLocalCollector<'_> {
+    fn drop(&mut self) {
+        if !self.local_layouts.is_empty()
+            && let Ok(mut g) = self.shared_layouts.lock()
+        {
+            g.append(&mut self.local_layouts);
+        }
+        if !self.local_code.is_empty()
+            && let Ok(mut g) = self.shared_code.lock()
+        {
+            g.append(&mut self.local_code);
+        }
+    }
 }
 
 impl SourceIndex {
@@ -69,8 +93,12 @@ impl SourceIndex {
                 })
                 .build_parallel()
                 .run(|| {
-                    let layout_paths = &layout_paths;
-                    let code_paths = &code_paths;
+                    let mut collector = ThreadLocalCollector {
+                        shared_layouts: &layout_paths,
+                        shared_code: &code_paths,
+                        local_layouts: Vec::new(),
+                        local_code: Vec::new(),
+                    };
                     Box::new(move |res| {
                         let Ok(entry) = res else {
                             return ignore::WalkState::Continue;
@@ -80,15 +108,12 @@ impl SourceIndex {
                         }
                         let path = entry.into_path();
                         if is_layout_or_menu_xml(&path) {
-                            if let Ok(mut g) = layout_paths.lock() {
-                                g.push(path);
-                            }
+                            collector.local_layouts.push(path);
                         } else if matches!(
                             path.extension().and_then(|s| s.to_str()),
                             Some("kt" | "java")
-                        ) && let Ok(mut g) = code_paths.lock()
-                        {
-                            g.push(path);
+                        ) {
+                            collector.local_code.push(path);
                         }
                         ignore::WalkState::Continue
                     })
@@ -96,18 +121,23 @@ impl SourceIndex {
         }
 
         let mut layouts = layout_paths.into_inner().unwrap_or_default();
-        // Sort so `src/main` canonical `res/layout/` always beats variants and `res/menu/`
-        layouts.sort_by_key(|p| {
-            (
-                !is_layout_dir(p),
-                !is_main_source_set(p),
-                !is_primary_layout_dir(p),
-                p.clone(),
-            )
+        // Sort without cloning PathBufs so `src/main` canonical `res/layout/` always wins
+        layouts.sort_by(|a, b| {
+            let ka = (
+                !is_layout_dir(a),
+                !is_main_source_set(a),
+                !is_primary_layout_dir(a),
+            );
+            let kb = (
+                !is_layout_dir(b),
+                !is_main_source_set(b),
+                !is_primary_layout_dir(b),
+            );
+            ka.cmp(&kb).then_with(|| a.cmp(b))
         });
 
-        let mut layouts_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut xml_id_index: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut layouts_by_name: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(layouts.len());
         for (idx, path) in layouts.iter().enumerate() {
             if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                 layouts_by_name
@@ -115,15 +145,13 @@ impl SourceIndex {
                     .or_default()
                     .push(idx);
             }
-            if let Ok(content) = fs::read_to_string(path) {
-                index_xml_ids(&content, idx, &mut xml_id_index);
-            }
         }
 
         let mut code_files = code_paths.into_inner().unwrap_or_default();
         code_files.sort();
-        let mut files_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut package_dirs: HashSet<String> = HashSet::new();
+        let mut files_by_name: HashMap<String, Vec<usize>> =
+            HashMap::with_capacity(code_files.len());
+        let mut files_by_package_dir: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, path) in code_files.iter().enumerate() {
             if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                 files_by_name
@@ -132,7 +160,7 @@ impl SourceIndex {
                     .push(idx);
             }
             if let Some(pkg_rel) = extract_package_dir(path) {
-                package_dirs.insert(pkg_rel);
+                files_by_package_dir.entry(pkg_rel).or_default().push(idx);
             }
         }
 
@@ -140,12 +168,69 @@ impl SourceIndex {
             root: project_root.to_path_buf(),
             layouts,
             layouts_by_name,
-            xml_id_index,
+            xml_id_index: Arc::new(OnceLock::new()),
             code_files,
             files_by_name,
-            package_dirs,
+            files_by_package_dir,
         }
     }
+
+    /// Lazily builds the XML `@+id/` inverted index across parallel worker threads only when
+    /// a lookup cannot be satisfied directly via `source_layout_res`.
+    pub(crate) fn xml_id_index(&self) -> &XmlIdIndex {
+        self.xml_id_index
+            .get_or_init(|| build_xml_id_index_parallel(&self.layouts))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_xml_id_index_initialized(&self) -> bool {
+        self.xml_id_index.get().is_some()
+    }
+}
+
+fn build_xml_id_index_parallel(layouts: &[PathBuf]) -> XmlIdIndex {
+    if layouts.is_empty() {
+        return HashMap::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1)
+        .min(layouts.len());
+    if workers <= 1 || layouts.len() < 32 {
+        let mut index = HashMap::new();
+        for (idx, path) in layouts.iter().enumerate() {
+            if let Ok(content) = fs::read_to_string(path) {
+                index_xml_ids(&content, idx, &mut index);
+            }
+        }
+        return index;
+    }
+
+    let chunk_size = layouts.len().div_ceil(workers);
+    let partials: Vec<HashMap<String, Vec<(usize, usize)>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for (chunk_idx, chunk) in layouts.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            handles.push(scope.spawn(move || {
+                let mut local = HashMap::new();
+                for (offset, path) in chunk.iter().enumerate() {
+                    if let Ok(content) = fs::read_to_string(path) {
+                        index_xml_ids(&content, base + offset, &mut local);
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    let mut merged: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for partial in partials {
+        for (k, mut v) in partial {
+            merged.entry(k).or_default().append(&mut v);
+        }
+    }
+    merged
 }
 
 pub(crate) fn is_primary_layout_dir(path: &Path) -> bool {

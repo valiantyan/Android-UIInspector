@@ -7,6 +7,8 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -70,8 +72,10 @@ public final class AgentEntry {
         NetworkCaptureManager.Listener myNetListener = null;
 
         try (LocalSocket sock = client;
-             DataInputStream in = new DataInputStream(sock.getInputStream());
-             OutputStream out = sock.getOutputStream()) {
+             DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 16 * 1024));
+             OutputStream out = new BufferedOutputStream(sock.getOutputStream(), 16 * 1024)) {
+            WindowCollector.ExposedBaos snapBaos = new WindowCollector.ExposedBaos(32 * 1024);
+            WindowCollector.ExposedBaos frameBaos = new WindowCollector.ExposedBaos(32 * 1024);
 
             // Dedicated daemon push thread so main-thread PageChangeObserver and app network threads never block on socket I/O
             Thread pushThread = new Thread(() -> {
@@ -138,7 +142,7 @@ public final class AgentEntry {
                 if (frame.kind != FrameIo.FRAME_JSON) continue;
 
                 String body = new String(frame.payload, StandardCharsets.UTF_8);
-                dispatchRequest(body, out, writeLock);
+                dispatchRequest(body, out, writeLock, snapBaos, frameBaos);
                 // Register observers only after replying to the initial handshake frame so push events never race Pong
                 if (!listenerRegistered) {
                     listenerRegistered = true;
@@ -164,7 +168,18 @@ public final class AgentEntry {
         }
     }
 
-    private static void dispatchRequest(String jsonStr, OutputStream out, Object writeLock) throws IOException {
+    private static final byte[] SNAP_PREFIX_TRUE =
+            "{\"msg\":\"Snapshot\",\"has_screenshot_frame\":true,\"snapshot\":".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] SNAP_PREFIX_FALSE =
+            "{\"msg\":\"Snapshot\",\"has_screenshot_frame\":false,\"snapshot\":".getBytes(StandardCharsets.UTF_8);
+
+    private static void dispatchRequest(
+            String jsonStr,
+            OutputStream out,
+            Object writeLock,
+            WindowCollector.ExposedBaos snapBaos,
+            WindowCollector.ExposedBaos frameBaos
+    ) throws IOException {
         try {
             JSONObject req = new JSONObject(jsonStr);
             String cmd = req.optString("cmd");
@@ -176,32 +191,47 @@ public final class AgentEntry {
                     break;
                 }
                 case "GetSnapshot": {
-                    NetworkCaptureManager.rescanOkHttpDebouncedAsync();
+                    // Do NOT trigger JVMTI IterateThroughHeap STW rescans inside GetSnapshot!
                     boolean includeShot = req.optBoolean("include_screenshot", true);
-                    Object[] result = NodeRegistry.runOnMainThread(() -> {
+                    boolean includeProps = req.optBoolean("include_properties", false);
+                    long propNodeId = req.optLong("property_node_id", 0L);
+                    ScreenCapturer.CapturePlan plan = NodeRegistry.runOnMainThread(() -> {
                         WindowCollector.WindowContext ctx = WindowCollector.captureWindowContext();
-                        JSONObject snap = WindowCollector.collectSnapshot(ctx);
-                        ScreenCapturer.CapturePlan plan = includeShot
-                                ? ScreenCapturer.preparePlanOnMainThread(ctx)
-                                : null;
-                        return new Object[]{snap, plan};
+                        WindowCollector.collectSnapshotBodyToBaos(ctx, includeProps, propNodeId, snapBaos);
+                        return includeShot ? ScreenCapturer.preparePlanOnMainThread(ctx) : null;
                     }, 5000);
-                    JSONObject snap = (JSONObject) result[0];
-                    ScreenCapturer.CapturePlan plan = (ScreenCapturer.CapturePlan) result[1];
                     byte[] shotBytes = plan != null
                             ? ScreenCapturer.executePlanOffMainThread(plan)
                             : null;
+                    boolean hasShot = shotBytes != null && shotBytes.length > 0;
 
-                    JSONObject resp = new JSONObject();
-                    resp.put("msg", "Snapshot");
-                    resp.put("snapshot", snap);
-                    resp.put("has_screenshot_frame", shotBytes != null && shotBytes.length > 0);
+                    frameBaos.reset();
+                    byte[] prefix = hasShot ? SNAP_PREFIX_TRUE : SNAP_PREFIX_FALSE;
+                    frameBaos.write(prefix);
+                    frameBaos.write(snapBaos.buffer(), 0, snapBaos.length());
+                    frameBaos.write('}');
+
                     synchronized (writeLock) {
-                        FrameIo.writeJsonLocked(out, resp.toString());
-                        if (shotBytes != null && shotBytes.length > 0) {
+                        FrameIo.writeJsonBytesLocked(out, frameBaos.buffer(), frameBaos.length());
+                        if (hasShot) {
                             FrameIo.writeFrameLocked(out, FrameIo.FRAME_PNG, shotBytes);
                         }
                     }
+                    break;
+                }
+                case "GetNodeProperties": {
+                    long nodeId = req.getLong("node_id");
+                    JSONArray props = NodeRegistry.runOnMainThread(() -> {
+                        Object target = NodeRegistry.get(nodeId);
+                        if (target == null) return null;
+                        return ViewInspector.collectPropertiesForObject(target);
+                    }, 3000);
+                    JSONObject resp = new JSONObject();
+                    resp.put("msg", "NodeProperties");
+                    resp.put("node_id", nodeId);
+                    resp.put("found", props != null);
+                    resp.put("properties", props != null ? props : new JSONArray());
+                    FrameIo.writeJson(out, writeLock, resp.toString());
                     break;
                 }
                 case "SetProperty": {
@@ -216,6 +246,7 @@ public final class AgentEntry {
                             OBSERVER.syncSignatureNow();
                             return null;
                         }, 3000);
+                        NodeRegistry.awaitNextFrame(50);
                         resp.put("ok", true);
                     } catch (Throwable err) {
                         resp.put("ok", false);
@@ -231,6 +262,7 @@ public final class AgentEntry {
                         OBSERVER.syncSignatureNow();
                         return n;
                     }, 3000);
+                    NodeRegistry.awaitNextFrame(50);
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "ResetDone");
                     resp.put("ok", true);
@@ -244,6 +276,7 @@ public final class AgentEntry {
                         OBSERVER.syncSignatureNow();
                         return n;
                     }, 3000);
+                    NodeRegistry.awaitNextFrame(50);
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "ResetDone");
                     resp.put("ok", true);
@@ -272,7 +305,7 @@ public final class AgentEntry {
                     break;
                 }
                 case "GetNetworkHistory": {
-                    NetworkCaptureManager.rescanOkHttpDebouncedAsync();
+                    NetworkCaptureManager.rescanOkHttpIfNoneAsync();
                     JSONArray records = NetworkCaptureManager.snapshotHistoryJson();
                     JSONObject resp = new JSONObject();
                     resp.put("msg", "NetworkHistory");

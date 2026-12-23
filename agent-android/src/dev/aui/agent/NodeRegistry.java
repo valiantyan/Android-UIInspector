@@ -3,6 +3,7 @@ package dev.aui.agent;
 import android.app.Application;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Choreographer;
 
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
@@ -20,8 +21,43 @@ public final class NodeRegistry {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final AtomicLong NEXT_ID = new AtomicLong(1);
     private static final ReferenceQueue<Object> REF_QUEUE = new ReferenceQueue<>();
-    private static final HashMap<WeakIdentityKey, Long> OBJECT_TO_ID = new HashMap<>();
+    private static final HashMap<Object, Long> OBJECT_TO_ID = new HashMap<>();
     private static final ConcurrentHashMap<Long, WeakIdentityKey> ID_TO_OBJECT = new ConcurrentHashMap<>();
+    private static final LookupKey LOOKUP_KEY = new LookupKey();
+    private static volatile Application cachedApp = null;
+
+    /** Zero-allocation lookup probe reused exclusively under `synchronized NodeRegistry.idFor`. */
+    private static final class LookupKey {
+        Object target;
+        int identityHash;
+
+        void set(Object target) {
+            this.target = target;
+            this.identityHash = System.identityHashCode(target);
+        }
+
+        void clear() {
+            this.target = null;
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (other instanceof WeakIdentityKey) {
+                Object ref = ((WeakIdentityKey) other).get();
+                return ref != null && ref == target;
+            }
+            if (other instanceof LookupKey) {
+                return ((LookupKey) other).target == target;
+            }
+            return false;
+        }
+    }
 
     private static final class WeakIdentityKey extends WeakReference<Object> {
         final int identityHash;
@@ -40,10 +76,15 @@ public final class NodeRegistry {
         @Override
         public boolean equals(Object other) {
             if (this == other) return true;
-            if (!(other instanceof WeakIdentityKey)) return false;
             Object a = get();
-            Object b = ((WeakIdentityKey) other).get();
-            return a != null && a == b;
+            if (a == null) return false;
+            if (other instanceof WeakIdentityKey) {
+                return a == ((WeakIdentityKey) other).get();
+            }
+            if (other instanceof LookupKey) {
+                return a == ((LookupKey) other).target;
+            }
+            return false;
         }
     }
 
@@ -65,10 +106,14 @@ public final class NodeRegistry {
     public static synchronized long idFor(Object target) {
         if (target == null) return 0L;
         expungeStaleEntries();
-        WeakIdentityKey lookup = new WeakIdentityKey(target, null);
-        Long existing = OBJECT_TO_ID.get(lookup);
-        if (existing != null) {
-            return existing;
+        LOOKUP_KEY.set(target);
+        try {
+            Long existing = OBJECT_TO_ID.get(LOOKUP_KEY);
+            if (existing != null) {
+                return existing;
+            }
+        } finally {
+            LOOKUP_KEY.clear();
         }
         long id = NEXT_ID.getAndIncrement();
         WeakIdentityKey key = new WeakIdentityKey(target, REF_QUEUE);
@@ -123,14 +168,35 @@ public final class NodeRegistry {
         return result.get();
     }
 
+    /** Waits for one Choreographer frame tick (capped at timeoutMs) so mutated layout/draw settles cleanly. */
+    public static void awaitNextFrame(long timeoutMs) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        MAIN_HANDLER.post(() -> {
+            try {
+                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> latch.countDown());
+            } catch (Throwable ignored) {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {}
+    }
+
     public static Application currentApplication() {
+        Application cached = cachedApp;
+        if (cached != null) return cached;
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
             Method m = at.getDeclaredMethod("currentApplication");
             m.setAccessible(true);
             Object app = m.invoke(null);
             if (app instanceof Application) {
-                return (Application) app;
+                cachedApp = (Application) app;
+                return cachedApp;
             }
         } catch (Throwable ignored) {}
         return null;

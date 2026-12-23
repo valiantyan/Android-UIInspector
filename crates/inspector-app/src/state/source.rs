@@ -179,11 +179,15 @@ impl InspectorApp {
         .detach();
     }
 
-    /// Single-pass O(N) owner page lookup (nearest concrete Fragment, falling back to enclosing Window).
+    /// O(depth) owner page lookup using SnapshotIndex (nearest concrete Fragment, else enclosing Window).
     pub fn selected_owner_page(&self) -> Option<(String, String)> {
         let id = self.selected_node_id?;
         let snap = self.snapshot.as_ref()?;
-        let (win, chain) = snap.node_path_with_window(id)?;
+        let (win, chain) = if let Some(idx) = &self.snapshot_index {
+            idx.node_path_with_window(snap, id)?
+        } else {
+            snap.node_path_with_window(id)?
+        };
         for node in chain {
             if let Some(frag) = &node.fragment_name
                 && !is_placeholder_fragment(frag)
@@ -199,6 +203,10 @@ impl InspectorApp {
     fn selected_window_fqcn(&self) -> Option<String> {
         let id = self.selected_node_id?;
         let snap = self.snapshot.as_ref()?;
+        if let Some(idx) = &self.snapshot_index {
+            let win_idx = idx.window_idx(id)?;
+            return snap.windows.get(win_idx).map(|w| normalize_fqcn(&w.title));
+        }
         snap.windows
             .iter()
             .find(|w| w.root.find_node(id).is_some())
@@ -275,7 +283,13 @@ impl InspectorApp {
         let ancestors: Vec<UiNode> = self
             .snapshot
             .as_ref()
-            .and_then(|s| s.node_path_with_window(node.node_id))
+            .and_then(|s| {
+                if let Some(idx) = &self.snapshot_index {
+                    idx.node_path_with_window(s, node.node_id)
+                } else {
+                    s.node_path_with_window(node.node_id)
+                }
+            })
             .map(|(_, chain)| chain.into_iter().skip(1).cloned().collect())
             .unwrap_or_default();
         let cached = self.source_index.clone().filter(|idx| idx.root == root);
@@ -483,6 +497,8 @@ mod tests {
             fragment_name: frag.map(str::to_string),
             compose_source: None,
             text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
             bounds: Rect::default(),
             visible,
             properties: Vec::new(),

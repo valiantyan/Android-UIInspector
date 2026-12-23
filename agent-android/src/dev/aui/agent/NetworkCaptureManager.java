@@ -10,10 +10,12 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 
@@ -48,9 +50,11 @@ public final class NetworkCaptureManager {
     private static final AtomicBoolean CAPTURING = new AtomicBoolean(true);
     private static final AtomicLong NEXT_ID = new AtomicLong(1);
     private static final AtomicLong LAST_RESCAN_MS = new AtomicLong(0);
+    private static final AtomicInteger HOOKED_OKHTTP_COUNT = new AtomicInteger(0);
 
     private static final Object LOCK = new Object();
     private static final ArrayDeque<StoredEntry> HISTORY = new ArrayDeque<>();
+    private static final HashMap<Long, StoredEntry> BY_ID = new HashMap<>();
     private static long totalBodyBytes = 0L;
     private static volatile Listener activeListener = null;
 
@@ -64,6 +68,7 @@ public final class NetworkCaptureManager {
             try {
                 boolean urlOk = UrlConnectionHook.install();
                 int okHttpCount = OkHttpHook.installOrScan();
+                HOOKED_OKHTTP_COUNT.addAndGet(okHttpCount);
                 LAST_RESCAN_MS.set(System.currentTimeMillis());
                 Log.i(TAG, "Network hooks installed: urlConnection=" + urlOk + ", okHttpClients=" + okHttpCount);
                 // One delayed follow-up scan to catch lazy DI/Retrofit singletons created right after startup
@@ -72,6 +77,7 @@ public final class NetworkCaptureManager {
                         Thread.sleep(2500);
                     } catch (InterruptedException ignored) {}
                     int later = OkHttpHook.installOrScan();
+                    HOOKED_OKHTTP_COUNT.addAndGet(later);
                     LAST_RESCAN_MS.set(System.currentTimeMillis());
                     if (later > 0) {
                         Log.i(TAG, "Delayed OkHttp scan hooked " + later + " client(s)");
@@ -85,6 +91,11 @@ public final class NetworkCaptureManager {
         t.start();
     }
 
+    public static void rescanOkHttpIfNoneAsync() {
+        if (!CAPTURING.get() || HOOKED_OKHTTP_COUNT.get() > 0) return;
+        rescanOkHttpDebouncedAsync();
+    }
+
     public static void rescanOkHttpDebouncedAsync() {
         if (!CAPTURING.get()) return;
         long now = System.currentTimeMillis();
@@ -96,6 +107,7 @@ public final class NetworkCaptureManager {
             try {
                 int added = OkHttpHook.installOrScan();
                 if (added > 0) {
+                    HOOKED_OKHTTP_COUNT.addAndGet(added);
                     Log.i(TAG, "Rescanned OkHttp and hooked " + added + " new client(s)");
                 }
             } catch (Throwable ignored) {}
@@ -133,6 +145,7 @@ public final class NetworkCaptureManager {
     public static void clearHistory() {
         synchronized (LOCK) {
             HISTORY.clear();
+            BY_ID.clear();
             totalBodyBytes = 0L;
         }
     }
@@ -148,29 +161,36 @@ public final class NetworkCaptureManager {
     }
 
     public static void emitRecord(JSONObject recordJson, long requestId, long bodyCostBytes) {
+        emitRecordUpdate(recordJson, recordJson, requestId, bodyCostBytes);
+    }
+
+    /** Stores `fullJson` in O(1) history map and pushes `eventJson` (optionally a delta without duplicate req body). */
+    public static void emitRecordUpdate(
+            JSONObject fullJson,
+            JSONObject eventJson,
+            long requestId,
+            long bodyCostBytes
+    ) {
         if (!CAPTURING.get()) {
             return;
         }
         synchronized (LOCK) {
-            StoredEntry existing = null;
-            for (StoredEntry entry : HISTORY) {
-                if (entry.requestId == requestId) {
-                    existing = entry;
-                    break;
-                }
-            }
+            StoredEntry existing = BY_ID.get(requestId);
             if (existing != null) {
                 totalBodyBytes = Math.max(0L, totalBodyBytes - existing.bodyBytesCost);
-                existing.json = recordJson;
+                existing.json = fullJson;
                 existing.bodyBytesCost = bodyCostBytes;
                 totalBodyBytes += bodyCostBytes;
             } else {
-                HISTORY.addLast(new StoredEntry(requestId, recordJson, bodyCostBytes));
+                StoredEntry created = new StoredEntry(requestId, fullJson, bodyCostBytes);
+                HISTORY.addLast(created);
+                BY_ID.put(requestId, created);
                 totalBodyBytes += bodyCostBytes;
             }
             while (HISTORY.size() > MAX_RECORDS || (HISTORY.size() > 1 && totalBodyBytes > MAX_TOTAL_BODY_BYTES)) {
                 StoredEntry evicted = HISTORY.pollFirst();
                 if (evicted != null) {
+                    BY_ID.remove(evicted.requestId);
                     totalBodyBytes = Math.max(0L, totalBodyBytes - evicted.bodyBytesCost);
                 }
             }
@@ -178,7 +198,7 @@ public final class NetworkCaptureManager {
         Listener listener = activeListener;
         if (listener != null) {
             try {
-                listener.onNetworkRecord(recordJson);
+                listener.onNetworkRecord(eventJson);
             } catch (Throwable ignored) {}
         }
     }
@@ -393,6 +413,46 @@ public final class NetworkCaptureManager {
             if (error != null && !error.isEmpty()) {
                 obj.put("error", error);
             }
+        } catch (Throwable ignored) {}
+        return obj;
+    }
+
+    /** Builds a lightweight live update omitting request headers/body already sent in Pending. */
+    public static JSONObject buildDeltaUpdateJson(
+            long requestId,
+            long startedAtMs,
+            Long durationMs,
+            String state,
+            String stack,
+            String method,
+            String url,
+            Integer statusCode,
+            String statusMessage,
+            List<String[]> respHeaders,
+            DecodedBody respBody,
+            String respContentType,
+            String error
+    ) {
+        JSONObject obj = buildRecordJson(
+                requestId,
+                startedAtMs,
+                durationMs,
+                state,
+                stack,
+                method,
+                url,
+                null,
+                null,
+                null,
+                statusCode,
+                statusMessage,
+                respHeaders,
+                respBody,
+                respContentType,
+                error
+        );
+        try {
+            obj.put("delta_update", true);
         } catch (Throwable ignored) {}
         return obj;
     }

@@ -1,20 +1,17 @@
+use crate::adb_client;
 use crate::agent_assets::{AGENT_DEX, loader_for_abi, short_hash};
-use crate::discovery::{DeviceInfo, ProcessInfo, run_adb_text_timeout, run_adb_timeout};
+use crate::discovery::{DeviceInfo, ProcessInfo};
 use crate::fallback::capture_fallback_snapshot;
 use inspector_protocol::{
-    AgentMessage, AgentRequest, FRAME_JSON, FRAME_PNG, NetworkRecord, PropertyValue, Snapshot,
-    UiNode, read_frame, read_json_frame, write_json_frame,
+    AgentMessage, AgentRequest, FRAME_JSON, FRAME_JSON_ZLIB, FRAME_PNG, NetworkRecord,
+    PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload, read_frame,
+    read_json_frame, write_json_frame,
 };
-use std::fs;
-use std::io;
+use std::io::{self, BufReader, BufWriter};
 use std::net::{Shutdown, TcpStream};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
@@ -37,71 +34,6 @@ enum ResponseItem {
     Error(String),
 }
 
-struct ForwardGuard {
-    serial: String,
-    local_port: u16,
-    armed: bool,
-}
-
-impl ForwardGuard {
-    fn create(serial: &str, socket_name: &str) -> io::Result<Self> {
-        let port_str = run_adb_text_timeout(
-            &[
-                "-s",
-                serial,
-                "forward",
-                "tcp:0",
-                &format!("localabstract:{socket_name}"),
-            ],
-            Duration::from_secs(5),
-        )?;
-        let local_port: u16 = port_str.trim().parse().map_err(|_| {
-            io::Error::other(format!("Unexpected adb forward port output: '{port_str}'"))
-        })?;
-        Ok(Self {
-            serial: serial.to_string(),
-            local_port,
-            armed: true,
-        })
-    }
-
-    fn port(&self) -> u16 {
-        self.local_port
-    }
-
-    fn disarm(mut self) -> u16 {
-        self.armed = false;
-        self.local_port
-    }
-}
-
-impl Drop for ForwardGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            remove_adb_forward_async(self.serial.clone(), self.local_port);
-        }
-    }
-}
-
-fn remove_adb_forward_sync(serial: &str, local_port: u16, timeout: Duration) {
-    let _ = run_adb_timeout(
-        &[
-            "-s",
-            serial,
-            "forward",
-            "--remove",
-            &format!("tcp:{local_port}"),
-        ],
-        timeout,
-    );
-}
-
-fn remove_adb_forward_async(serial: String, local_port: u16) {
-    thread::spawn(move || {
-        remove_adb_forward_sync(&serial, local_port, Duration::from_secs(3));
-    });
-}
-
 fn validate_package_name(pkg: &str) -> io::Result<()> {
     if pkg.is_empty()
         || !pkg
@@ -116,27 +48,12 @@ fn validate_package_name(pkg: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn write_staged_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() == bytes.len() as u64
-    {
-        return Ok(());
-    }
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
 struct RpcChannel {
-    writer: TcpStream,
+    writer: BufWriter<TcpStream>,
     resp_rx: mpsc::Receiver<ResponseItem>,
 }
 
 struct AgentClient {
-    serial: String,
-    local_port: u16,
     rpc: Mutex<RpcChannel>,
     /// Separate clone solely to invoke `shutdown(Shutdown::Both)` without contending with `rpc`.
     shutdown_handle: TcpStream,
@@ -155,12 +72,9 @@ impl AgentClient {
         validate_package_name(base_pkg)?;
         let socket_name = format!("aui_{}", proc.pid);
 
-        // Create a single `adb forward` and reuse it across existing-probe check and fresh attach
-        let forward = ForwardGuard::create(&device.serial, &socket_name)?;
-
-        // Single fast ping: if probe is already attached on this PID, reuse immediately
-        if let Ok(stream) = connect_and_ping(forward.port()) {
-            return Self::from_connected_stream(&device.serial, forward, stream);
+        // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~4ms
+        if let Ok(stream) = connect_and_ping_direct(&device.serial, &socket_name) {
+            return Self::from_connected_stream(stream);
         }
 
         // Probe target process bitness on 64-bit devices to pick the exact ABI first
@@ -199,12 +113,10 @@ impl AgentClient {
                 Ok(()) => {
                     match Self::wait_for_agent(
                         &device.serial,
-                        forward.port(),
+                        &socket_name,
                         Duration::from_millis(2400),
                     ) {
-                        Ok(stream) => {
-                            return Self::from_connected_stream(&device.serial, forward, stream);
-                        }
+                        Ok(stream) => return Self::from_connected_stream(stream),
                         Err(e) => {
                             first_err.get_or_insert(e);
                         }
@@ -237,138 +149,99 @@ impl AgentClient {
         } else {
             format!("run-as {base_pkg}")
         };
-
-        // Fast path: check if same-hash .so and .dex are already deployed in target code_cache
-        let check_cmd = format!(
-            "{run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then echo READY; pwd; fi'"
-        );
-        let existing_out = run_adb_text_timeout(
-            &["-s", &device.serial, "shell", &check_cmd],
-            Duration::from_secs(5),
-        )
-        .unwrap_or_default();
-
-        let app_data_dir = if existing_out.lines().any(|l| l.trim() == "READY") {
-            extract_abs_dir(&existing_out).unwrap_or_else(|| format!("/data/data/{base_pkg}"))
-        } else {
-            let stage_dir = std::env::temp_dir().join("android_ui_inspector_stage");
-            fs::create_dir_all(&stage_dir)?;
-            let host_so = stage_dir.join(&so_name);
-            let host_dex = stage_dir.join(&dex_name);
-            write_staged_atomic(&host_so, loader_bytes)?;
-            write_staged_atomic(&host_dex, AGENT_DEX)?;
-
-            let tmp_so = format!("/data/local/tmp/{so_name}");
-            let tmp_dex = format!("/data/local/tmp/{dex_name}");
-            run_adb_timeout(
-                &[
-                    "-s",
-                    &device.serial,
-                    "push",
-                    &host_so.to_string_lossy(),
-                    &tmp_so,
-                ],
-                Duration::from_secs(15),
-            )?;
-            run_adb_timeout(
-                &[
-                    "-s",
-                    &device.serial,
-                    "push",
-                    &host_dex.to_string_lossy(),
-                    &tmp_dex,
-                ],
-                Duration::from_secs(15),
-            )?;
-
-            // Atomic copy-if-missing with `chmod 555` (.so) and `chmod 444` (DEX read-only for Android 14+ Safer DCL)
-            let copy_and_pwd = format!(
-                "{run_as_prefix} sh -c 'mkdir -p code_cache && ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'"
-            );
-            let copy_res = run_adb_text_timeout(
-                &["-s", &device.serial, "shell", &copy_and_pwd],
-                Duration::from_secs(12),
-            );
-            let _ = run_adb_timeout(
-                &["-s", &device.serial, "shell", "rm", "-f", &tmp_so, &tmp_dex],
-                Duration::from_secs(4),
-            );
-            let out = copy_res?;
-            extract_abs_dir(&out).unwrap_or_else(|| format!("/data/data/{base_pkg}"))
-        };
-
-        let remote_so = format!("{app_data_dir}/code_cache/{so_name}");
-        let remote_dex = format!("{app_data_dir}/code_cache/{dex_name}");
-        let attach_arg = format!("{remote_so}={remote_dex}:{socket_name}");
-
-        // Android 8.0–16: try `cmd activity attach-agent <pid>` first, then fall back to
-        // `am attach-agent <process_name>` for Android 8.x ROMs expecting process name.
         let pid_str = proc.pid.to_string();
-        if let Err(primary_err) = run_adb_timeout(
-            &[
-                "-s",
-                &device.serial,
-                "shell",
-                "cmd",
-                "activity",
-                "attach-agent",
-                &pid_str,
-                &attach_arg,
-            ],
-            Duration::from_secs(10),
-        ) {
-            run_adb_timeout(
-                &[
-                    "-s",
-                    &device.serial,
-                    "shell",
-                    "am",
-                    "attach-agent",
-                    &proc.package_name,
-                    &attach_arg,
-                ],
-                Duration::from_secs(10),
-            )
-            .map_err(|_| primary_err)?;
+        let proc_name = &proc.package_name;
+
+        // Combined single-shell fast path: if matching-hash .so and .dex are already in code_cache,
+        // attach immediately in the same shell roundtrip (no extra push or attach subprocess).
+        let fast_cmd = format!(
+            "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
+             if [ -n \"$APP_DIR\" ]; then \
+               ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+               (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__; \
+             else \
+               echo __AUI_NEED_PUSH__; \
+             fi"
+        );
+        let fast_out =
+            adb_client::device_shell_text(&device.serial, &fast_cmd, Duration::from_secs(10))
+                .unwrap_or_default();
+        if fast_out.contains("__AUI_ATTACHED__") {
+            return Ok(());
         }
-        Ok(())
+
+        // Push directly from embedded `&'static [u8]` via ADB `sync:SEND` (zero host temp files)
+        let tmp_so = format!("/data/local/tmp/{so_name}");
+        let tmp_dex = format!("/data/local/tmp/{dex_name}");
+        adb_client::device_sync_push(
+            &device.serial,
+            &tmp_so,
+            loader_bytes,
+            Duration::from_secs(15),
+        )?;
+        adb_client::device_sync_push(&device.serial, &tmp_dex, AGENT_DEX, Duration::from_secs(15))?;
+
+        // Single combined shell: atomic copy-if-missing (`chmod 555` .so, `chmod 444` .dex for
+        // Android 14+ Safer DCL), cleanup `/data/local/tmp`, and attach agent.
+        let deploy_and_attach_cmd = format!(
+            "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
+             ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
+             ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
+             rm -f {tmp_so} {tmp_dex}; \
+             if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
+             ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+             (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__"
+        );
+        let out = adb_client::device_shell_text(
+            &device.serial,
+            &deploy_and_attach_cmd,
+            Duration::from_secs(18),
+        )?;
+        if out.contains("__AUI_ATTACHED__") {
+            Ok(())
+        } else {
+            let detail = extract_abs_dir(&out).unwrap_or_else(|| out.trim().to_string());
+            Err(io::Error::other(format!("attach-agent failed: {detail}")))
+        }
     }
 
-    fn wait_for_agent(_serial: &str, local_port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    fn wait_for_agent(serial: &str, socket_name: &str, timeout: Duration) -> io::Result<TcpStream> {
         let deadline = Instant::now() + timeout;
-        // `adb forward` accepts local TCP immediately and closes with EOF if remote LocalServerSocket
-        // is not bound yet, so retry the full connect + Ping handshake until the agent thread is ready.
+        let backoffs = [10u64, 15, 25, 40, 60, 80, 100];
+        let mut attempt = 0usize;
         loop {
-            match connect_and_ping(local_port) {
+            match connect_and_ping_direct(serial, socket_name) {
                 Ok(s) => return Ok(s),
                 Err(e) => {
                     if Instant::now() >= deadline {
                         return Err(e);
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    let wait_ms = backoffs[attempt.min(backoffs.len() - 1)];
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(wait_ms));
                 }
             }
         }
     }
 
     fn from_connected_stream(
-        serial: &str,
-        forward: ForwardGuard,
         stream: TcpStream,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(None);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let mut reader = stream.try_clone()?;
+        let reader_sock = stream.try_clone()?;
         let shutdown_handle = stream.try_clone()?;
-        let local_port = forward.disarm();
 
         let (resp_tx, resp_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
         thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(64 * 1024, reader_sock);
             loop {
                 match read_frame(&mut reader) {
-                    Ok((FRAME_JSON, payload)) => {
-                        match serde_json::from_slice::<AgentMessage>(&payload) {
+                    Ok((kind @ (FRAME_JSON | FRAME_JSON_ZLIB), payload)) => {
+                        match decode_json_payload::<AgentMessage>(kind, &payload) {
                             Ok(AgentMessage::PageChanged { reason }) => {
                                 let _ = event_tx.send(SessionEvent::PageChanged { reason });
                             }
@@ -436,10 +309,8 @@ impl AgentClient {
         });
 
         let client = Self {
-            serial: serial.to_string(),
-            local_port,
             rpc: Mutex::new(RpcChannel {
-                writer: stream,
+                writer: BufWriter::with_capacity(16 * 1024, stream),
                 resp_rx,
             }),
             shutdown_handle,
@@ -454,7 +325,7 @@ impl AgentClient {
             .lock()
             .map_err(|_| io::Error::other("rpc channel poisoned"))?;
         if let Err(e) = write_json_frame(&mut ch.writer, req) {
-            let _ = ch.writer.shutdown(Shutdown::Both);
+            let _ = self.shutdown_handle.shutdown(Shutdown::Both);
             return Err(e);
         }
         match ch.resp_rx.recv_timeout(Duration::from_secs(8)) {
@@ -462,7 +333,7 @@ impl AgentClient {
             Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
             Err(_) => {
                 // Tear down the stream so a late response can never desync subsequent requests
-                let _ = ch.writer.shutdown(Shutdown::Both);
+                let _ = self.shutdown_handle.shutdown(Shutdown::Both);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Agent response timed out",
@@ -470,23 +341,21 @@ impl AgentClient {
             }
         }
     }
+
     fn close_sync(&self) {
         let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-        remove_adb_forward_sync(&self.serial, self.local_port, Duration::from_millis(600));
     }
 }
 
 impl Drop for AgentClient {
     fn drop(&mut self) {
-        // Wake the blocked reader thread immediately and remove adb forward asynchronously off main thread
         let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-        remove_adb_forward_async(self.serial.clone(), self.local_port);
     }
 }
 
 fn detect_process_abi(serial: &str, pid: u32) -> Option<&'static str> {
     let cmd = format!("readlink /proc/{pid}/exe 2>/dev/null || true");
-    let out = run_adb_text_timeout(&["-s", serial, "shell", &cmd], Duration::from_secs(2)).ok()?;
+    let out = adb_client::device_shell_text(serial, &cmd, Duration::from_secs(2)).ok()?;
     let trimmed = out.trim();
     if trimmed.contains("app_process64") {
         Some("arm64-v8a")
@@ -506,13 +375,12 @@ fn extract_abs_dir(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
     write_json_frame(&mut stream, &AgentRequest::Ping)?;
-    // Skip any interleaved PageChanged notifications before Pong arrives
+    // Skip any interleaved PageChanged / NetworkEvent notifications before Pong arrives
     for _ in 0..8 {
         match read_json_frame::<_, AgentMessage>(&mut stream)? {
             AgentMessage::Pong => {
@@ -529,8 +397,17 @@ fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
         }
     }
     Err(io::Error::other(
-        "Timed out waiting for Pong past PageChanged events",
+        "Timed out waiting for Pong past interleaved events",
     ))
+}
+
+fn connect_and_ping_direct(serial: &str, socket_name: &str) -> io::Result<TcpStream> {
+    let stream = adb_client::device_stream(
+        serial,
+        &format!("localabstract:{socket_name}"),
+        Duration::from_millis(800),
+    )?;
+    ping_stream(stream)
 }
 
 enum SessionInner {
@@ -567,7 +444,7 @@ impl InspectorSession {
         )
     }
 
-    /// Connects using zero-config JVMTI attach for debuggable processes,
+    /// Connects using zero-config JVMTI attach for debuggable processes over direct ADB TCP,
     /// falling back automatically to pure-ADB read-only mode if unavailable.
     pub fn connect_auto(
         device: &DeviceInfo,
@@ -616,10 +493,21 @@ impl InspectorSession {
     }
 
     pub fn fetch_snapshot(&self) -> io::Result<(Snapshot, Vec<u8>)> {
+        self.fetch_snapshot_for(None)
+    }
+
+    /// Fetches a lightweight tree skeleton snapshot (+ screenshot) and optionally embeds full
+    /// properties ONLY for `property_node_id` in the same roundtrip.
+    pub fn fetch_snapshot_for(
+        &self,
+        property_node_id: Option<u64>,
+    ) -> io::Result<(Snapshot, Vec<u8>)> {
         match &self.inner {
             SessionInner::Agent(client) => {
                 let (msg, png) = client.request(&AgentRequest::GetSnapshot {
                     include_screenshot: true,
+                    include_properties: false,
+                    property_node_id,
                 })?;
                 match msg {
                     AgentMessage::Snapshot { snapshot, .. } => {
@@ -634,6 +522,20 @@ impl InspectorSession {
                 package_name,
                 pid,
             } => capture_fallback_snapshot(serial, package_name, *pid),
+        }
+    }
+
+    pub fn fetch_node_properties(&self, node_id: u64) -> io::Result<Vec<PropertyItem>> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let (msg, _) = client.request(&AgentRequest::GetNodeProperties { node_id })?;
+                match msg {
+                    AgentMessage::NodeProperties { properties, .. } => Ok(properties),
+                    AgentMessage::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+                }
+            }
+            SessionInner::Fallback { .. } => Ok(Vec::new()),
         }
     }
 
@@ -740,7 +642,7 @@ impl InspectorSession {
         }
     }
 
-    /// Synchronously shuts down socket and removes `adb forward` with a short timeout (for app quit).
+    /// Synchronously shuts down the direct ADB socket tunnel (0ms, no `adb forward` cleanup).
     pub fn close_sync(&self) {
         if let SessionInner::Agent(client) = &self.inner {
             client.close_sync();
@@ -751,6 +653,7 @@ impl InspectorSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inspector_protocol::write_compressed_json_frame;
     use std::net::TcpListener;
 
     #[test]
@@ -766,20 +669,18 @@ mod tests {
     }
 
     #[test]
-    fn handles_ping_and_interleaved_page_changed_events_over_loopback() {
+    fn handles_ping_interleaved_events_and_compressed_replies_over_loopback() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            // 1. Handshake Ping -> Pong
             let (kind, payload) = read_frame(&mut sock).unwrap();
             assert_eq!(kind, FRAME_JSON);
             let req: AgentRequest = serde_json::from_slice(&payload).unwrap();
             assert!(matches!(req, AgentRequest::Ping));
             write_json_frame(&mut sock, &AgentMessage::Pong).unwrap();
 
-            // 2. Push PageChanged before responding to ResetAll
             let (kind2, payload2) = read_frame(&mut sock).unwrap();
             assert_eq!(kind2, FRAME_JSON);
             let req2: AgentRequest = serde_json::from_slice(&payload2).unwrap();
@@ -791,7 +692,7 @@ mod tests {
                 },
             )
             .unwrap();
-            write_json_frame(
+            write_compressed_json_frame(
                 &mut sock,
                 &AgentMessage::NetworkEvent {
                     record: NetworkRecord {
@@ -812,12 +713,13 @@ mod tests {
                         status_code: Some(200),
                         status_message: Some("OK".into()),
                         response_headers: vec![],
-                        response_body: Some(r#"{"ok":true}"#.into()),
-                        response_body_bytes: 11,
+                        response_body: Some("x".repeat(2048)),
+                        response_body_bytes: 2048,
                         response_body_truncated: false,
                         response_body_binary: false,
                         response_content_type: Some("application/json".into()),
                         error: None,
+                        delta_update: true,
                     },
                 },
             )
@@ -832,14 +734,9 @@ mod tests {
             .unwrap();
         });
 
-        let stream = connect_and_ping(port).unwrap();
-        let forward = ForwardGuard {
-            serial: "mock".into(),
-            local_port: port,
-            armed: false,
-        };
-        let (client, event_rx) =
-            AgentClient::from_connected_stream("mock", forward, stream).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let stream = ping_stream(stream).unwrap();
+        let (client, event_rx) = AgentClient::from_connected_stream(stream).unwrap();
         let (msg, _) = client.request(&AgentRequest::ResetAll).unwrap();
         assert!(matches!(
             msg,
@@ -856,9 +753,8 @@ mod tests {
         let ev2 = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             ev2,
-            SessionEvent::NetworkEvent(rec) if rec.request_id == 99 && rec.status_code == Some(200)
+            SessionEvent::NetworkEvent(rec) if rec.request_id == 99 && rec.delta_update
         ));
-        // Disarm Drop forward removal on mock serial (safe no-op)
         drop(client);
         server.join().unwrap();
     }

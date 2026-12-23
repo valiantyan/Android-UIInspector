@@ -1,15 +1,165 @@
-use crate::state::InspectorApp;
+use crate::state::{CanvasHoverState, InspectorApp};
 use crate::views::theme::{glass_chip, glass_segment_track};
 use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Anchor, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement, Role, StatefulInteractiveElement, Styled,
-    StyledImage, canvas, div, img, point, px, rgb, rgba,
+    Anchor, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, Role,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, point, px, rgb,
+    rgba,
 };
 use inspector_protocol::{Rect, UiNode};
+use std::cell::Cell;
+use std::rc::Rc;
 
 const FALLBACK_PREVIEW_W: f32 = 340.0;
 const FALLBACK_PREVIEW_H: f32 = 620.0;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CanvasOverlayGeometry {
+    pub screen_w: f32,
+    pub screen_h: f32,
+    pub disp_w: f32,
+    pub disp_h: f32,
+    pub scale: f32,
+    pub density: f32,
+    pub selected_bounds: Option<Rect>,
+}
+
+/// Isolated overlay view allocated ONCE in `InspectorApp::new`, observing only `CanvasHoverState`
+/// so hovering the phone screen never triggers a full-window `InspectorApp` re-render or entity churn.
+pub struct CanvasHoverOverlay {
+    app: Entity<InspectorApp>,
+    hover: Entity<CanvasHoverState>,
+    geom: Rc<Cell<CanvasOverlayGeometry>>,
+}
+
+impl CanvasHoverOverlay {
+    pub fn new(
+        app: Entity<InspectorApp>,
+        hover: Entity<CanvasHoverState>,
+        geom: Rc<Cell<CanvasOverlayGeometry>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&hover, |_, _, cx| cx.notify()).detach();
+        Self { app, hover, geom }
+    }
+}
+
+impl Render for CanvasHoverOverlay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let g = self.geom.get();
+        let hover_id = self.hover.read(cx).hover_node_id;
+        let app_ref = self.app.read(cx);
+        let selected_id = app_ref.selected_node_id;
+        let hover_bounds = hover_id
+            .filter(|&hid| Some(hid) != selected_id)
+            .and_then(|hid| {
+                let snap = app_ref.snapshot.as_ref()?;
+                let n = if let Some(idx) = &app_ref.snapshot_index {
+                    idx.get_node(snap, hid)?
+                } else {
+                    snap.find_node(hid)?
+                };
+                Some((n.bounds, n.simple_name.clone()))
+            });
+
+        let ruler_guides = match (g.selected_bounds, hover_bounds.as_ref()) {
+            (Some(sel), Some((hov, _))) => compute_spacing_guides(sel, *hov, g.density),
+            _ => Vec::new(),
+        };
+
+        let screen_w = g.screen_w;
+        let screen_h = g.screen_h;
+        let disp_w = g.disp_w;
+        let disp_h = g.disp_h;
+        let scale = g.scale;
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .children(hover_bounds.and_then(|(r, name)| {
+                let (x, y, w, h) = clip_rect_to_stage(r, screen_w, screen_h, scale)?;
+                let label_y = if y >= 20.0 {
+                    -18.0
+                } else if y + h + 20.0 <= disp_h {
+                    h + 2.0
+                } else {
+                    2.0
+                };
+                let align_right = x > disp_w * 0.55;
+                let mut badge = div()
+                    .absolute()
+                    .top(px(label_y))
+                    .px_1()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgba(0x0284c7dd))
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .whitespace_nowrap();
+                badge = if align_right {
+                    badge.right_0()
+                } else {
+                    badge.left_0()
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w.max(2.0)))
+                        .h(px(h.max(2.0)))
+                        .border_1()
+                        .border_color(rgb(0x38bdf8))
+                        .child(badge.child(name)),
+                )
+            }))
+            .children(ruler_guides.into_iter().map(|guide| {
+                let x1 = guide.x1 * scale;
+                let y1 = guide.y1 * scale;
+                let x2 = guide.x2 * scale;
+                let y2 = guide.y2 * scale;
+                let is_horiz = (y2 - y1).abs() < 0.5;
+                let len = if is_horiz {
+                    (x2 - x1).abs().max(1.0)
+                } else {
+                    (y2 - y1).abs().max(1.0)
+                };
+                let lx = x1.min(x2);
+                let ly = y1.min(y2);
+                div()
+                    .absolute()
+                    .left(px(lx))
+                    .top(px(ly))
+                    .w(px(if is_horiz { len } else { 1.5 }))
+                    .h(px(if is_horiz { 1.5 } else { len }))
+                    .bg(rgb(0xf43f5e))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(if is_horiz {
+                                (len * 0.5 - 14.0).max(0.0)
+                            } else {
+                                3.0
+                            }))
+                            .top(px(if is_horiz {
+                                -15.0
+                            } else {
+                                (len * 0.5 - 8.0).max(0.0)
+                            }))
+                            .px_1()
+                            .rounded_sm()
+                            .bg(rgb(0xe11d48))
+                            .text_color(rgb(0xffffff))
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .child(guide.label),
+                    )
+            }))
+    }
+}
 
 pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
@@ -19,7 +169,6 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .map(|s| (s.screen_width.max(1) as f32, s.screen_height.max(1) as f32))
         .unwrap_or((1080.0, 2400.0));
 
-    // Dynamically fit available preview container so opening log drawer or landscape never overflows
     let (avail_w, avail_h) = app
         .canvas_container_bounds
         .get()
@@ -45,22 +194,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     let selected_bounds = app
         .selected_node()
         .map(|n| (n.bounds, n.simple_name.clone()));
-    let hover_bounds = app
-        .hover_node_id
-        .filter(|&hid| Some(hid) != app.selected_node_id)
-        .and_then(|hid| app.snapshot.as_ref()?.find_node(hid))
-        .map(|n| (n.bounds, n.simple_name.clone()));
-
-    let ruler_guides = match (selected_bounds.as_ref(), hover_bounds.as_ref()) {
-        (Some((sel, _)), Some((hov, _))) => compute_spacing_guides(*sel, *hov, density),
-        _ => Vec::new(),
-    };
 
     let mut overlay_rects: Vec<Rect> = Vec::new();
     if app.show_all_bounds
         && let Some(snap) = &app.snapshot
     {
-        // Collect top-most windows first so Dialogs/Popups aren't starved by background Activity
         for w in snap.windows.iter().rev() {
             collect_visible_rects(&w.root, &mut overlay_rects, 0);
         }
@@ -78,6 +216,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .top_0()
     .left_0();
 
+    app.canvas_overlay_geom.set(CanvasOverlayGeometry {
+        screen_w,
+        screen_h,
+        disp_w,
+        disp_h,
+        scale,
+        density,
+        selected_bounds: selected_bounds.as_ref().map(|(r, _)| *r),
+    });
+    let hover_overlay = app.canvas_hover_overlay.clone();
+
+    let hover_for_leave = app.canvas_hover.clone();
+    let hover_for_move = app.canvas_hover.clone();
     let stage = div()
         .id("phone-screen-stage")
         .role(Role::Image)
@@ -90,12 +241,16 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .overflow_hidden()
         .bg(p.phone_stage_bg)
         .cursor_crosshair()
-        .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-            if !*hovered && this.hover_node_id.is_some() {
-                this.hover_node_id = None;
-                cx.notify();
+        .on_hover(move |hovered: &bool, _window, cx| {
+            if !*hovered {
+                hover_for_leave.update(cx, |s, cx| {
+                    if s.hover_node_id.is_some() {
+                        s.hover_node_id = None;
+                        cx.notify();
+                    }
+                });
             }
-        }))
+        })
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
             let Some(origin) = this.screen_render_bounds.get().map(|b| b.origin) else {
                 return;
@@ -111,8 +266,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     } else {
                         None
                     };
-                if this.picked_color_hex != next_hex {
-                    this.picked_color_hex = next_hex;
+                let changed = this.canvas_hover.read(cx).picked_color_hex != next_hex;
+                if changed {
+                    hover_for_move.update(cx, |s, cx| {
+                        s.picked_color_hex = next_hex;
+                        cx.notify();
+                    });
+                    // Color readout badge in header displays live hex only when picker is active
                     cx.notify();
                 }
                 return;
@@ -127,10 +287,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 } else {
                     None
                 };
-            if this.hover_node_id != next_hover {
-                this.hover_node_id = next_hover;
-                cx.notify();
-            }
+            // Update ONLY the isolated hover overlay entity — zero full-window re-renders!
+            hover_for_move.update(cx, |s, cx| {
+                if s.hover_node_id != next_hover {
+                    s.hover_node_id = next_hover;
+                    cx.notify();
+                }
+            });
         }))
         .on_mouse_down(
             MouseButton::Right,
@@ -146,7 +309,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .as_ref()
                         .and_then(|img| sample_bgra_hex(img, local_x / disp_w, local_y / disp_h))
                     {
-                        this.picked_color_hex = Some(hex.clone());
+                        this.canvas_hover.update(cx, |s, cx| {
+                            s.picked_color_hex = Some(hex.clone());
+                            cx.notify();
+                        });
                         this.copy_to_clipboard(&hex, "像素色值", cx);
                     }
                     return;
@@ -184,7 +350,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .as_ref()
                         .and_then(|img| sample_bgra_hex(img, local_x / disp_w, local_y / disp_h))
                     {
-                        this.picked_color_hex = Some(hex.clone());
+                        this.canvas_hover.update(cx, |s, cx| {
+                            s.picked_color_hex = Some(hex.clone());
+                            cx.notify();
+                        });
                         this.copy_to_clipboard(&hex, "像素色值", cx);
                     }
                     return;
@@ -222,92 +391,18 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .border_color(rgba(0x38bdf855)),
             )
         }))
-        .children(hover_bounds.and_then(|(r, name)| {
-            let (x, y, w, h) = clip_rect_to_stage(r, screen_w, screen_h, scale)?;
-            let label_y = if y >= 20.0 {
-                -18.0
-            } else if y + h + 20.0 <= disp_h {
-                h + 2.0
-            } else {
-                2.0
-            };
-            let align_right = x > disp_w * 0.55;
-            let mut badge = div()
-                .absolute()
-                .top(px(label_y))
-                .px_1()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgba(0x0284c7dd))
-                .text_color(rgb(0xffffff))
-                .text_xs()
-                .whitespace_nowrap();
-            badge = if align_right {
-                badge.right_0()
-            } else {
-                badge.left_0()
-            };
-            Some(
-                div()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(w.max(2.0)))
-                    .h(px(h.max(2.0)))
-                    .border_1()
-                    .border_color(rgb(0x38bdf8))
-                    .child(badge.child(name)),
-            )
-        }))
-        .children(ruler_guides.into_iter().map(|guide| {
-            let x1 = guide.x1 * scale;
-            let y1 = guide.y1 * scale;
-            let x2 = guide.x2 * scale;
-            let y2 = guide.y2 * scale;
-            let is_horiz = (y2 - y1).abs() < 0.5;
-            let len = if is_horiz {
-                (x2 - x1).abs().max(1.0)
-            } else {
-                (y2 - y1).abs().max(1.0)
-            };
-            let lx = x1.min(x2);
-            let ly = y1.min(y2);
-            div()
-                .absolute()
-                .left(px(lx))
-                .top(px(ly))
-                .w(px(if is_horiz { len } else { 1.5 }))
-                .h(px(if is_horiz { 1.5 } else { len }))
-                .bg(rgb(0xf43f5e))
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(if is_horiz {
-                            (len * 0.5 - 14.0).max(0.0)
-                        } else {
-                            3.0
-                        }))
-                        .top(px(if is_horiz {
-                            -15.0
-                        } else {
-                            (len * 0.5 - 8.0).max(0.0)
-                        }))
-                        .px_1()
-                        .rounded_sm()
-                        .bg(rgb(0xe11d48))
-                        .text_color(rgb(0xffffff))
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .child(guide.label),
-                )
-        }))
+        .child(hover_overlay)
         .children(app.canvas_hit_menu.as_ref().and_then(|(mx, my, ids)| {
             let snap = app.snapshot.as_ref()?;
             let items: Vec<_> = ids
                 .iter()
                 .take(10)
                 .filter_map(|&nid| {
-                    let n = snap.find_node(nid)?;
+                    let n = if let Some(idx) = &app.snapshot_index {
+                        idx.get_node(snap, nid)?
+                    } else {
+                        snap.find_node(nid)?
+                    };
                     let label = n
                         .res_id_name
                         .as_deref()
@@ -409,7 +504,6 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             } else if y + h + 22.0 <= disp_h {
                 h + 2.0
             } else {
-                // Full-height / top-pinned container: embed badge inside top-left so it never clips
                 2.0
             };
 
@@ -438,7 +532,6 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .border_2()
                 .border_color(rgb(0x22c55e));
 
-            // Outline-only when selection covers >80% of screen so full-screen roots don't tint the preview green
             let box_el = if coverage > 0.8 {
                 box_el
             } else {
@@ -457,7 +550,6 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             Some(box_el.child(label_el.child(badge_size_text)))
         }));
 
-    // Place the sleek titanium bezel border outside `stage` so stage's inner content area equals disp_w × disp_h
     let framed_stage = div()
         .rounded(px(20.0))
         .border_2()
@@ -477,6 +569,14 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .absolute()
     .top_0()
     .left_0();
+
+    let picked_hex = app.color_picker_active.then(|| {
+        app.canvas_hover
+            .read(cx)
+            .picked_color_hex
+            .clone()
+            .unwrap_or_else(|| "移动吸色".into())
+    });
 
     panel_frame(p)
         .size_full()
@@ -502,11 +602,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .children(app.color_picker_active.then(|| {
-                            let hex_txt = app
-                                .picked_color_hex
-                                .clone()
-                                .unwrap_or_else(|| "移动吸色".into());
+                        .children(picked_hex.map(|hex_txt| {
                             div()
                                 .px_2()
                                 .py_0p5()
@@ -547,7 +643,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.color_picker_active = !this.color_picker_active;
                                     if !this.color_picker_active {
-                                        this.picked_color_hex = None;
+                                        this.canvas_hover.update(cx, |s, cx| {
+                                            s.picked_color_hex = None;
+                                            cx.notify();
+                                        });
                                     }
                                     cx.notify();
                                 }))
@@ -663,8 +762,6 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         )
 }
 
-/// Clips device-coordinate `Rect` against `[0..screen_w, 0..screen_h]` before scaling so partially
-/// off-screen RecyclerView/ViewPager items keep accurate positions and widths.
 fn clip_rect_to_stage(
     r: Rect,
     screen_w: f32,
@@ -728,7 +825,6 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
     let d = if density > 0.0 { density } else { 3.0 };
     let fmt_dp = |px_dist: i32| format!("{}dp", (px_dist.abs() as f32 / d).round() as i32);
 
-    // Non-overlapping horizontal gap
     if a.right < b.left {
         let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
         guides.push(RulerGuide {
@@ -749,7 +845,6 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
         });
     }
 
-    // Non-overlapping vertical gap
     if a.bottom < b.top {
         let mid_x = ((a.left.max(b.left) + a.right.min(b.right)) / 2) as f32;
         guides.push(RulerGuide {

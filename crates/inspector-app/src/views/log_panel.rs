@@ -2,14 +2,17 @@ use crate::state::{InspectorApp, LogFilter};
 use crate::views::action_btn;
 use crate::views::theme::{GlassBtnKind, glass_segment_track};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgba,
+    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
 };
-use inspector_adb::LogLevel;
+use inspector_adb::{AdbLogEntry, LogLevel};
+use std::sync::Arc;
+
+const LOG_ROW_HEIGHT: f32 = 20.0;
 
 pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
-    let filtered: Vec<_> = app
+    let filtered: Vec<AdbLogEntry> = app
         .adb_logs
         .iter()
         .filter(|e| match app.log_filter {
@@ -17,73 +20,100 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
             LogFilter::Error => e.level == LogLevel::Error,
             LogFilter::Agent => e.source != "logcat" || e.message.contains("AuiAgent"),
         })
+        .cloned()
         .collect();
     let total = filtered.len();
-    let skip = total.saturating_sub(150);
+    let skip = total.saturating_sub(250);
+    let visible_entries: Arc<Vec<AdbLogEntry>> =
+        Arc::new(filtered.into_iter().skip(skip).collect());
+    let visible_count = visible_entries.len();
 
-    let rows: Vec<_> = filtered
-        .into_iter()
-        .skip(skip)
-        .enumerate()
-        .map(|(i, entry)| {
-            let (tag, color) = match entry.level {
-                LogLevel::Error => ("ERR", p.red_text),
-                LogLevel::Warn => ("WRN", p.amber_text),
-                LogLevel::Info => ("INF", p.text_tertiary),
-            };
-            let line_copy = format!("[{tag}][{}] {}", entry.source, entry.message);
-            let jump_hint = extract_stack_fqcn(&entry.message);
-            let mut row = div()
-                .id(SharedString::from(format!("log-row-{i}")))
-                .px_2()
-                .py_0p5()
-                .rounded(px(6.0))
-                .hover(move |s| s.bg(p.row_hover_bg))
-                .cursor_pointer()
-                .flex()
-                .items_start()
-                .gap_2()
-                .text_xs()
-                .font_family("Menlo")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(fqcn) = &jump_hint
-                        && this.has_valid_source_root()
-                    {
-                        this.jump_to_fqcn(fqcn, "Stack", window, cx);
-                    } else {
-                        this.copy_to_clipboard(&line_copy, "日志行", cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(color)
-                        .child(format!("[{tag}][{}]", entry.source)),
-                )
-                .child(
-                    div()
-                        .text_color(if entry.level == LogLevel::Error {
-                            p.red_text
-                        } else {
-                            p.text_primary
-                        })
-                        .child(entry.message.clone()),
-                );
-            if extract_stack_fqcn(&entry.message).is_some() {
-                row = row.child(div().flex_shrink_0().text_color(p.accent_text).child("↗"));
-            }
-            row
-        })
-        .collect();
-
-    let visible_count = rows.len();
     if app.pending_log_scroll_bottom {
         app.pending_log_scroll_bottom = false;
         if visible_count > 0 {
-            app.log_scroll_handle.scroll_to_item(visible_count - 1);
+            app.log_uniform_scroll
+                .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
         }
     }
+
+    let app_entity = cx.entity();
+    let rows_for_list = visible_entries.clone();
+    let log_list =
+        uniform_list(
+            "adb-log-scroll",
+            visible_count,
+            move |range, _window, _cx| {
+                range
+                    .map(|i| {
+                        let Some(entry) = rows_for_list.get(i) else {
+                            return div().h(px(LOG_ROW_HEIGHT)).into_any_element();
+                        };
+                        let (tag, color) = match entry.level {
+                            LogLevel::Error => ("ERR", p.red_text),
+                            LogLevel::Warn => ("WRN", p.amber_text),
+                            LogLevel::Info => ("INF", p.text_tertiary),
+                        };
+                        let line_copy = format!("[{tag}][{}] {}", entry.source, entry.message);
+                        let jump_hint = entry.stack_fqcn.clone();
+                        let has_jump = jump_hint.is_some();
+                        let app_click = app_entity.clone();
+                        div()
+                            .id(SharedString::from(format!("log-row-{i}")))
+                            .h(px(LOG_ROW_HEIGHT))
+                            .w_full()
+                            .px_2()
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(p.row_hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .on_click(move |_, window, cx| {
+                                let copy = line_copy.clone();
+                                let fqcn = jump_hint.clone();
+                                app_click.update(cx, |this, cx| {
+                                    if let Some(f) = &fqcn
+                                        && this.has_valid_source_root()
+                                    {
+                                        this.jump_to_fqcn(f, "Stack", window, cx);
+                                    } else {
+                                        this.copy_to_clipboard(&copy, "日志行", cx);
+                                    }
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child(format!("[{tag}][{}]", entry.source)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(if entry.level == LogLevel::Error {
+                                        p.red_text
+                                    } else {
+                                        p.text_primary
+                                    })
+                                    .child(entry.message.clone()),
+                            )
+                            .children(has_jump.then(|| {
+                                div().flex_shrink_0().text_color(p.accent_text).child("↗")
+                            }))
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .track_scroll(&app.log_uniform_scroll)
+        .flex_1()
+        .min_h(px(0.0));
 
     let filter_chip = |id: &'static str, label: &'static str, active: bool, target: LogFilter| {
         div()
@@ -235,26 +265,11 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
         )
         .child(
             div()
-                .id("adb-log-scroll")
-                .track_scroll(&app.log_scroll_handle)
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
-                .p_2()
+                .p_1p5()
                 .flex()
                 .flex_col()
-                .gap_0p5()
-                .children(rows),
+                .child(log_list),
         )
-}
-
-fn extract_stack_fqcn(line: &str) -> Option<String> {
-    let after_at = line.split("at ").nth(1)?;
-    let call = after_at.split('(').next()?.trim();
-    let (cls, _method) = call.rsplit_once('.')?;
-    if cls.contains('.') && !cls.starts_with("android.") && !cls.starts_with("java.") {
-        Some(cls.to_string())
-    } else {
-        None
-    }
 }

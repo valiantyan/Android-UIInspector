@@ -5,8 +5,39 @@ use inspector_adb::{
     AdbHealthReport, ConnectionMode, InspectorSession, LogLevel, ProcessInfo, check_adb_health,
     list_devices, list_processes, set_custom_adb_path,
 };
-use inspector_protocol::{Snapshot, UiNode, WindowKind};
+use inspector_protocol::{Snapshot, SnapshotIndex, UiNode, WindowKind};
 use std::sync::Arc;
+
+/// Fetches a lightweight skeleton snapshot (+ screenshot) and guarantees properties are loaded for
+/// either `preferred_node_id` (if still present) or the default selected node in the same task.
+pub(super) fn fetch_snapshot_with_selected_props(
+    session: &InspectorSession,
+    preferred_node_id: Option<u64>,
+    svg_renderer: SvgRenderer,
+) -> std::io::Result<(Snapshot, Option<Arc<RenderImage>>)> {
+    let (mut snap, png) = session.fetch_snapshot_for(preferred_node_id)?;
+    if !snap.read_only_mode {
+        let top_win = snap
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.kind != WindowKind::Toast)
+            .map(|w| w.root.node_id);
+        let target_id = preferred_node_id
+            .filter(|&id| snap.find_node(id).is_some())
+            .or_else(|| pick_default_selected_node(&snap, top_win));
+        if let Some(tid) = target_id
+            && snap.find_node(tid).is_some_and(|n| n.properties.is_empty())
+            && let Ok(props) = session.fetch_node_properties(tid)
+            && !props.is_empty()
+        {
+            let idx = SnapshotIndex::build(&snap);
+            idx.merge_node_properties(&mut snap, tid, props);
+        }
+    }
+    let decoded = decode_screenshot_image(png, svg_renderer);
+    Ok((snap, decoded))
+}
 
 pub(super) fn decode_screenshot_image(
     bytes: Vec<u8>,
@@ -259,11 +290,22 @@ impl InspectorApp {
         self.set_active_session(None, cx);
         self.event_rx = None;
         self.snapshot = None;
+        self.snapshot_index = None;
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
+        self.prop_cache.clear();
+        self.prop_fetch_gen = self.prop_fetch_gen.wrapping_add(1);
         self.cached_page_badges.clear();
         self.replace_screenshot_image(None, window, cx);
         self.selected_node_id = None;
-        self.hover_node_id = None;
+        self.canvas_hover.update(cx, |s, cx| {
+            if s.hover_node_id.is_some() || s.picked_color_hex.is_some() {
+                s.hover_node_id = None;
+                s.picked_color_hex = None;
+                cx.notify();
+            }
+        });
         self.collapsed_nodes.clear();
+        self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
         self.prop_editors.clear();
         self.prop_editor_node_id = None;
         self.invalid_prop_keys.clear();
@@ -280,7 +322,7 @@ impl InspectorApp {
         self.tree_filter_text.clear();
         self.tree_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.reset_network_state();
+        self.reset_network_state(cx);
     }
 
     pub fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,8 +548,7 @@ impl InspectorApp {
                     )
                 })?;
             let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
-            let (snap, png) = session.fetch_snapshot()?;
-            let decoded = decode_screenshot_image(png, svg_renderer);
+            let (snap, decoded) = fetch_snapshot_with_selected_props(&session, None, svg_renderer)?;
             Ok::<_, std::io::Error>((proc, Arc::new(session), rx, snap, decoded))
         });
 
@@ -522,8 +563,8 @@ impl InspectorApp {
                     Ok((proc, session, rx, snap, decoded)) => {
                         let mode = session.mode().clone();
                         this.set_active_session(Some(session), cx);
-                        this.event_rx = Some(rx);
-                        this.reset_network_state();
+                        this.install_session_event_rx(rx);
+                        this.reset_network_state(cx);
                         this.sync_network_history_from_session(cx);
                         if let Some(pos) = this
                             .processes
@@ -607,10 +648,7 @@ impl InspectorApp {
         let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
             let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
-            let snap_res = session.fetch_snapshot().map(|(snap, png)| {
-                let decoded = decode_screenshot_image(png, svg_renderer);
-                (snap, decoded)
-            });
+            let snap_res = fetch_snapshot_with_selected_props(&session, None, svg_renderer);
             Ok::<_, std::io::Error>((Arc::new(session), rx, snap_res))
         });
 
@@ -627,8 +665,8 @@ impl InspectorApp {
                         match snap_res {
                             Ok((snap, decoded)) => {
                                 this.set_active_session(Some(session), cx);
-                                this.event_rx = Some(rx);
-                                this.reset_network_state();
+                                this.install_session_event_rx(rx);
+                                this.reset_network_state(cx);
                                 this.sync_network_history_from_session(cx);
                                 this.source_config.last_device_serial = Some(dev_serial);
                                 this.source_config.last_package_name =
@@ -706,10 +744,9 @@ impl InspectorApp {
         cx.notify();
 
         let svg_renderer = cx.svg_renderer();
+        let preferred_node_id = self.selected_node_id;
         let task = cx.background_executor().spawn(async move {
-            let (snap, png) = session.fetch_snapshot()?;
-            let decoded = decode_screenshot_image(png, svg_renderer);
-            Ok::<_, std::io::Error>((snap, decoded))
+            fetch_snapshot_with_selected_props(&session, preferred_node_id, svg_renderer)
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -783,26 +820,45 @@ impl InspectorApp {
             self.replace_screenshot_image(None, window, cx);
         }
 
+        let idx = SnapshotIndex::build(&snap);
         let top_window_changed = prev_top_win.is_some() && next_top_win != prev_top_win;
         let still_exists = self
             .selected_node_id
-            .is_some_and(|id| snap.find_node(id).is_some());
+            .is_some_and(|id| idx.get_node(&snap, id).is_some());
         if top_window_changed || !still_exists {
             self.selected_node_id = pick_default_selected_node(&snap, next_top_win);
             self.pending_scroll_to_selected = true;
         }
-        if let Some(hid) = self.hover_node_id
-            && snap.find_node(hid).is_none()
-        {
-            self.hover_node_id = None;
+        let hover_stale = self
+            .canvas_hover
+            .read(cx)
+            .hover_node_id
+            .is_some_and(|hid| idx.get_node(&snap, hid).is_none());
+        if hover_stale {
+            self.canvas_hover.update(cx, |s, cx| {
+                s.hover_node_id = None;
+                cx.notify();
+            });
         }
         self.cached_page_badges = collect_page_badges(&snap);
         if !snap.read_only_mode {
             // Device-side PropertyMutator.ORIGINALS is the single source of truth for live dirty state
             self.sync_dirty_from_snapshot(&snap);
         }
+        self.prop_cache.clear();
+        if let Some(sel) = self.selected_node_id
+            && let Some(node) = idx.get_node(&snap, sel)
+            && !node.properties.is_empty()
+        {
+            self.prop_cache.insert(sel, node.properties.clone());
+        }
         self.snapshot = Some(snap);
+        self.snapshot_index = Some(idx);
+        self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
         self.rebuild_property_editors(window, cx);
+        if let Some(sel) = self.selected_node_id {
+            self.ensure_selected_node_properties(sel, window, cx);
+        }
     }
 
     pub(super) fn sync_dirty_from_snapshot(&mut self, snap: &Snapshot) {
@@ -813,10 +869,22 @@ impl InspectorApp {
     }
 
     pub fn select_node(&mut self, node_id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(snap) = &self.snapshot {
-            for ancestor_id in snap.ancestor_ids(node_id) {
-                self.collapsed_nodes.remove(&ancestor_id);
+        let mut expanded_any = false;
+        if let Some(idx) = &self.snapshot_index {
+            for ancestor_id in idx.ancestor_ids(node_id) {
+                if self.collapsed_nodes.remove(&ancestor_id) {
+                    expanded_any = true;
+                }
             }
+        } else if let Some(snap) = &self.snapshot {
+            for ancestor_id in snap.ancestor_ids(node_id) {
+                if self.collapsed_nodes.remove(&ancestor_id) {
+                    expanded_any = true;
+                }
+            }
+        }
+        if expanded_any {
+            self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
         }
         self.pending_scroll_to_selected = true;
         self.root_focus_handle.focus(window, cx);
@@ -827,8 +895,66 @@ impl InspectorApp {
         self.selected_node_id = Some(node_id);
         self.canvas_hit_menu = None;
         self.invalid_prop_keys.clear();
+        self.ensure_selected_node_properties(node_id, window, cx);
         self.rebuild_property_editors(window, cx);
         cx.notify();
+    }
+
+    /// Lazily loads properties for a single selected node from cache or over RPC (~3ms).
+    pub(super) fn ensure_selected_node_properties(
+        &mut self,
+        node_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_loaded = self
+            .selected_node()
+            .is_some_and(|n| n.node_id == node_id && !n.properties.is_empty());
+        if already_loaded {
+            return;
+        }
+        if let Some(cached) = self.prop_cache.get(&node_id).cloned()
+            && let (Some(snap), Some(idx)) = (&mut self.snapshot, &self.snapshot_index)
+        {
+            idx.merge_node_properties(snap, node_id, cached);
+            self.rebuild_property_editors(window, cx);
+            return;
+        }
+        if self.snapshot.as_ref().is_some_and(|s| s.read_only_mode) {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !matches!(session.mode(), ConnectionMode::AgentAttached) {
+            return;
+        }
+        self.prop_fetch_gen = self.prop_fetch_gen.wrapping_add(1);
+        let req_gen = self.prop_fetch_gen;
+        let epoch = self.session_gen;
+        let task = cx
+            .background_executor()
+            .spawn(async move { session.fetch_node_properties(node_id) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(props) = task.await
+                && !props.is_empty()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.session_gen != epoch {
+                        return;
+                    }
+                    this.prop_cache.insert(node_id, props.clone());
+                    if let (Some(snap), Some(idx)) = (&mut this.snapshot, &this.snapshot_index) {
+                        idx.merge_node_properties(snap, node_id, props);
+                    }
+                    if this.prop_fetch_gen == req_gen && this.selected_node_id == Some(node_id) {
+                        this.rebuild_property_editors(window, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn select_node_from_canvas(
@@ -850,12 +976,18 @@ impl InspectorApp {
         if !self.collapsed_nodes.remove(&node_id) {
             self.collapsed_nodes.insert(node_id);
         }
+        self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
         cx.notify();
     }
 
     pub fn selected_node(&self) -> Option<&UiNode> {
         let id = self.selected_node_id?;
-        self.snapshot.as_ref()?.find_node(id)
+        let snap = self.snapshot.as_ref()?;
+        if let Some(idx) = &self.snapshot_index {
+            idx.get_node(snap, id)
+        } else {
+            snap.find_node(id)
+        }
     }
 }
 
@@ -875,6 +1007,8 @@ mod tests {
             fragment_name: frag.map(str::to_string),
             compose_source: None,
             text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
             bounds: Rect {
                 left: 0,
                 top: 0,

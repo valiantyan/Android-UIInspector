@@ -348,14 +348,16 @@ public final class UrlConnectionHook {
             NetworkCaptureManager.DecodedBody reqBody = decodeReqBody();
             long cost = reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L;
             String msg = err != null && err.getMessage() != null ? err.getMessage() : String.valueOf(err);
+            String method = delegate.getRequestMethod();
+            String urlStr = delegate.getURL() != null ? delegate.getURL().toString() : "";
             JSONObject rec = NetworkCaptureManager.buildRecordJson(
                     requestId,
                     startedAtMs,
                     dur,
                     "Failed",
                     "HttpURLConnection",
-                    delegate.getRequestMethod(),
-                    delegate.getURL() != null ? delegate.getURL().toString() : "",
+                    method,
+                    urlStr,
                     snapshotReqHeaders(),
                     reqBody,
                     reqContentType,
@@ -366,7 +368,11 @@ public final class UrlConnectionHook {
                     respContentType,
                     msg
             );
-            NetworkCaptureManager.emitRecord(rec, requestId, cost);
+            JSONObject delta = NetworkCaptureManager.buildDeltaUpdateJson(
+                    requestId, startedAtMs, dur, "Failed", "HttpURLConnection", method, urlStr,
+                    statusCode, statusMessage, respHeaders, null, respContentType, msg
+            );
+            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, cost);
         }
 
         void emitCompleted(byte[] respBytes, long totalRespBytes, boolean truncated) {
@@ -384,14 +390,16 @@ public final class UrlConnectionHook {
             );
             long cost = (reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L)
                     + (respBody.text != null ? respBody.text.length() : 0L);
+            String method = delegate.getRequestMethod();
+            String urlStr = delegate.getURL() != null ? delegate.getURL().toString() : "";
             JSONObject rec = NetworkCaptureManager.buildRecordJson(
                     requestId,
                     startedAtMs,
                     dur,
                     "Completed",
                     "HttpURLConnection",
-                    delegate.getRequestMethod(),
-                    delegate.getURL() != null ? delegate.getURL().toString() : "",
+                    method,
+                    urlStr,
                     snapshotReqHeaders(),
                     reqBody,
                     reqContentType,
@@ -402,7 +410,11 @@ public final class UrlConnectionHook {
                     respContentType,
                     null
             );
-            NetworkCaptureManager.emitRecord(rec, requestId, cost);
+            JSONObject delta = NetworkCaptureManager.buildDeltaUpdateJson(
+                    requestId, startedAtMs, dur, "Completed", "HttpURLConnection", method, urlStr,
+                    statusCode, statusMessage, respHeaders, respBody, respContentType, null
+            );
+            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, cost);
         }
 
         void onDisconnect() {

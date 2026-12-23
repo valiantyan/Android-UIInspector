@@ -9,6 +9,7 @@ import android.graphics.drawable.DrawableWrapper;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.DisplayMetrics;
+import android.util.JsonWriter;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -28,13 +29,18 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class ViewInspector {
+    private static final int MAX_RES_CACHE = 4096;
+    private static final char[] HEX_DIGITS = "0123456789ABCDEF".toCharArray();
     private static final ConcurrentHashMap<Class<?>, List<CustomPropPair>> CUSTOM_PROP_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, String> RES_ENTRY_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, String> LAYOUT_RES_CACHE = new ConcurrentHashMap<>();
 
     private static final class CustomPropPair {
         final String propName;
@@ -94,13 +100,21 @@ public final class ViewInspector {
     public static String getResourceEntryName(View view) {
         int id = view.getId();
         if (id == View.NO_ID || id == 0) return null;
+        String cached = RES_ENTRY_CACHE.get(id);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+        String resolved;
         try {
             String entry = view.getResources().getResourceEntryName(id);
             String pkg = view.getResources().getResourcePackageName(id);
-            return "android".equals(pkg) ? ("android:" + entry) : entry;
+            resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
         } catch (Resources.NotFoundException ignored) {
-            return String.format(Locale.US, "0x%08x", id);
+            resolved = String.format(Locale.US, "0x%08x", id);
         }
+        if (RES_ENTRY_CACHE.size() >= MAX_RES_CACHE) {
+            RES_ENTRY_CACHE.clear();
+        }
+        RES_ENTRY_CACHE.put(id, resolved);
+        return resolved;
     }
 
     public static String getSourceLayoutResName(View view) {
@@ -108,16 +122,78 @@ public final class ViewInspector {
         try {
             int resId = Api29Helper.getSourceLayoutResId(view);
             if (resId == 0) return null;
+            String cached = LAYOUT_RES_CACHE.get(resId);
+            if (cached != null) return cached.isEmpty() ? null : cached;
             String entry = view.getResources().getResourceEntryName(resId);
             String pkg = view.getResources().getResourcePackageName(resId);
-            return "android".equals(pkg) ? ("android:" + entry) : entry;
+            String resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
+            if (LAYOUT_RES_CACHE.size() >= MAX_RES_CACHE) {
+                LAYOUT_RES_CACHE.clear();
+            }
+            LAYOUT_RES_CACHE.put(resId, resolved);
+            return resolved;
         } catch (Throwable ignored) {
             return null;
         }
     }
 
     public static String formatColor(int color) {
-        return String.format(Locale.US, "#%08X", color);
+        char[] chars = new char[9];
+        chars[0] = '#';
+        for (int i = 0; i < 8; i++) {
+            chars[8 - i] = HEX_DIGITS[(color >>> (i * 4)) & 0x0F];
+        }
+        return new String(chars);
+    }
+
+    public static boolean isTransparentBackground(View view) {
+        if (view.getBackground() == null) return true;
+        Integer bg = extractBackgroundColor(view);
+        return bg != null && ((bg >>> 24) == 0);
+    }
+
+    public static JSONArray collectPropertiesForObject(Object target) throws JSONException {
+        if (target instanceof View) {
+            return collectProperties((View) target);
+        }
+        return ComposeInspector.collectPropertiesForNode(target);
+    }
+
+    public static void writeJsonArray(JsonWriter w, JSONArray arr) throws java.io.IOException {
+        w.beginArray();
+        for (int i = 0; i < arr.length(); i++) {
+            writeJsonValue(w, arr.opt(i));
+        }
+        w.endArray();
+    }
+
+    public static void writeJsonObject(JsonWriter w, JSONObject obj) throws java.io.IOException {
+        w.beginObject();
+        Iterator<String> keys = obj.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            w.name(k);
+            writeJsonValue(w, obj.opt(k));
+        }
+        w.endObject();
+    }
+
+    private static void writeJsonValue(JsonWriter w, Object v) throws java.io.IOException {
+        if (v == null || v == JSONObject.NULL) {
+            w.nullValue();
+        } else if (v instanceof Boolean) {
+            w.value((Boolean) v);
+        } else if (v instanceof Number) {
+            w.value((Number) v);
+        } else if (v instanceof String) {
+            w.value((String) v);
+        } else if (v instanceof JSONObject) {
+            writeJsonObject(w, (JSONObject) v);
+        } else if (v instanceof JSONArray) {
+            writeJsonArray(w, (JSONArray) v);
+        } else {
+            w.value(String.valueOf(v));
+        }
     }
 
     public static Integer parseColor(String hex) {

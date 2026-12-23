@@ -224,7 +224,11 @@ public final class OkHttpHook {
                         null,
                         msg
                 );
-                NetworkCaptureManager.emitRecord(failed, requestId, reqCost);
+                JSONObject failedDelta = NetworkCaptureManager.buildDeltaUpdateJson(
+                        requestId, startedAtMs, dur, "Failed", "OkHttp", httpMethod, urlStr,
+                        null, null, null, null, null, msg
+                );
+                NetworkCaptureManager.emitRecordUpdate(failed, failedDelta, requestId, reqCost);
                 throw err;
             }
 
@@ -265,7 +269,11 @@ public final class OkHttpHook {
                         respContentType,
                         null
                 );
-                NetworkCaptureManager.emitRecord(completed, requestId, totalCost);
+                JSONObject completedDelta = NetworkCaptureManager.buildDeltaUpdateJson(
+                        requestId, startedAtMs, dur, "Completed", "OkHttp", httpMethod, urlStr,
+                        statusCode, statusMsg, respHeaders, respBody, respContentType, null
+                );
+                NetworkCaptureManager.emitRecordUpdate(completed, completedDelta, requestId, totalCost);
             } catch (Throwable ignored) {}
 
             return response;

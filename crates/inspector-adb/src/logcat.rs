@@ -1,11 +1,15 @@
+use crate::adb_client;
 use crate::discovery::adb_binary;
 use std::io::{BufRead, BufReader};
+use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 const LOGCAT_CHANNEL_CAP: usize = 512;
+const LOGCAT_SHELL_CMD: &str = "logcat -v time -T 1 AndroidRuntime:E DEBUG:F libc:F AuiAgent:V AuiAgentLoader:V ActivityManager:W *:S";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLevel {
@@ -20,20 +24,76 @@ pub struct AdbLogEntry {
     pub source: String,
     pub pid: Option<u32>,
     pub message: String,
+    pub stack_fqcn: Option<String>,
 }
 
 /// Streams real-time Android crash/error logcat lines (`AndroidRuntime`, `DEBUG`, `libc`, `AuiAgent`)
-/// in the background so target app crashes and agent errors surface immediately in the desktop UI.
+/// over direct ADB TCP in the background so target app crashes and agent errors surface immediately.
 pub struct LogcatWatcher {
     stop: Arc<AtomicBool>,
+    stream_shutdown: Option<TcpStream>,
     child: Option<Child>,
 }
 
 impl LogcatWatcher {
+    fn spawn_reader<R: std::io::Read + Send + 'static>(
+        reader_io: R,
+        stop_flag: Arc<AtomicBool>,
+        tx: mpsc::SyncSender<AdbLogEntry>,
+    ) {
+        thread::spawn(move || {
+            let reader = BufReader::with_capacity(16 * 1024, reader_io);
+            for line in reader.lines() {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(text) = line else { break };
+                let trimmed = text.trim();
+                if trimmed.is_empty() || trimmed.starts_with("--------- beginning of") {
+                    continue;
+                }
+                let level = classify_log_line(trimmed);
+                let pid = extract_logcat_pid(trimmed);
+                let stack_fqcn = extract_stack_fqcn(trimmed);
+                match tx.try_send(AdbLogEntry {
+                    level,
+                    source: "logcat".into(),
+                    pid,
+                    message: trimmed.to_string(),
+                    stack_fqcn,
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        // Drop overflow bursts rather than growing memory unboundedly
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                }
+            }
+        });
+    }
+
     pub fn start(serial: &str) -> (Self, mpsc::Receiver<AdbLogEntry>) {
         let (tx, rx) = mpsc::sync_channel(LOGCAT_CHANNEL_CAP);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+
+        if let Ok(stream) = adb_client::device_stream(
+            serial,
+            &format!("shell:{LOGCAT_SHELL_CMD}"),
+            Duration::from_secs(5),
+        ) {
+            let _ = stream.set_read_timeout(None);
+            let shutdown_handle = stream.try_clone().ok();
+            Self::spawn_reader(stream, stop_flag, tx);
+            return (
+                Self {
+                    stop,
+                    stream_shutdown: shutdown_handle,
+                    child: None,
+                },
+                rx,
+            );
+        }
 
         let child = Command::new(adb_binary())
             .args([
@@ -64,44 +124,27 @@ impl LogcatWatcher {
                     source: "ADB Logcat".into(),
                     pid: None,
                     message: format!("无法启动 logcat 监听: {e}"),
+                    stack_fqcn: None,
                 });
-                return (Self { stop, child: None }, rx);
+                return (
+                    Self {
+                        stop,
+                        stream_shutdown: None,
+                        child: None,
+                    },
+                    rx,
+                );
             }
         };
 
         if let Some(stdout) = child.stdout.take() {
-            thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if stop_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok(text) = line else { break };
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() || trimmed.starts_with("--------- beginning of") {
-                        continue;
-                    }
-                    let level = classify_log_line(trimmed);
-                    let pid = extract_logcat_pid(trimmed);
-                    match tx.try_send(AdbLogEntry {
-                        level,
-                        source: "logcat".into(),
-                        pid,
-                        message: trimmed.to_string(),
-                    }) {
-                        Ok(()) => {}
-                        Err(mpsc::TrySendError::Full(_)) => {
-                            // Drop overflow bursts rather than growing memory unboundedly
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => break,
-                    }
-                }
-            });
+            Self::spawn_reader(stdout, stop_flag, tx);
         }
 
         (
             Self {
                 stop,
+                stream_shutdown: None,
                 child: Some(child),
             },
             rx,
@@ -112,6 +155,9 @@ impl LogcatWatcher {
 impl Drop for LogcatWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(s) = self.stream_shutdown.take() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
         if let Some(mut c) = self.child.take() {
             // Reap off-thread so dropping LogcatWatcher on the GPUI main thread never blocks
             thread::spawn(move || {
@@ -119,6 +165,17 @@ impl Drop for LogcatWatcher {
                 let _ = c.wait();
             });
         }
+    }
+}
+
+pub fn extract_stack_fqcn(line: &str) -> Option<String> {
+    let after_at = line.split("at ").nth(1)?;
+    let call = after_at.split('(').next()?.trim();
+    let (cls, _method) = call.rsplit_once('.')?;
+    if cls.contains('.') && !cls.starts_with("android.") && !cls.starts_with("java.") {
+        Some(cls.to_string())
+    } else {
+        None
     }
 }
 

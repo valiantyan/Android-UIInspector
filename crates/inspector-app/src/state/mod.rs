@@ -9,8 +9,8 @@ use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, WindowHandle,
-    div, px,
+    Role, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
+    WindowHandle, div, px,
 };
 use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState};
@@ -19,7 +19,7 @@ use inspector_adb::{
     AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher,
     ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
 };
-use inspector_protocol::{NetworkRecord, PropertyValue, Snapshot};
+use inspector_protocol::{NetworkRecord, PropertyItem, PropertyValue, Snapshot, SnapshotIndex};
 use inspector_source::{SourceConfig, SourceIndex};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -27,6 +27,26 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+/// Isolated high-frequency hover/color-picker state observed only by the canvas overlay so moving
+/// the mouse over the phone stage never triggers a full-window `InspectorApp` re-render.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CanvasHoverState {
+    pub hover_node_id: Option<u64>,
+    pub picked_color_hex: Option<String>,
+}
+
+/// Lightweight signal entity observed by `NetworkWindowView` so in-flight network body updates
+/// never force unrelated main-window re-renders.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkSignal {
+    pub version: u64,
+    pub capturing: bool,
+    pub total_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WakeSignal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusLevel {
@@ -122,30 +142,41 @@ pub struct InspectorApp {
     pub unread_error_count: usize,
     pub show_log_panel: bool,
     pub log_filter: LogFilter,
-    pub log_scroll_handle: ScrollHandle,
+    pub log_uniform_scroll: UniformListScrollHandle,
     pub pending_log_scroll_bottom: bool,
 
-    pub network_records: VecDeque<Arc<NetworkRecord>>,
+    pub network_order: VecDeque<u64>,
+    pub network_by_id: HashMap<u64, Arc<NetworkRecord>>,
     pub network_total_body_bytes: usize,
     pub network_capturing: bool,
     pub network_version: u64,
+    pub network_signal: Entity<NetworkSignal>,
     pub network_window: Option<WindowHandle<Root>>,
 
     pub snapshot: Option<Snapshot>,
+    pub snapshot_index: Option<SnapshotIndex>,
+    pub snapshot_gen: u64,
+    pub collapsed_gen: u64,
+    pub(crate) prop_cache: HashMap<u64, Vec<PropertyItem>>,
+    pub(crate) prop_fetch_gen: u64,
     pub cached_page_badges: Vec<PageBadge>,
     pub screenshot_image: Option<Arc<RenderImage>>,
     pub selected_node_id: Option<u64>,
-    pub hover_node_id: Option<u64>,
+    pub canvas_hover: Entity<CanvasHoverState>,
+    pub canvas_overlay_geom: Rc<Cell<views::screen_canvas::CanvasOverlayGeometry>>,
+    pub canvas_hover_overlay: Entity<views::screen_canvas::CanvasHoverOverlay>,
     pub collapsed_nodes: HashSet<u64>,
     pub compact_system_tree: bool,
     pub hide_invisible_nodes: bool,
     pub tree_quick_filter: TreeQuickFilter,
-    pub tree_scroll_handle: ScrollHandle,
+    pub tree_uniform_scroll: UniformListScrollHandle,
+    pub(crate) cached_tree: views::hierarchy_tree::CachedTreeModel,
     pub pending_scroll_to_selected: bool,
     pub show_all_bounds: bool,
     pub canvas_zoom: Option<f32>,
     pub color_picker_active: bool,
-    pub picked_color_hex: Option<String>,
+    pub(crate) wake_tx: async_channel::Sender<WakeSignal>,
+    pub(crate) wake_rx: async_channel::Receiver<WakeSignal>,
     pub auto_refresh: bool,
     pub use_dp_unit: bool,
     pub glass_theme: GlassThemeMode,
@@ -432,6 +463,7 @@ impl InspectorApp {
                     });
                     if has_vis_children && !self.collapsed_nodes.contains(&id) {
                         self.collapsed_nodes.insert(id);
+                        self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
                         cx.notify();
                     } else if let Some(parent_id) =
                         views::hierarchy_tree::visible_parent_id(self, id)
@@ -444,6 +476,7 @@ impl InspectorApp {
             "right" if !searching => {
                 if let Some(id) = self.selected_node_id {
                     if self.collapsed_nodes.remove(&id) {
+                        self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
                         cx.notify();
                         cx.stop_propagation();
                     } else if let Some(first_child) = self.selected_node().and_then(|n| {
@@ -467,8 +500,33 @@ impl InspectorApp {
         if let Some(adb) = &source_config.custom_adb_path {
             set_custom_adb_path(Some(adb.clone()));
         }
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
         let device_watch_stop = Arc::new(AtomicBool::new(false));
-        let device_watch_rx = Some(watch_device_changes(device_watch_stop.clone()));
+        let raw_device_watch_rx = watch_device_changes(device_watch_stop.clone());
+        let device_watch_rx = Some(events::bridge_with_wake(
+            raw_device_watch_rx,
+            wake_tx.clone(),
+        ));
+        let canvas_hover = cx.new(|_| CanvasHoverState::default());
+        let canvas_overlay_geom = Rc::new(Cell::new(
+            views::screen_canvas::CanvasOverlayGeometry::default(),
+        ));
+        let app_entity = cx.entity();
+        let hover_for_overlay = canvas_hover.clone();
+        let geom_for_overlay = canvas_overlay_geom.clone();
+        let canvas_hover_overlay = cx.new(|cx| {
+            views::screen_canvas::CanvasHoverOverlay::new(
+                app_entity,
+                hover_for_overlay,
+                geom_for_overlay,
+                cx,
+            )
+        });
+        let network_signal = cx.new(|_| NetworkSignal {
+            version: 0,
+            capturing: true,
+            total_count: 0,
+        });
 
         let tree_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索 ID / 类名 / 文案 (⌘F)"));
@@ -510,28 +568,39 @@ impl InspectorApp {
             unread_error_count: 0,
             show_log_panel: false,
             log_filter: LogFilter::All,
-            log_scroll_handle: ScrollHandle::new(),
+            log_uniform_scroll: UniformListScrollHandle::new(),
             pending_log_scroll_bottom: false,
-            network_records: VecDeque::new(),
+            network_order: VecDeque::new(),
+            network_by_id: HashMap::new(),
             network_total_body_bytes: 0,
             network_capturing: true,
             network_version: 0,
+            network_signal,
             network_window: None,
             snapshot: None,
+            snapshot_index: None,
+            snapshot_gen: 0,
+            collapsed_gen: 0,
+            prop_cache: HashMap::new(),
+            prop_fetch_gen: 0,
             cached_page_badges: Vec::new(),
             screenshot_image: None,
             selected_node_id: None,
-            hover_node_id: None,
+            canvas_hover,
+            canvas_overlay_geom,
+            canvas_hover_overlay,
             collapsed_nodes: HashSet::new(),
             compact_system_tree: source_config.compact_system_tree,
             hide_invisible_nodes: source_config.hide_invisible_nodes,
             tree_quick_filter: TreeQuickFilter::All,
-            tree_scroll_handle: ScrollHandle::new(),
+            tree_uniform_scroll: UniformListScrollHandle::new(),
+            cached_tree: views::hierarchy_tree::CachedTreeModel::default(),
             pending_scroll_to_selected: false,
             show_all_bounds: source_config.show_all_bounds,
             canvas_zoom: None,
             color_picker_active: false,
-            picked_color_hex: None,
+            wake_tx,
+            wake_rx,
             auto_refresh: source_config.auto_refresh,
             use_dp_unit: source_config.use_dp_unit,
             glass_theme,
