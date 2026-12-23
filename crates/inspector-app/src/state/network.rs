@@ -7,6 +7,7 @@ use gpui::{
 use gpui_component::Root;
 use inspector_adb::ConnectionMode;
 use inspector_protocol::NetworkRecord;
+use std::sync::Arc;
 
 pub const MAX_NETWORK_RECORDS: usize = 500;
 pub const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -26,23 +27,25 @@ impl InspectorApp {
         self.network_records.clear();
         self.network_total_body_bytes = 0;
         self.network_capturing = true;
+        self.network_version = self.network_version.wrapping_add(1);
     }
 
     pub fn upsert_network_record(&mut self, record: NetworkRecord) {
         let new_cost = record_body_bytes(&record);
+        let arc_record = Arc::new(record);
         if let Some(existing) = self
             .network_records
             .iter_mut()
-            .find(|r| r.request_id == record.request_id)
+            .find(|r| r.request_id == arc_record.request_id)
         {
             let old_cost = record_body_bytes(existing);
             self.network_total_body_bytes = self
                 .network_total_body_bytes
                 .saturating_sub(old_cost)
                 .saturating_add(new_cost);
-            *existing = record;
+            *existing = arc_record;
         } else {
-            self.network_records.push_front(record);
+            self.network_records.push_front(arc_record);
             self.network_total_body_bytes = self.network_total_body_bytes.saturating_add(new_cost);
         }
 
@@ -56,6 +59,7 @@ impl InspectorApp {
                     self.network_total_body_bytes.saturating_sub(evicted_cost);
             }
         }
+        self.network_version = self.network_version.wrapping_add(1);
     }
 
     pub fn sync_network_history_from_session(&mut self, cx: &mut Context<Self>) {
@@ -77,6 +81,7 @@ impl InspectorApp {
                         return;
                     }
                     this.network_capturing = capturing;
+                    this.network_version = this.network_version.wrapping_add(1);
                     for rec in records {
                         this.upsert_network_record(rec);
                     }
@@ -89,6 +94,7 @@ impl InspectorApp {
 
     pub fn set_network_capture_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.network_capturing = enabled;
+        self.network_version = self.network_version.wrapping_add(1);
         if let Some(session) = self.session.clone() {
             cx.background_executor()
                 .spawn(async move {
@@ -110,6 +116,7 @@ impl InspectorApp {
     pub fn clear_network_records(&mut self, cx: &mut Context<Self>) {
         self.network_records.clear();
         self.network_total_body_bytes = 0;
+        self.network_version = self.network_version.wrapping_add(1);
         if let Some(session) = self.session.clone() {
             cx.background_executor()
                 .spawn(async move {
