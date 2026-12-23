@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-adb"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "inspector-protocol",
  "roxmltree 0.20.0",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "gpui",
  "gpui-component",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-protocol"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2599,7 +2599,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-source"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "ignore",
  "inspector-protocol",
