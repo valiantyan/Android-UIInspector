@@ -68,9 +68,7 @@ impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let app_obs = cx.observe(&app, |_, _, cx| cx.notify());
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "模糊搜索接口 URL / Header / 请求体 / 响应数据 / 状态码（支持空格多词）...",
-            )
+            InputState::new(window, cx).placeholder("模糊搜索接口 URL（如 messages/unread）...")
         });
         let search_sub = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
@@ -216,64 +214,24 @@ fn split_display_chunks(text: &str) -> Vec<String> {
     chunks
 }
 
-/// Fuzzy multi-token case-insensitive match across the entire HTTP transaction:
-/// URL, method, stack, status, request cURL (headers + body), response headers, response body, and error.
-fn matches_network_query(rec: &NetworkRecord, curl: &str, query: &str) -> (bool, bool) {
+/// Case-insensitive fuzzy search strictly against the request URL (supports space-separated tokens).
+fn matches_network_url(rec: &NetworkRecord, query: &str) -> bool {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
     if tokens.is_empty() {
-        return (true, false);
+        return true;
     }
-
     let url_l = rec.url.to_lowercase();
-    let method_l = rec.method.to_lowercase();
-    let stack_l = rec.stack.to_lowercase();
-    let status_l = rec.status_code.map(|c| c.to_string()).unwrap_or_default();
-    let curl_l = curl.to_lowercase();
-    let resp_body_l = rec
-        .response_body
-        .as_deref()
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-    let resp_headers_l = rec
-        .response_headers
-        .iter()
-        .map(|h| format!("{}: {}", h.name, h.value).to_lowercase())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let err_l = rec
-        .error
-        .as_deref()
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-
-    let mut matched_in_response = false;
-    for tok in &tokens {
-        let in_req = url_l.contains(tok)
-            || method_l.contains(tok)
-            || stack_l.contains(tok)
-            || status_l.contains(tok)
-            || curl_l.contains(tok);
-        let in_resp =
-            resp_body_l.contains(tok) || resp_headers_l.contains(tok) || err_l.contains(tok);
-        if !in_req && !in_resp {
-            return (false, false);
-        }
-        if in_resp && !in_req {
-            matched_in_response = true;
-        }
-    }
-    (true, matched_in_response)
+    tokens.iter().all(|tok| url_l.contains(tok))
 }
 
 fn render_curl_syntax_block(
     p: GlassPalette,
     lines: Vec<CurlDisplayLine>,
     req_id: u64,
-    search_tokens: &[String],
     highlight_card: bool,
 ) -> impl IntoElement {
     div()
@@ -300,14 +258,11 @@ fn render_curl_syntax_block(
         .flex()
         .flex_col()
         .gap_0p5()
-        .children(lines.into_iter().map(|line| {
+        .children(lines.into_iter().enumerate().map(|(line_idx, line)| {
             let indent_px = if line.indent { px(14.0) } else { px(0.0) };
             let slash = line.trailing_slash;
-            let line_hit = !search_tokens.is_empty() && {
-                let hay = format!("{} {}", line.keyword, line.value).to_lowercase();
-                search_tokens.iter().any(|t| hay.contains(t))
-            };
-            let line_bg = if line_hit {
+            // Line 0 carries the matched URL; give it an extra strong tint when the card matched.
+            let line_bg = if highlight_card && line_idx == 0 {
                 p.amber_soft_border
             } else {
                 gpui::rgba(0x00000000)
@@ -406,37 +361,28 @@ impl Render for NetworkWindowView {
             .unwrap_or_else(|| "未连接进程".into());
 
         let query = self.search_text.trim().to_string();
-        let search_tokens: Vec<String> = query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .filter(|t| !t.is_empty())
-            .collect();
-        let search_active = !search_tokens.is_empty();
+        let search_active = !query.is_empty();
         let method_filter = self.method_filter;
         let only_matches = self.only_matches;
 
         // Keep chronological order so surrounding context stays visible by default,
-        // highlighting every matched card and allowing instant jump via ScrollHandle.
-        let mut display_rows: Vec<(NetworkRecord, String, bool, bool)> = Vec::new();
+        // highlighting every URL-matched card and allowing instant jump via ScrollHandle.
+        let mut display_rows: Vec<(NetworkRecord, String, bool)> = Vec::new();
         let mut match_row_indices: Vec<usize> = Vec::new();
         for rec in &app_ref.network_records {
             if !method_filter.matches(&rec.method) {
                 continue;
             }
             let curl = rec.format_curl();
-            let (matched, hit_in_response) = if search_active {
-                matches_network_query(rec, &curl, &query)
-            } else {
-                (false, false)
-            };
+            let matched = search_active && matches_network_url(rec, &query);
             if search_active && only_matches && !matched {
                 continue;
             }
             let row_idx = display_rows.len();
-            if search_active && matched {
+            if matched {
                 match_row_indices.push(row_idx);
             }
-            display_rows.push((rec.clone(), curl, matched, hit_in_response));
+            display_rows.push((rec.clone(), curl, matched));
         }
 
         let match_count = match_row_indices.len();
@@ -533,6 +479,7 @@ impl Render for NetworkWindowView {
                             .id("net-capture-status")
                             .role(Role::Status)
                             .accessibility_id("net-capture-status")
+                            .aria_label(state_label)
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -598,6 +545,8 @@ impl Render for NetworkWindowView {
             .gap_2()
             .child(
                 div()
+                    .id("net-search-input-wrap")
+                    .accessibility_id("net-search-input-wrap")
                     .flex_1()
                     .min_w(px(220.0))
                     .child(Input::new(&self.search_input).small()),
@@ -617,6 +566,9 @@ impl Render for NetworkWindowView {
                     .child(
                         div()
                             .id("net-search-match-count")
+                            .role(Role::Status)
+                            .accessibility_id("net-search-match-count")
+                            .aria_label(counter_label.clone())
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -645,6 +597,7 @@ impl Render for NetworkWindowView {
                             .id("btn-net-jump-match")
                             .role(Role::Button)
                             .accessibility_id("btn-net-jump-match")
+                            .aria_label("定位")
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -681,6 +634,7 @@ impl Render for NetworkWindowView {
                             .id("btn-net-prev-match")
                             .role(Role::Button)
                             .accessibility_id("btn-net-prev-match")
+                            .aria_label("上一条匹配")
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -717,6 +671,7 @@ impl Render for NetworkWindowView {
                             .id("btn-net-next-match")
                             .role(Role::Button)
                             .accessibility_id("btn-net-next-match")
+                            .aria_label("下一条匹配")
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -752,6 +707,7 @@ impl Render for NetworkWindowView {
                             .id("btn-net-only-matches")
                             .role(Role::Button)
                             .accessibility_id("btn-net-only-matches")
+                            .aria_label("仅看匹配")
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -785,6 +741,8 @@ impl Render for NetworkWindowView {
                         div()
                             .id("btn-net-clear-search")
                             .role(Role::Button)
+                            .accessibility_id("btn-net-clear-search")
+                            .aria_label("清除")
                             .px_2()
                             .py_0p5()
                             .rounded_full()
@@ -832,6 +790,7 @@ impl Render for NetworkWindowView {
                                 .id(id.clone())
                                 .role(Role::Button)
                                 .accessibility_id(id)
+                                .aria_label(mf.label())
                                 .px_2p5()
                                 .py_0p5()
                                 .rounded_full()
@@ -921,7 +880,7 @@ impl Render for NetworkWindowView {
                 .flex_col()
                 .gap_2p5()
                 .children(display_rows.into_iter().enumerate().map(
-                    |(row_idx, (rec, curl, is_match, hit_in_response))| {
+                    |(row_idx, (rec, curl, is_match))| {
                     let req_id = rec.request_id;
                     let is_open = self.expanded_ids.contains(&req_id);
                     let headers_open = self.expanded_header_ids.contains(&req_id);
@@ -977,6 +936,7 @@ impl Render for NetworkWindowView {
                                 .accessibility_id(SharedString::from(format!(
                                     "net-curl-trigger-{req_id}"
                                 )))
+                                .aria_label(format!("{} {}", rec.method, rec.url))
                                 .aria_expanded(is_open)
                                 .flex_shrink_0()
                                 .w_full()
@@ -1049,7 +1009,20 @@ impl Render for NetworkWindowView {
                                                         .child(rec.stack.clone())
                                                 }))
                                                 .children(is_match.then(|| {
+                                                    let badge_text = if is_active_match {
+                                                        "★ 当前定位"
+                                                    } else {
+                                                        "★ 匹配命中"
+                                                    };
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "net-match-badge-{req_id}"
+                                                        )))
+                                                        .role(Role::Status)
+                                                        .accessibility_id(SharedString::from(
+                                                            format!("net-match-badge-{req_id}"),
+                                                        ))
+                                                        .aria_label(badge_text)
                                                         .px_1p5()
                                                         .py_0p5()
                                                         .rounded(px(6.0))
@@ -1066,17 +1039,7 @@ impl Render for NetworkWindowView {
                                                             p.amber_text
                                                         })
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(if is_active_match {
-                                                            if hit_in_response {
-                                                                "★ 当前定位 · 含响应数据"
-                                                            } else {
-                                                                "★ 当前定位"
-                                                            }
-                                                        } else if hit_in_response {
-                                                            "★ 命中响应数据"
-                                                        } else {
-                                                            "★ 匹配命中"
-                                                        })
+                                                        .child(badge_text)
                                                 }))
                                                 .children(rec.response_body_truncated.then(|| {
                                                     div()
@@ -1120,6 +1083,7 @@ impl Render for NetworkWindowView {
                                                         .accessibility_id(SharedString::from(
                                                             format!("btn-copy-curl-{req_id}"),
                                                         ))
+                                                        .aria_label("复制 cURL")
                                                         .px_2p5()
                                                         .py_0p5()
                                                         .rounded_full()
@@ -1147,13 +1111,7 @@ impl Render for NetworkWindowView {
                                                 ),
                                         ),
                                 )
-                                .child(render_curl_syntax_block(
-                                    p,
-                                    curl_lines,
-                                    req_id,
-                                    if is_match { &search_tokens } else { &[] },
-                                    is_match,
-                                )),
+                                .child(render_curl_syntax_block(p, curl_lines, req_id, is_match)),
                         )
                         .children(is_open.then(|| {
                             let headers_text: String = rec
@@ -1164,6 +1122,12 @@ impl Render for NetworkWindowView {
                                 .join("\n");
 
                             div()
+                                .id(SharedString::from(format!("net-resp-panel-{req_id}")))
+                                .role(Role::Region)
+                                .accessibility_id(SharedString::from(format!(
+                                    "net-resp-panel-{req_id}"
+                                )))
+                                .aria_label("响应结果")
                                 .flex_shrink_0()
                                 .w_full()
                                 .px_3()
@@ -1190,6 +1154,14 @@ impl Render for NetworkWindowView {
                                                 .gap_3()
                                                 .child(
                                                     div()
+                                                        .id(SharedString::from(format!(
+                                                            "net-resp-heading-{req_id}"
+                                                        )))
+                                                        .role(Role::Heading)
+                                                        .accessibility_id(SharedString::from(
+                                                            format!("net-resp-heading-{req_id}"),
+                                                        ))
+                                                        .aria_label("响应结果")
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(p.text_primary)
                                                         .child("响应结果"),
@@ -1225,6 +1197,10 @@ impl Render for NetworkWindowView {
                                                     "btn-copy-resp-{req_id}"
                                                 )))
                                                 .role(Role::Button)
+                                                .accessibility_id(SharedString::from(format!(
+                                                    "btn-copy-resp-{req_id}"
+                                                )))
+                                                .aria_label("复制结果")
                                                 .px_2p5()
                                                 .py_0p5()
                                                 .rounded_full()
@@ -1335,8 +1311,15 @@ impl Render for NetworkWindowView {
             .justify_between()
             .gap_2()
             .text_xs()
-            .child(
+            .child({
+                let status_label = self.toast_text.clone().unwrap_or_else(|| {
+                    "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制多行可执行 cURL".into()
+                });
                 div()
+                    .id("net-status-toast")
+                    .role(Role::Status)
+                    .accessibility_id("net-status-toast")
+                    .aria_label(status_label.clone())
                     .min_w_0()
                     .truncate()
                     .text_color(if self.toast_text.is_some() {
@@ -1344,20 +1327,22 @@ impl Render for NetworkWindowView {
                     } else {
                         p.text_secondary
                     })
-                    .child(self.toast_text.clone().unwrap_or_else(|| {
-                        "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制多行可执行 cURL"
-                            .into()
-                    })),
-            )
-            .child(
+                    .child(status_label)
+            })
+            .child({
+                let counter_str = format!(
+                    "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
+                    format_byte_size(total_body_bytes as u64)
+                );
                 div()
+                    .id("net-status-counter")
+                    .role(Role::Status)
+                    .accessibility_id("net-status-counter")
+                    .aria_label(counter_str.clone())
                     .flex_shrink_0()
                     .text_color(p.text_tertiary)
-                    .child(format!(
-                        "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
-                        format_byte_size(total_body_bytes as u64)
-                    )),
-            );
+                    .child(counter_str)
+            });
 
         div()
             .id("network-window-root")
@@ -1415,28 +1400,15 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_query_matches_url_headers_response_body_and_multi_tokens() {
+    fn search_matches_url_only_and_ignores_headers_or_response_body() {
         let rec = sample_rec();
-        let curl = rec.format_curl();
-        assert_eq!(
-            matches_network_query(&rec, &curl, "me/uploads/"),
-            (true, false)
-        );
-        assert_eq!(
-            matches_network_query(&rec, &curl, "uploads oppo 200"),
-            (true, false)
-        );
-        assert_eq!(
-            matches_network_query(&rec, &curl, "totalUnread"),
-            (true, true)
-        );
-        assert_eq!(
-            matches_network_query(&rec, &curl, "uploads trace_9981"),
-            (true, true)
-        );
-        assert_eq!(
-            matches_network_query(&rec, &curl, "uploads nonexistent"),
-            (false, false)
-        );
+        assert!(matches_network_url(&rec, "me/uploads/"));
+        assert!(matches_network_url(&rec, "uploads v2"));
+        assert!(matches_network_url(&rec, "VANSOUND.COM/API/ME"));
+        // Must NOT match headers, response headers, or response body
+        assert!(!matches_network_url(&rec, "OPPO"));
+        assert!(!matches_network_url(&rec, "totalUnread"));
+        assert!(!matches_network_url(&rec, "trace_9981"));
+        assert!(!matches_network_url(&rec, "uploads nonexistent"));
     }
 }
