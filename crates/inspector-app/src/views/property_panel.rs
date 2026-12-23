@@ -400,9 +400,9 @@ pub fn render(
             .iter()
             .filter(|p| {
                 p.group == grp
-                    // res_id & class_name are already prominently displayed in identity_card
+                    // res_id, class_name & on_click_listener are already prominently displayed in identity_card
                     && !(grp == PropertyGroup::Identity
-                        && matches!(p.key.as_str(), "res_id" | "class_name"))
+                        && matches!(p.key.as_str(), "res_id" | "class_name" | "on_click_listener"))
             })
             .collect();
         if items.is_empty() {
