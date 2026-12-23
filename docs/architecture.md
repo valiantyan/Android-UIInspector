@@ -28,6 +28,7 @@
   - `source.rs`：源码目录/IDE 配置持久化、页面徽标归属计算与 IDE 跳转
   - `events.rs`：后台事件泵（`PageChanged` / `Disconnected`）与实时 logcat 日志聚合
 - `src/views/`（界面渲染层）：
+  - `theme.rs`：Apple Liquid Glass 设计令牌（深/浅双主题 `GlassThemeMode`/`GlassPalette`）、玻璃材质原语（光泽渐变、内高光投影、悬浮胶囊/分段控件、融合标题栏）与 `gpui-component` 主题同步
   - `setup_guide.rs`：内置 ADB 健康检查门禁与配置说明页（仅校验 `adb` 可用与服务响应）
   - `launcher.rs`：设备列表、可调试进程选择、源码目录/IDE 配置启动页与「环境体检」入口
   - `toolbar.rs`：顶部工具栏（刷新、自动同步、页面跳转徽标、行内进程/IDE/源码切换菜单、一键还原等）

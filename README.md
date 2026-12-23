@@ -16,6 +16,9 @@
 
 ## 核心能力
 
+- **Apple Liquid Glass 原生桌面体验**
+  - macOS 原生实时窗后毛玻璃（`WindowBackgroundAppearance::Blurred`）与无界透明融合标题栏，统一采用悬浮玻璃胶囊、镜面高光卡片与分段控件。
+  - 完整支持「深色液态玻璃 / 浅色液态玻璃」双主题（默认跟随系统外观，支持顶栏一键切换并持久化至本地配置）。
 - **零配置自动挂载与安全降级**
   - 适配 **Android 8.0–16（API 26–36）**、32/64 位进程与工作资料；通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（16KB 页对齐 `.so` + 只读 `.dex`），目标 App 无需 `INTERNET` 权限，重复附着复用通道不闪退。
   - 遇到 Release 包或低版本设备（API < 26）时，自动安全降级为纯 ADB 只读检视模式。
@@ -33,7 +36,7 @@
 
 ## 安装使用（macOS Apple Silicon / arm64）
 
-1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.0.2-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
+1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.1.0-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
 2. 当前发行包采用 ad-hoc 本地签名，首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
    ```bash
    xattr -cr "/Applications/Android UI Inspector.app"

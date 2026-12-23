@@ -1,9 +1,10 @@
 use crate::state::InspectorApp;
+use crate::views::theme::{glass_chip, glass_segment_track};
 use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Anchor, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, Role, StatefulInteractiveElement, Styled, StyledImage, canvas, div,
-    img, point, px, rgb, rgba,
+    Anchor, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, Role, StatefulInteractiveElement, Styled,
+    StyledImage, canvas, div, img, point, px, rgb, rgba,
 };
 use inspector_protocol::{Rect, UiNode};
 
@@ -11,6 +12,7 @@ const FALLBACK_PREVIEW_W: f32 = 340.0;
 const FALLBACK_PREVIEW_H: f32 = 620.0;
 
 pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
+    let p = app.palette();
     let (screen_w, screen_h) = app
         .snapshot
         .as_ref()
@@ -84,9 +86,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .relative()
         .w(px(disp_w))
         .h(px(disp_h))
-        .rounded_lg()
+        .rounded(px(16.0))
         .overflow_hidden()
-        .bg(rgb(0x020617))
+        .bg(p.phone_stage_bg)
         .cursor_crosshair()
         .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
             if !*hovered && this.hover_node_id.is_some() {
@@ -314,10 +316,11 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     Some(
                         div()
                             .id(gpui::SharedString::from(format!("hit-stack-item-{nid}")))
-                            .px_2()
+                            .px_2p5()
                             .py_1()
-                            .rounded_sm()
-                            .hover(|s| s.bg(rgb(0x1d4ed8)))
+                            .rounded(px(8.0))
+                            .text_color(p.text_primary)
+                            .hover(move |s| s.bg(p.row_hover_bg))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -333,11 +336,14 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 div()
                                     .id(gpui::SharedString::from(format!("hit-stack-hide-{nid}")))
                                     .flex_shrink_0()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgb(0x334155))
-                                    .hover(|s| s.bg(rgb(0x9a3412)))
-                                    .text_color(rgb(0xfde68a))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(p.amber_soft_bg)
+                                    .border_1()
+                                    .border_color(p.amber_soft_border)
+                                    .hover(move |s| s.bg(p.red_soft_bg))
+                                    .text_color(p.amber_text)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.canvas_hit_menu = None;
@@ -360,23 +366,20 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .id("popover-canvas-hit-stack")
                 .role(Role::Dialog)
                 .accessibility_id("popover-canvas-hit-stack")
-                .w(px(210.0))
+                .w(px(230.0))
                 .max_h(px(320.0))
                 .overflow_y_scroll()
-                .p_1()
-                .rounded_md()
-                .bg(rgba(0x0f172af5))
-                .border_1()
-                .border_color(rgb(0x38bdf8))
+                .p_1p5()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
+                        .px_2p5()
+                        .py_1()
                         .text_xs()
-                        .text_color(rgb(0x94a3b8))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_tertiary)
                         .child("重叠控件（顶→底）"),
                 )
                 .children(items);
@@ -386,6 +389,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .left(px(*mx))
                     .top(px(*my))
                     .child(popover_surface(
+                        p,
                         Anchor::TopLeft,
                         point(px(0.0), px(0.0)),
                         menu,
@@ -453,11 +457,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             Some(box_el.child(label_el.child(badge_size_text)))
         }));
 
-    // Place the 2px frame border outside `stage` so stage's inner content area equals disp_w × disp_h
+    // Place the sleek titanium bezel border outside `stage` so stage's inner content area equals disp_w × disp_h
     let framed_stage = div()
-        .rounded_xl()
+        .rounded(px(20.0))
         .border_2()
-        .border_color(rgb(0x334155))
+        .border_color(p.phone_bezel_border)
+        .shadow(p.panel_shadows())
         .p_0()
         .child(stage);
 
@@ -473,7 +478,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .top_0()
     .left_0();
 
-    panel_frame()
+    panel_frame(p)
         .size_full()
         .child(
             div()
@@ -481,48 +486,62 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_1()
-                .pb_1()
+                .gap_1p5()
+                .pb_2()
                 .border_b_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(p.divider)
                 .child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
                         .child("实时画面"),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap_1p5()
                         .children(app.color_picker_active.then(|| {
                             let hex_txt = app
                                 .picked_color_hex
                                 .clone()
                                 .unwrap_or_else(|| "移动吸色".into());
                             div()
-                                .px_1p5()
+                                .px_2()
                                 .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x0f172a))
+                                .rounded_full()
+                                .bg(p.amber_soft_bg)
                                 .border_1()
-                                .border_color(rgb(0x334155))
+                                .border_color(p.amber_soft_border)
+                                .font_family("Menlo")
                                 .text_xs()
-                                .text_color(rgb(0xfde68a))
+                                .text_color(p.amber_text)
                                 .child(hex_txt)
                         }))
                         .child(
                             div()
                                 .id("btn-color-picker")
-                                .px_1p5()
+                                .px_2p5()
                                 .py_0p5()
-                                .rounded_sm()
+                                .rounded_full()
                                 .bg(if app.color_picker_active {
-                                    rgb(0xb45309)
+                                    p.amber_soft_bg
                                 } else {
-                                    rgb(0x1e293b)
+                                    p.subcard_bg
                                 })
+                                .border_1()
+                                .border_color(if app.color_picker_active {
+                                    p.amber_soft_border
+                                } else {
+                                    p.border_hairline
+                                })
+                                .text_color(if app.color_picker_active {
+                                    p.amber_text
+                                } else {
+                                    p.text_secondary
+                                })
+                                .hover(move |s| s.border_color(p.border_accent))
                                 .cursor_pointer()
                                 .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -535,83 +554,88 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .child("取色"),
                         )
                         .child(
-                            div()
-                                .id("btn-zoom-out")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .cursor_pointer()
-                                .text_xs()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let cur = this.canvas_zoom.unwrap_or(fit_scale);
-                                    this.canvas_zoom = Some((cur * 0.8).max(0.2));
-                                    cx.notify();
-                                }))
-                                .child("-"),
+                            glass_segment_track(p)
+                                .child(
+                                    div()
+                                        .id("btn-zoom-out")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .text_color(p.text_secondary)
+                                        .hover(move |s| {
+                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let cur = this.canvas_zoom.unwrap_or(fit_scale);
+                                            this.canvas_zoom = Some((cur * 0.8).max(0.2));
+                                            cx.notify();
+                                        }))
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-zoom-fit")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(if app.canvas_zoom.is_none() {
+                                            p.segment_active_bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_color(if app.canvas_zoom.is_none() {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .font_weight(if app.canvas_zoom.is_none() {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.canvas_zoom = None;
+                                            cx.notify();
+                                        }))
+                                        .child("适应"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-zoom-in")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .text_color(p.text_secondary)
+                                        .hover(move |s| {
+                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let cur = this.canvas_zoom.unwrap_or(fit_scale);
+                                            this.canvas_zoom = Some((cur * 1.25).min(2.5));
+                                            cx.notify();
+                                        }))
+                                        .child("+"),
+                                ),
                         )
                         .child(
-                            div()
-                                .id("btn-zoom-fit")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(if app.canvas_zoom.is_none() {
-                                    rgb(0x0369a1)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .cursor_pointer()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.canvas_zoom = None;
-                                    cx.notify();
-                                }))
-                                .child("适应"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-zoom-in")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .cursor_pointer()
-                                .text_xs()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let cur = this.canvas_zoom.unwrap_or(fit_scale);
-                                    this.canvas_zoom = Some((cur * 1.25).min(2.5));
-                                    cx.notify();
-                                }))
-                                .child("+"),
-                        )
-                        .child(
-                            div()
-                                .id("toggle-all-bounds")
-                                .role(Role::Button)
-                                .accessibility_id("toggle-all-bounds")
+                            glass_chip(p, "toggle-all-bounds", "全部边框", app.show_all_bounds)
                                 .aria_label(if app.show_all_bounds {
                                     "全部边框: 开"
                                 } else {
                                     "全部边框: 关"
                                 })
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(if app.show_all_bounds {
-                                    rgb(0x0369a1)
-                                } else {
-                                    rgb(0x1e293b)
-                                })
-                                .cursor_pointer()
-                                .text_xs()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_all_bounds = !this.show_all_bounds;
                                     this.source_config.show_all_bounds = this.show_all_bounds;
                                     this.save_source_config(cx);
                                     cx.notify();
-                                }))
-                                .child("全部边框"),
+                                })),
                         ),
                 ),
         )
@@ -632,7 +656,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     div()
                         .p_4()
                         .text_xs()
-                        .text_color(rgb(0x64748b))
+                        .text_color(p.text_tertiary)
                         .child("等待连接设备并同步手机画面...")
                         .into_any_element()
                 }),
