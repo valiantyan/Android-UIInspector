@@ -154,6 +154,40 @@ fn main() {
     assert!(ro_err.is_err(), "res_id must reject edits");
     println!("[6] Read-only guard verified");
 
+    // 4b. Network Capture Control & History RPC
+    session
+        .set_network_capture(true)
+        .expect("set_network_capture(true) failed");
+    let (net_history, capturing) = session
+        .fetch_network_history()
+        .expect("fetch_network_history failed");
+    assert!(capturing, "Expected network capture to be enabled");
+    let completed_with_body = net_history
+        .iter()
+        .filter(|r| r.response_body.as_ref().is_some_and(|b| !b.is_empty()))
+        .count();
+    println!(
+        "[6b] Network RPC OK: capturing={capturing}, buffered_records={}, with_text_body={completed_with_body}",
+        net_history.len()
+    );
+    if let Some(first) = net_history
+        .iter()
+        .find(|r| r.response_body.as_ref().is_some_and(|b| !b.is_empty()))
+        .or_else(|| net_history.first())
+    {
+        println!(
+            "     sample [{} {} {}ms, resp={}B]: {}",
+            first.method,
+            first
+                .status_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "PENDING".into()),
+            first.duration_ms.unwrap_or(0),
+            first.response_body_bytes,
+            first.format_curl().chars().take(100).collect::<String>()
+        );
+    }
+
     if !args.quick {
         // 5. Live Property Mutation & Exact Reset (XML View)
         let mut_target = nodes

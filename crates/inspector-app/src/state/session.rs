@@ -280,6 +280,7 @@ impl InspectorApp {
         self.tree_filter_text.clear();
         self.tree_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
+        self.reset_network_state();
     }
 
     pub fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -522,6 +523,8 @@ impl InspectorApp {
                         let mode = session.mode().clone();
                         this.set_active_session(Some(session), cx);
                         this.event_rx = Some(rx);
+                        this.reset_network_state();
+                        this.sync_network_history_from_session(cx);
                         if let Some(pos) = this
                             .processes
                             .iter()
@@ -625,6 +628,8 @@ impl InspectorApp {
                             Ok((snap, decoded)) => {
                                 this.set_active_session(Some(session), cx);
                                 this.event_rx = Some(rx);
+                                this.reset_network_state();
+                                this.sync_network_history_from_session(cx);
                                 this.source_config.last_device_serial = Some(dev_serial);
                                 this.source_config.last_package_name =
                                     Some(snap.package_name.clone());

@@ -2,8 +2,8 @@ use crate::agent_assets::{AGENT_DEX, loader_for_abi, short_hash};
 use crate::discovery::{DeviceInfo, ProcessInfo, run_adb_text_timeout, run_adb_timeout};
 use crate::fallback::capture_fallback_snapshot;
 use inspector_protocol::{
-    AgentMessage, AgentRequest, FRAME_JSON, FRAME_PNG, PropertyValue, Snapshot, UiNode, read_frame,
-    read_json_frame, write_json_frame,
+    AgentMessage, AgentRequest, FRAME_JSON, FRAME_PNG, NetworkRecord, PropertyValue, Snapshot,
+    UiNode, read_frame, read_json_frame, write_json_frame,
 };
 use std::fs;
 use std::io;
@@ -19,6 +19,7 @@ static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     PageChanged { reason: String },
+    NetworkEvent(Box<NetworkRecord>),
     Disconnected { reason: String },
 }
 
@@ -371,6 +372,9 @@ impl AgentClient {
                             Ok(AgentMessage::PageChanged { reason }) => {
                                 let _ = event_tx.send(SessionEvent::PageChanged { reason });
                             }
+                            Ok(AgentMessage::NetworkEvent { record }) => {
+                                let _ = event_tx.send(SessionEvent::NetworkEvent(Box::new(record)));
+                            }
                             Ok(msg) => {
                                 let needs_png = matches!(
                                     &msg,
@@ -516,7 +520,7 @@ fn connect_and_ping(port: u16) -> io::Result<TcpStream> {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 return Ok(stream);
             }
-            AgentMessage::PageChanged { .. } => continue,
+            AgentMessage::PageChanged { .. } | AgentMessage::NetworkEvent { .. } => continue,
             other => {
                 return Err(io::Error::other(format!(
                     "Unexpected ping reply: {other:?}"
@@ -702,6 +706,40 @@ impl InspectorSession {
         }
     }
 
+    pub fn set_network_capture(&self, enabled: bool) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let _ = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
+                Ok(())
+            }
+            SessionInner::Fallback { .. } => Ok(()),
+        }
+    }
+
+    pub fn fetch_network_history(&self) -> io::Result<(Vec<NetworkRecord>, bool)> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let (msg, _) = client.request(&AgentRequest::GetNetworkHistory)?;
+                match msg {
+                    AgentMessage::NetworkHistory { records, capturing } => Ok((records, capturing)),
+                    AgentMessage::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+                }
+            }
+            SessionInner::Fallback { .. } => Ok((Vec::new(), false)),
+        }
+    }
+
+    pub fn clear_network_history(&self) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let _ = client.request(&AgentRequest::ClearNetworkHistory)?;
+                Ok(())
+            }
+            SessionInner::Fallback { .. } => Ok(()),
+        }
+    }
+
     /// Synchronously shuts down socket and removes `adb forward` with a short timeout (for app quit).
     pub fn close_sync(&self) {
         if let SessionInner::Agent(client) = &self.inner {
@@ -755,6 +793,37 @@ mod tests {
             .unwrap();
             write_json_frame(
                 &mut sock,
+                &AgentMessage::NetworkEvent {
+                    record: NetworkRecord {
+                        request_id: 99,
+                        started_at_ms: 1_700_000_000_000,
+                        tz_offset_ms: 0,
+                        duration_ms: Some(42),
+                        state: inspector_protocol::NetworkState::Completed,
+                        stack: "OkHttp".into(),
+                        method: "GET".into(),
+                        url: "https://example.com/ping".into(),
+                        request_headers: vec![],
+                        request_body: None,
+                        request_body_bytes: 0,
+                        request_body_truncated: false,
+                        request_body_binary: false,
+                        request_content_type: None,
+                        status_code: Some(200),
+                        status_message: Some("OK".into()),
+                        response_headers: vec![],
+                        response_body: Some(r#"{"ok":true}"#.into()),
+                        response_body_bytes: 11,
+                        response_body_truncated: false,
+                        response_body_binary: false,
+                        response_content_type: Some("application/json".into()),
+                        error: None,
+                    },
+                },
+            )
+            .unwrap();
+            write_json_frame(
+                &mut sock,
                 &AgentMessage::ResetDone {
                     ok: true,
                     restored_count: 3,
@@ -783,6 +852,11 @@ mod tests {
         assert!(matches!(
             ev,
             SessionEvent::PageChanged { reason } if reason == "activity_resumed"
+        ));
+        let ev2 = event_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            ev2,
+            SessionEvent::NetworkEvent(rec) if rec.request_id == 99 && rec.status_code == Some(200)
         ));
         // Disarm Drop forward removal on mock serial (safe no-op)
         drop(client);

@@ -1,4 +1,5 @@
 mod events;
+mod network;
 pub mod properties;
 mod session;
 mod source;
@@ -8,15 +9,17 @@ use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, RenderImage,
-    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Role, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, WindowHandle,
+    div, px,
 };
+use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
     AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher,
     ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
 };
-use inspector_protocol::{PropertyValue, Snapshot};
+use inspector_protocol::{NetworkRecord, PropertyValue, Snapshot};
 use inspector_source::{SourceConfig, SourceIndex};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -121,6 +124,11 @@ pub struct InspectorApp {
     pub log_filter: LogFilter,
     pub log_scroll_handle: ScrollHandle,
     pub pending_log_scroll_bottom: bool,
+
+    pub network_records: VecDeque<NetworkRecord>,
+    pub network_total_body_bytes: usize,
+    pub network_capturing: bool,
+    pub network_window: Option<WindowHandle<Root>>,
 
     pub snapshot: Option<Snapshot>,
     pub cached_page_badges: Vec<PageBadge>,
@@ -503,6 +511,10 @@ impl InspectorApp {
             log_filter: LogFilter::All,
             log_scroll_handle: ScrollHandle::new(),
             pending_log_scroll_bottom: false,
+            network_records: VecDeque::new(),
+            network_total_body_bytes: 0,
+            network_capturing: true,
+            network_window: None,
             snapshot: None,
             cached_page_badges: Vec::new(),
             screenshot_image: None,

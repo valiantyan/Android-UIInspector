@@ -30,13 +30,16 @@
 - **XML / 自定义 View / Jetpack Compose 属性热重载**
   - 完整展示 `ConstraintLayout` / `LinearLayout` / `FrameLayout` / `ViewGroup` / `TextView` / `ImageView` / `RecyclerView` / `WebView` 诊断字段，以及 Jetpack Compose `LayoutNode` 层级、`Modifier` 链与 Semantics 文本（`AndroidView` 嵌套自动去重）。
   - 支持 `dp | px` 单位切换与 2×2 `Padding / Margin` 网格热改，实时修改宽高、可见性、颜色、文字、字号与位移/缩放/旋转（Compose 安全支持 `GraphicsLayer` 变换热改）；所有改动仅在手机内存生效，内置 `Diff` 抽屉支持 XML/Compose 片段复制、单节点还原与一键全部还原。
+- **零配置网络抓包与独立 cURL 查看窗口**
+  - 复用现有 JVMTI 探针通道，免手机代理、免装 CA 证书即可在进程内直接捕获目标 Debug App 的 `OkHttp`（Retrofit 等）与 `HttpURLConnection` / `HttpsURLConnection` 明文请求，严格单进程隔离。
+  - 进入工作区后自动后台静默采集（内存保留最近 500 条，文本/JSON 单条上限 2MB + 32MB 总缓冲预算防 OOM，二进制仅展示类型与大小）；点击顶栏「网络请求」按钮弹出独立窗口并排对照，每条请求输出可一键复制的完整单行 `curl`，响应结果默认隐藏、点击 cURL 即展开可折叠响应 Headers 与自动美化 JSON 结果。
 - **切页自动同步、零插件源码跳转与崩溃日志**
   - 开启自动同步后，手机端切页或弹窗自动防抖刷新快照；内置实时 ADB / 崩溃日志抽屉，支持按级别/Agent 过滤与未读错误提醒。
   - 按包名可选关联本地 Android 源码目录（本地只读并行倒排索引，自动拦截根目录与系统/家目录误扫），点击控件、`OnClick` 或顶部 `Activity / Fragment` 徽标直接唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Zed 定位对应文件与行号。
 
 ## 安装使用（macOS Apple Silicon / arm64）
 
-1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.1.0-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
+1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.2.0-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
 2. 当前发行包采用 ad-hoc 本地签名，首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
    ```bash
    xattr -cr "/Applications/Android UI Inspector.app"
