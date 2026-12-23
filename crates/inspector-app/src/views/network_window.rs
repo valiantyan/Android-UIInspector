@@ -9,8 +9,13 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use inspector_adb::ConnectionMode;
-use inspector_protocol::{NetworkRecord, NetworkState, format_byte_size};
+use inspector_protocol::{CurlDisplayLine, NetworkRecord, NetworkState, format_byte_size};
 use std::collections::HashSet;
+
+#[cfg(target_os = "macos")]
+const MONO_FONT: &str = "Menlo";
+#[cfg(not(target_os = "macos"))]
+const MONO_FONT: &str = "monospace";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MethodFilter {
@@ -193,6 +198,96 @@ fn split_display_chunks(text: &str) -> Vec<String> {
         chunks.push(String::new());
     }
     chunks
+}
+
+fn render_curl_syntax_block(
+    p: GlassPalette,
+    lines: Vec<CurlDisplayLine>,
+    req_id: u64,
+) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("net-curl-code-{req_id}")))
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .rounded(px(8.0))
+        .bg(p.input_bg)
+        .border_1()
+        .border_color(p.border_hairline)
+        .font_family(MONO_FONT)
+        .text_xs()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .children(lines.into_iter().map(|line| {
+            let indent_px = if line.indent { px(14.0) } else { px(0.0) };
+            let slash = line.trailing_slash;
+            if line.value.contains('\n') {
+                let mut value_lines = line.value.lines();
+                let first_val = value_lines.next().unwrap_or("").to_string();
+                let rest_lines: Vec<String> = value_lines.map(str::to_string).collect();
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
+                    .pl(indent_px)
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(p.purple_text)
+                                    .child(line.keyword),
+                            )
+                            .child(div().min_w_0().text_color(p.green_text).child(first_val)),
+                    )
+                    .children(rest_lines.into_iter().map(move |body_line| {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .min_w_0()
+                            .text_color(p.green_text)
+                            .child(body_line)
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
+                    .pl(indent_px)
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(p.purple_text)
+                            .child(line.keyword),
+                    )
+                    .child(div().min_w_0().text_color(p.green_text).child(line.value))
+                    .children(slash.then(|| {
+                        div()
+                            .flex_shrink_0()
+                            .text_color(p.text_secondary)
+                            .child("\\")
+                    }))
+                    .into_any_element()
+            }
+        }))
 }
 
 impl Render for NetworkWindowView {
@@ -513,7 +608,8 @@ impl Render for NetworkWindowView {
                     let time_text = format_timestamp_hms(rec.started_at_ms, rec.tz_offset_ms);
                     let has_resp = rec.has_response();
 
-                    let curl_for_copy = curl.clone();
+                    let curl_lines = rec.curl_lines();
+                    let curl_for_copy = curl;
                     let resp_pretty = rec.pretty_response_body();
                     let resp_for_copy = resp_pretty.clone();
                     let binary_summary = rec.binary_response_summary();
@@ -683,25 +779,7 @@ impl Render for NetworkWindowView {
                                                 ),
                                         ),
                                 )
-                                .child({
-                                    let curl_box = div()
-                                        .flex_shrink_0()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded(px(8.0))
-                                        .bg(p.input_bg)
-                                        .border_1()
-                                        .border_color(p.border_hairline)
-                                        .text_xs()
-                                        .text_color(p.text_primary);
-                                    if is_open {
-                                        curl_box.child(curl)
-                                    } else {
-                                        curl_box.truncate().child(curl)
-                                    }
-                                }),
+                                .child(render_curl_syntax_block(p, curl_lines, req_id)),
                         )
                         .children(is_open.then(|| {
                             let headers_text: String = rec
@@ -798,12 +876,14 @@ impl Render for NetworkWindowView {
                                 )
                                 .children((headers_open && !headers_text.is_empty()).then(|| {
                                     div()
+                                        .flex_shrink_0()
                                         .w_full()
                                         .p_2p5()
                                         .rounded(px(8.0))
                                         .bg(p.subcard_bg)
                                         .border_1()
                                         .border_color(p.border_hairline)
+                                        .font_family(MONO_FONT)
                                         .text_color(p.text_secondary)
                                         .child(headers_text)
                                 }))
@@ -848,6 +928,7 @@ impl Render for NetworkWindowView {
                                         .bg(p.input_bg)
                                         .border_1()
                                         .border_color(p.border_hairline)
+                                        .font_family(MONO_FONT)
                                         .flex()
                                         .flex_col()
                                         .gap_1()
@@ -890,7 +971,8 @@ impl Render for NetworkWindowView {
                         p.text_secondary
                     })
                     .child(self.toast_text.clone().unwrap_or_else(|| {
-                        "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制完整单行 cURL".into()
+                        "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制多行可执行 cURL"
+                            .into()
                     })),
             )
             .child(

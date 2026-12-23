@@ -39,7 +39,7 @@
 
 ## 安装使用（macOS Apple Silicon / arm64）
 
-1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.2.1-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
+1. 前往 [GitHub Releases](https://github.com/valiantyan/Android-UIInspector/releases) 下载最新安装包 `Android-UI-Inspector-1.2.2-macos-arm64.dmg`，双击挂载后将 **Android UI Inspector.app** 拖入 **Applications（应用程序）**。
 2. 当前发行包采用 ad-hoc 本地签名，首次从浏览器下载打开若触发 macOS Gatekeeper 提示「无法验证开发者 / 已损坏」，请在终端执行一次：
    ```bash
    xattr -cr "/Applications/Android UI Inspector.app"
