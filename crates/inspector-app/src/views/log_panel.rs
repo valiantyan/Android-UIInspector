@@ -1,11 +1,14 @@
 use crate::state::{InspectorApp, LogFilter};
+use crate::views::action_btn;
+use crate::views::theme::{GlassBtnKind, glass_segment_track};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgb,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use inspector_adb::LogLevel;
 
 pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
+    let p = app.palette();
     let filtered: Vec<_> = app
         .adb_logs
         .iter()
@@ -24,17 +27,18 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
         .enumerate()
         .map(|(i, entry)| {
             let (tag, color) = match entry.level {
-                LogLevel::Error => ("ERR", rgb(0xf87171)),
-                LogLevel::Warn => ("WRN", rgb(0xfbbf24)),
-                LogLevel::Info => ("INF", rgb(0x94a3b8)),
+                LogLevel::Error => ("ERR", p.red_text),
+                LogLevel::Warn => ("WRN", p.amber_text),
+                LogLevel::Info => ("INF", p.text_tertiary),
             };
             let line_copy = format!("[{tag}][{}] {}", entry.source, entry.message);
             let jump_hint = extract_stack_fqcn(&entry.message);
             let mut row = div()
                 .id(SharedString::from(format!("log-row-{i}")))
-                .px_1()
-                .rounded_sm()
-                .hover(|s| s.bg(rgb(0x0f172a)))
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(p.row_hover_bg))
                 .cursor_pointer()
                 .flex()
                 .items_start()
@@ -60,14 +64,14 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                 .child(
                     div()
                         .text_color(if entry.level == LogLevel::Error {
-                            rgb(0xfecaca)
+                            p.red_text
                         } else {
-                            rgb(0xcbd5e1)
+                            p.text_primary
                         })
                         .child(entry.message.clone()),
                 );
             if extract_stack_fqcn(&entry.message).is_some() {
-                row = row.child(div().flex_shrink_0().text_color(rgb(0x38bdf8)).child("↗"));
+                row = row.child(div().flex_shrink_0().text_color(p.accent_text).child("↗"));
             }
             row
         })
@@ -84,11 +88,24 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
     let filter_chip = |id: &'static str, label: &'static str, active: bool, target: LogFilter| {
         div()
             .id(id)
-            .px_1p5()
+            .px_2p5()
             .py_0p5()
-            .rounded_sm()
-            .bg(if active { rgb(0x0369a1) } else { rgb(0x1e293b) })
-            .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
+            .rounded_full()
+            .bg(if active {
+                p.segment_active_bg
+            } else {
+                rgba(0x00000000)
+            })
+            .text_color(if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            })
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.log_filter = target;
@@ -101,19 +118,19 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
     let has_logs = !app.adb_logs.is_empty();
 
     div()
-        .h(px(184.0))
-        .bg(rgb(0x020617))
+        .h(px(192.0))
+        .bg(p.drawer_bg)
         .border_t_1()
-        .border_color(rgb(0x334155))
+        .border_color(p.border_hairline)
         .flex()
         .flex_col()
         .child(
             div()
-                .px_3()
-                .py_1()
-                .bg(rgb(0x0f172a))
+                .px_3p5()
+                .py_1p5()
+                .bg(p.drawer_header_bg)
                 .border_b_1()
-                .border_color(rgb(0x1e293b))
+                .border_color(p.divider)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -135,99 +152,85 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                                 .accessibility_id("adb-log-drawer-header")
                                 .aria_label(header_text.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xe2e8f0))
+                                .text_color(p.text_primary)
                                 .child(header_text)
                         })
-                        .child(filter_chip(
-                            "log-filter-all",
-                            "全部",
-                            app.log_filter == LogFilter::All,
-                            LogFilter::All,
-                        ))
-                        .child(filter_chip(
-                            "log-filter-error",
-                            "仅错误",
-                            app.log_filter == LogFilter::Error,
-                            LogFilter::Error,
-                        ))
-                        .child(filter_chip(
-                            "log-filter-agent",
-                            "探针/ADB",
-                            app.log_filter == LogFilter::Agent,
-                            LogFilter::Agent,
-                        )),
+                        .child(
+                            glass_segment_track(p)
+                                .child(filter_chip(
+                                    "log-filter-all",
+                                    "全部",
+                                    app.log_filter == LogFilter::All,
+                                    LogFilter::All,
+                                ))
+                                .child(filter_chip(
+                                    "log-filter-error",
+                                    "仅错误",
+                                    app.log_filter == LogFilter::Error,
+                                    LogFilter::Error,
+                                ))
+                                .child(filter_chip(
+                                    "log-filter-agent",
+                                    "探针/ADB",
+                                    app.log_filter == LogFilter::Agent,
+                                    LogFilter::Agent,
+                                )),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("btn-copy-all-logs")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .text_color(if has_logs {
-                                    rgb(0xf8fafc)
-                                } else {
-                                    rgb(0x64748b)
-                                })
-                                .hover(|s| s.bg(rgb(0x334155)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.adb_logs.is_empty() {
-                                        return;
-                                    }
-                                    let all = this
-                                        .adb_logs
-                                        .iter()
-                                        .map(|e| {
-                                            let tag = match e.level {
-                                                LogLevel::Error => "ERR",
-                                                LogLevel::Warn => "WRN",
-                                                LogLevel::Info => "INF",
-                                            };
-                                            format!("[{tag}][{}] {}", e.source, e.message)
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    this.copy_to_clipboard(&all, "全部日志", cx);
-                                }))
-                                .child("复制全部"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-clear-logs")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.adb_logs.clear();
-                                    this.unread_error_count = 0;
-                                    cx.notify();
-                                }))
-                                .child("清空"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-close-logs")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_log_panel = false;
-                                    cx.notify();
-                                }))
-                                .child("收起 ▾"),
-                        ),
+                        .gap_1p5()
+                        .child(action_btn(
+                            p,
+                            "btn-copy-all-logs",
+                            "复制全部",
+                            GlassBtnKind::Secondary,
+                            has_logs,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.adb_logs.is_empty() {
+                                    return;
+                                }
+                                let all = this
+                                    .adb_logs
+                                    .iter()
+                                    .map(|e| {
+                                        let tag = match e.level {
+                                            LogLevel::Error => "ERR",
+                                            LogLevel::Warn => "WRN",
+                                            LogLevel::Info => "INF",
+                                        };
+                                        format!("[{tag}][{}] {}", e.source, e.message)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                this.copy_to_clipboard(&all, "全部日志", cx);
+                            }),
+                        ))
+                        .child(action_btn(
+                            p,
+                            "btn-clear-logs",
+                            "清空",
+                            GlassBtnKind::Secondary,
+                            has_logs,
+                            cx.listener(|this, _, _, cx| {
+                                this.adb_logs.clear();
+                                this.unread_error_count = 0;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(action_btn(
+                            p,
+                            "btn-close-logs",
+                            "收起 ▾",
+                            GlassBtnKind::Secondary,
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_log_panel = false;
+                                cx.notify();
+                            }),
+                        )),
                 ),
         )
         .child(
@@ -240,7 +243,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                 .p_2()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_0p5()
                 .children(rows),
         )
 }

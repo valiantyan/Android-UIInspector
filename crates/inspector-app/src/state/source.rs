@@ -1,5 +1,5 @@
 use super::{InspectorApp, PageBadge, StatusLevel};
-use crate::views::window_kind_style;
+use crate::views::window_kind_label;
 use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::LogLevel;
 use inspector_protocol::{Snapshot, UiNode};
@@ -191,7 +191,7 @@ impl InspectorApp {
                 return Some(("Fragment".into(), frag.clone()));
             }
         }
-        let (kind, _) = window_kind_style(win.kind);
+        let kind = window_kind_label(win.kind);
         let fqcn = normalize_fqcn(&win.title);
         Some((kind.into(), fqcn))
     }
@@ -412,7 +412,7 @@ pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
         if !win.root.visible {
             continue;
         }
-        let (kind, _) = window_kind_style(win.kind);
+        let kind = window_kind_label(win.kind);
         let fqcn = normalize_fqcn(&win.title);
         // Skip synthetic system window labels like `PopupWindow:abcd123` with no class dot
         if !fqcn.contains('.') || fqcn.contains(':') {

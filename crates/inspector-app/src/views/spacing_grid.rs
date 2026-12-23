@@ -1,7 +1,7 @@
 use crate::state::InspectorApp;
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, div, px, rgba,
 };
 use inspector_protocol::{PropertyItem, PropertyValue};
 
@@ -13,6 +13,7 @@ pub fn render_compact_spacing_grid(
     density: f32,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement + use<> {
+    let p = app.palette();
     let cells: Vec<_> = items
         .iter()
         .map(|item| {
@@ -55,48 +56,49 @@ pub fn render_compact_spacing_grid(
                                 .items_center()
                                 .gap_1()
                                 .children(is_dirty_node.then(|| {
-                                    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0xf59e0b))
+                                    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.amber)
                                 }))
                                 .child(
                                     div()
-                                        .text_color(rgb(0x94a3b8))
+                                        .text_color(p.text_secondary)
                                         .child(format!("{short_label} ({unit_suffix})")),
                                 ),
                         )
-                        .child(div().text_color(rgb(0x475569)).child(alt_hint)),
+                        .child(div().text_color(p.text_tertiary).child(alt_hint)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_1()
-                        .rounded_sm()
+                        .rounded(px(9.0))
                         .border_1()
-                        .border_color(if is_invalid {
-                            rgb(0xef4444)
-                        } else {
-                            rgba(0x00000000)
-                        })
+                        .border_color(if is_invalid { p.red } else { rgba(0x00000000) })
                         .child(
                             div()
                                 .id(SharedString::from(format!("dec-{key}")))
                                 .role(Role::Button)
                                 .accessibility_id(SharedString::from(format!("dec-{key}")))
                                 .aria_label(format!("减少 {key}"))
-                                .w(px(20.0))
+                                .w(px(22.0))
                                 .h(px(24.0))
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
+                                .rounded_full()
+                                .bg(p.pill_bg())
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| {
+                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
+                                .text_color(p.text_primary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_dec, -step, window, cx);
                                 }))
-                                .child("-"),
+                                .child("−"),
                         )
                         .children(val_input.map(|inp| div().flex_1().min_w(px(46.0)).child(inp)))
                         .child(
@@ -105,16 +107,21 @@ pub fn render_compact_spacing_grid(
                                 .role(Role::Button)
                                 .accessibility_id(SharedString::from(format!("inc-{key}")))
                                 .aria_label(format!("增加 {key}"))
-                                .w(px(20.0))
+                                .w(px(22.0))
                                 .h(px(24.0))
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x334155)))
+                                .rounded_full()
+                                .bg(p.pill_bg())
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| {
+                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
+                                .text_color(p.text_primary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_inc, step, window, cx);
                                 }))
@@ -126,17 +133,23 @@ pub fn render_compact_spacing_grid(
                                 .role(Role::Button)
                                 .accessibility_id(SharedString::from(format!("apply-{key}")))
                                 .aria_label(format!("应用 {key}"))
-                                .w(px(20.0))
+                                .w(px(22.0))
                                 .h(px(24.0))
-                                .rounded_sm()
-                                .bg(rgb(0x1e293b))
-                                .hover(|s| s.bg(rgb(0x0f766e)))
+                                .rounded_full()
+                                .bg(p.pill_bg())
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .hover(move |s| {
+                                    s.bg(p.green_soft_bg)
+                                        .border_color(p.green_soft_border)
+                                        .text_color(p.green_text)
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .text_color(rgb(0x64748b))
+                                .text_color(p.text_tertiary)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.commit_property_editor(&key_apply, window, cx);
                                 }))
@@ -146,10 +159,9 @@ pub fn render_compact_spacing_grid(
         })
         .collect();
 
-    let row1: Vec<_> = cells.into_iter().collect();
     let mut top_row = Vec::new();
     let mut bot_row = Vec::new();
-    for (i, c) in row1.into_iter().enumerate() {
+    for (i, c) in cells.into_iter().enumerate() {
         if i < 2 {
             top_row.push(c);
         } else {
@@ -164,7 +176,7 @@ pub fn render_compact_spacing_grid(
         .child(
             div()
                 .text_xs()
-                .text_color(rgb(0x64748b))
+                .text_color(p.text_tertiary)
                 .child(title.to_string()),
         )
         .child(div().flex().gap_2().children(top_row))
@@ -172,10 +184,12 @@ pub fn render_compact_spacing_grid(
 }
 
 pub fn render_color_presets(
+    app: &InspectorApp,
     node_id: u64,
     key: String,
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement + use<> {
+    let p = app.palette();
     let presets = [
         ("#00000000", 0x00000000u32, "透明"),
         ("#44EF4444", 0xEF444466u32, "半透红"),
@@ -186,22 +200,23 @@ pub fn render_color_presets(
     div()
         .flex()
         .items_center()
-        .gap_1()
+        .gap_1p5()
         .children(presets.into_iter().map(|(hex, rgba_col, label)| {
             let k = key.clone();
             let h = hex.to_string();
             div()
                 .id(SharedString::from(format!("color-preset-{key}-{label}")))
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded_sm()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded_full()
                 .border_1()
                 .border_color(if rgba_col & 0xFF == 0 {
-                    rgb(0xef4444)
+                    p.red_soft_border
                 } else {
-                    rgb(0x64748b)
+                    p.border_strong
                 })
                 .bg(rgba(rgba_col))
+                .hover(move |s| s.border_color(p.border_accent))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.apply_property_edit(

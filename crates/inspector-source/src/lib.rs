@@ -228,4 +228,25 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn persists_theme_mode_roundtrip_and_defaults_to_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "aui_theme_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("config.json");
+        let mut cfg = SourceConfig::default();
+        assert_eq!(cfg.theme_mode, None);
+        cfg.theme_mode = Some("light".into());
+        cfg.save_to(&path).unwrap();
+
+        let loaded = SourceConfig::load_from(&path);
+        assert_eq!(loaded.theme_mode.as_deref(), Some("light"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
