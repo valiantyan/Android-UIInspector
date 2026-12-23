@@ -6,6 +6,17 @@ import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
     private int presetIndex = 0;
@@ -15,12 +26,17 @@ public class MainActivity extends Activity {
         "Relaxed 8dp Active"
     };
 
+    private volatile ServerSocket demoServer;
+    private volatile int demoPort = -1;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(Color.parseColor("#0B1220"));
         getWindow().setNavigationBarColor(Color.parseColor("#0B1220"));
         setContentView(R.layout.activity_main);
+
+        startDemoServerAndSeedTraffic();
 
         MetricCardView componentsCard = findViewById(R.id.metric_components);
         componentsCard.bind("UI Components", "24", "All aligned to 4dp");
@@ -34,6 +50,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 presetIndex = (presetIndex + 1) % PRESETS.length;
                 primaryBtn.setText(PRESETS[presetIndex]);
+                fireDemoNetworkBatch(PRESETS[presetIndex]);
             }
         });
 
@@ -48,5 +65,153 @@ public class MainActivity extends Activity {
                     .show();
             }
         });
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        ServerSocket srv = demoServer;
+        demoServer = null;
+        if (srv != null) {
+            try {
+                srv.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void startDemoServerAndSeedTraffic() {
+        Thread serverThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ServerSocket srv = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+                    demoServer = srv;
+                    demoPort = srv.getLocalPort();
+                    fireDemoNetworkBatch(PRESETS[0]);
+                    while (!srv.isClosed()) {
+                        final Socket client = srv.accept();
+                        handleDemoHttp(client);
+                    }
+                } catch (IOException ignored) {
+                }
+            }
+        }, "DemoHttpServer");
+        serverThread.setDaemon(true);
+        serverThread.start();
+    }
+
+    private void handleDemoHttp(Socket client) {
+        try (Socket sock = client) {
+            sock.setSoTimeout(3000);
+            BufferedReader reader = new BufferedReader(
+                new InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8)
+            );
+            String requestLine = reader.readLine();
+            if (requestLine == null) {
+                return;
+            }
+            int contentLength = 0;
+            String header;
+            while ((header = reader.readLine()) != null && !header.isEmpty()) {
+                if (header.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                    try {
+                        contentLength = Integer.parseInt(header.substring(15).trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            if (contentLength > 0) {
+                char[] buf = new char[Math.min(contentLength, 4096)];
+                int remaining = Math.min(contentLength, 4096);
+                while (remaining > 0) {
+                    int n = reader.read(buf, 0, remaining);
+                    if (n <= 0) break;
+                    remaining -= n;
+                }
+            }
+
+            String jsonBody;
+            if (requestLine.contains("/presets/apply")) {
+                jsonBody = "{\"code\":\"0000\",\"message\":\"ok\",\"data\":{\"applied\":true,\"gridStepDp\":4,\"tokensUpdated\":24,\"theme\":\"dark-liquid-glass\",\"snapshotId\":\"snap_2026_14\"}}";
+            } else if (requestLine.contains("/workspace/tokens")) {
+                jsonBody = "{\"code\":\"0000\",\"message\":\"ok\",\"data\":{\"workspace\":\"Aurora Studio\",\"sprint\":\"#14\",\"coveragePercent\":98,\"spacing\":{\"xs\":4,\"sm\":8,\"md\":16,\"lg\":24,\"xl\":32},\"typography\":{\"titleSp\":24,\"headingSp\":20,\"bodySp\":13,\"badgeSp\":11},\"components\":[{\"id\":\"hero_card\",\"type\":\"LinearLayout\",\"elevationDp\":6,\"status\":\"aligned\"},{\"id\":\"metric_components\",\"type\":\"MetricCardView\",\"count\":24,\"status\":\"aligned\"},{\"id\":\"metric_coverage\",\"type\":\"MetricCardView\",\"coverage\":\"98%\",\"status\":\"aligned\"}]}}";
+            } else {
+                jsonBody = "{\"code\":\"0000\",\"status\":\"healthy\",\"service\":\"aurora-demo-api\",\"version\":\"1.0.0\"}";
+            }
+
+            byte[] payload = jsonBody.getBytes(StandardCharsets.UTF_8);
+            String respHeaders =
+                "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "X-Demo-Service: aurora-studio\r\n"
+                + "X-Trace-Id: demo-trace-0014\r\n"
+                + "Content-Length: " + payload.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+            OutputStream out = sock.getOutputStream();
+            out.write(respHeaders.getBytes(StandardCharsets.UTF_8));
+            out.write(payload);
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void fireDemoNetworkBatch(final String presetLabel) {
+        final int port = demoPort;
+        if (port <= 0) {
+            return;
+        }
+        Thread clientThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                sendDemoRequest("GET", "http://127.0.0.1:" + port + "/api/v2/health/status", null);
+                sendDemoRequest(
+                    "POST",
+                    "http://127.0.0.1:" + port + "/api/v2/presets/apply",
+                    "{\"preset\":\"" + presetLabel + "\",\"gridStepDp\":4,\"livePreview\":true}"
+                );
+                sendDemoRequest(
+                    "GET",
+                    "http://127.0.0.1:" + port + "/api/v2/workspace/tokens?theme=dark&sprint=14",
+                    null
+                );
+            }
+        }, "DemoHttpClient");
+        clientThread.setDaemon(true);
+        clientThread.start();
+    }
+
+    private void sendDemoRequest(String method, String urlStr, String jsonBody) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(2000);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("X-Demo-App", "AuroraStudio/1.0.0");
+            conn.setRequestProperty("X-Platform", "Android");
+            if (jsonBody != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bodyBytes);
+                }
+            }
+            InputStream is = conn.getResponseCode() >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            if (is != null) {
+                byte[] buf = new byte[1024];
+                while (is.read(buf) != -1) {
+                    // Drain response so the probe observes full body completion.
+                }
+                is.close();
+            }
+        } catch (IOException ignored) {
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
     }
 }

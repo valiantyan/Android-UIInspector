@@ -53,6 +53,9 @@
   确保 `bash -n`、探针产物校验、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过（退出码为 0）。
 - 若修改了 `agent-native/` 或 `agent-android/`，必须显式重新运行 `./scripts/build-agent.sh` 验证三架构 `.so` 与 `aui_agent.dex` 均编译无误。
 - 新增非平凡逻辑（协议解析、ADB 输出解析、属性解析、源码匹配、状态机边界）必须附带可脱离设备与窗口运行的单元测试。
+- **性能与内存回归门禁（按命中范围强制触发）**：当改动涉及桌面渲染热路径 / 滚动列表 / 高频事件循环（`crates/inspector-app/src/views/`、`state/events.rs`）、缓存/队列/大对象持有逻辑，或端侧探针 Hook / 采集与常驻线程（`agent-android/`、`agent-native/`）时，提交前必须完成以下验证（纯文档、配置或静态文案改动跳过）：
+  1. **卡顿与流畅度**：对照 `docs/invariants.md` 第 6 节核查热路径无全量深拷贝、无折叠项重复解析与无关高频重绘，并为大负载边界（如大列表同步、预算淘汰、长响应截断/软换行）补充单元测试；实机在大量数据下连续快速滑动、展开/收起及搜索跳转无明显掉帧或卡死。
+  2. **内存泄漏与资源回收**：核查新增缓存、队列与按项 Map 在收起/清空/淘汰/断连时全部对称释放；实机在连续刷新/抓包、反复开关窗口与清空前后分别采样宿主 RSS（`ps -o rss= -p <pid>`）与目标进程内存（`adb shell dumpsys meminfo <pkg>`），确认内存回落稳定、无单调上涨及线程/FD 泄漏。
 
 ### Step 3：实机自动化 E2E 验证（遵循 `docs/e2e-testing.md`，缺陷自动提 Issue）
 - 涉及端侧探针、ADB 会话、热重载、源码跳转或桌面 UI 交互的改动，所有 E2E 测试的编写、执行、等待、断言、失败处理与红线均须严格遵循 [`docs/e2e-testing.md`](./e2e-testing.md)：
