@@ -129,6 +129,17 @@ pub fn render(
     } else {
         "还原全部热改".to_string()
     };
+    let network_count = app.network_records.len();
+    let network_btn_label = if network_count > 0 {
+        format!("网络请求 ({network_count})")
+    } else {
+        "网络请求".to_string()
+    };
+    let network_btn_kind = if app.network_window.is_some() || network_count > 0 {
+        GlassBtnKind::TintBlue
+    } else {
+        GlassBtnKind::Secondary
+    };
 
     let left_bar = div()
         .flex()
@@ -290,6 +301,14 @@ pub fn render(
         .flex_wrap()
         .items_center()
         .gap_2()
+        .child(action_btn(
+            p,
+            "btn-open-network-window",
+            network_btn_label,
+            network_btn_kind,
+            true,
+            cx.listener(|this, _, _, cx| this.open_or_focus_network_window(cx)),
+        ))
         .child(action_btn(
             p,
             "btn-refresh-snap",

@@ -76,17 +76,27 @@ impl InspectorApp {
                 let alive = this.update_in(cx, |this, window, cx| {
                     let mut latest_change: Option<String> = None;
                     let mut disconnected: Option<String> = None;
+                    let mut incoming_net = Vec::new();
                     if let Some(rx) = &this.event_rx {
                         while let Ok(ev) = rx.try_recv() {
                             match ev {
                                 SessionEvent::PageChanged { reason } => {
                                     latest_change = Some(reason);
                                 }
+                                SessionEvent::NetworkEvent(rec) => {
+                                    incoming_net.push(*rec);
+                                }
                                 SessionEvent::Disconnected { reason } => {
                                     disconnected = Some(reason);
                                 }
                             }
                         }
+                    }
+                    if !incoming_net.is_empty() {
+                        for rec in incoming_net {
+                            this.upsert_network_record(rec);
+                        }
+                        cx.notify();
                     }
                     if let Some(reason) = disconnected {
                         this.session_gen = this.session_gen.wrapping_add(1);

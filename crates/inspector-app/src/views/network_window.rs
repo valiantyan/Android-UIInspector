@@ -1,0 +1,900 @@
+use crate::state::InspectorApp;
+use crate::views::action_btn;
+use crate::views::theme::{GlassBtnKind, GlassPalette, macos_traffic_light_gutter};
+use gpui::{
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, WindowControlArea, div, px,
+};
+use gpui_component::Sizable as _;
+use gpui_component::input::{Input, InputEvent, InputState};
+use inspector_adb::ConnectionMode;
+use inspector_protocol::{NetworkRecord, NetworkState, format_byte_size};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodFilter {
+    All,
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+impl MethodFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    fn matches(self, method: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Get => method.eq_ignore_ascii_case("GET"),
+            Self::Post => method.eq_ignore_ascii_case("POST"),
+            Self::Put => method.eq_ignore_ascii_case("PUT"),
+            Self::Delete => method.eq_ignore_ascii_case("DELETE"),
+        }
+    }
+}
+
+pub struct NetworkWindowView {
+    app: Entity<InspectorApp>,
+    _app_obs: Subscription,
+    search_input: Entity<InputState>,
+    _search_sub: Subscription,
+    search_text: String,
+    method_filter: MethodFilter,
+    expanded_ids: HashSet<u64>,
+    expanded_header_ids: HashSet<u64>,
+    toast_text: Option<String>,
+}
+
+impl NetworkWindowView {
+    pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let app_obs = cx.observe(&app, |_, _, cx| cx.notify());
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索 URL / Method / 状态码 / cURL 内容...")
+        });
+        let search_sub = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.search_text = inp.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        Self {
+            app,
+            _app_obs: app_obs,
+            search_input,
+            _search_sub: search_sub,
+            search_text: String::new(),
+            method_filter: MethodFilter::All,
+            expanded_ids: HashSet::new(),
+            expanded_header_ids: HashSet::new(),
+            toast_text: None,
+        }
+    }
+
+    fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast_text = Some(format!("✓ 已复制{label}到剪贴板"));
+        cx.notify();
+    }
+
+    fn toggle_expand(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_ids.remove(&request_id) {
+            self.expanded_ids.insert(request_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_headers(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.expanded_header_ids.remove(&request_id) {
+            self.expanded_header_ids.insert(request_id);
+        }
+        cx.notify();
+    }
+}
+
+fn format_timestamp_hms(ms: i64, tz_offset_ms: i32) -> String {
+    if ms <= 0 {
+        return "--:--:--".to_string();
+    }
+    let local_ms = ms.saturating_add(tz_offset_ms as i64);
+    let total_secs = (local_ms / 1000).rem_euclid(86_400);
+    let millis = local_ms.rem_euclid(1000);
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}.{millis:03}")
+}
+
+fn method_badge_style(p: GlassPalette, method: &str) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    if method.eq_ignore_ascii_case("GET") {
+        (p.accent_soft_bg, p.accent_soft_border, p.accent_text)
+    } else if method.eq_ignore_ascii_case("POST") {
+        (p.green_soft_bg, p.green_soft_border, p.green_text)
+    } else if method.eq_ignore_ascii_case("PUT") || method.eq_ignore_ascii_case("PATCH") {
+        (p.amber_soft_bg, p.amber_soft_border, p.amber_text)
+    } else if method.eq_ignore_ascii_case("DELETE") {
+        (p.red_soft_bg, p.red_soft_border, p.red_text)
+    } else {
+        (p.purple_soft_bg, p.purple_soft_border, p.purple_text)
+    }
+}
+
+fn status_badge(
+    p: GlassPalette,
+    rec: &NetworkRecord,
+) -> (String, gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    if rec.state == NetworkState::Failed || rec.error.is_some() {
+        return ("ERR".into(), p.red_soft_bg, p.red_soft_border, p.red_text);
+    }
+    match rec.status_code {
+        None => (
+            "PENDING".into(),
+            p.amber_soft_bg,
+            p.amber_soft_border,
+            p.amber_text,
+        ),
+        Some(code) if (200..300).contains(&code) => (
+            code.to_string(),
+            p.green_soft_bg,
+            p.green_soft_border,
+            p.green_text,
+        ),
+        Some(code) if (300..400).contains(&code) => (
+            code.to_string(),
+            p.amber_soft_bg,
+            p.amber_soft_border,
+            p.amber_text,
+        ),
+        Some(code) => (
+            code.to_string(),
+            p.red_soft_bg,
+            p.red_soft_border,
+            p.red_text,
+        ),
+    }
+}
+
+/// Splits long text into ~40-line chunks so GPUI renders large 1-2MB JSON bodies smoothly
+/// without dropping or truncating any object in the response.
+fn split_display_chunks(text: &str) -> Vec<String> {
+    const LINES_PER_CHUNK: usize = 40;
+    const MAX_CHUNK_BYTES: usize = 16 * 1024;
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut lines = 0usize;
+    for line in text.lines() {
+        if !cur.is_empty() && (lines >= LINES_PER_CHUNK || cur.len() + line.len() > MAX_CHUNK_BYTES)
+        {
+            chunks.push(std::mem::take(&mut cur));
+            lines = 0;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+        lines += 1;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+impl Render for NetworkWindowView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let app_ref = self.app.read(cx);
+        let p = app_ref.palette();
+        let mode = app_ref.connection_mode().cloned();
+        let is_read_only = matches!(mode, Some(ConnectionMode::ReadOnlyFallback { .. }));
+        let is_connected = app_ref.session.is_some();
+        let capturing = app_ref.network_capturing;
+        let total_records = app_ref.network_records.len();
+        let total_body_bytes = app_ref.network_total_body_bytes;
+
+        let target_label = app_ref
+            .selected_process_idx
+            .and_then(|i| app_ref.processes.get(i))
+            .map(|proc_info| format!("{} (PID {})", proc_info.package_name, proc_info.pid))
+            .or_else(|| {
+                app_ref
+                    .snapshot
+                    .as_ref()
+                    .map(|s| format!("{} (PID {})", s.package_name, s.pid))
+            })
+            .unwrap_or_else(|| "未连接进程".into());
+
+        let query = self.search_text.trim().to_lowercase();
+        let method_filter = self.method_filter;
+        let filtered: Vec<(NetworkRecord, String)> = app_ref
+            .network_records
+            .iter()
+            .filter(|rec| method_filter.matches(&rec.method))
+            .filter_map(|rec| {
+                let curl = rec.format_curl();
+                if query.is_empty() {
+                    return Some((rec.clone(), curl));
+                }
+                let matched = rec.url.to_lowercase().contains(&query)
+                    || rec.method.to_lowercase().contains(&query)
+                    || rec.stack.to_lowercase().contains(&query)
+                    || rec
+                        .status_code
+                        .is_some_and(|c| c.to_string().contains(&query))
+                    || curl.to_lowercase().contains(&query);
+                matched.then_some((rec.clone(), curl))
+            })
+            .collect();
+
+        let shown_count = filtered.len();
+
+        let (state_label, state_bg, state_border, state_fg) = if !is_connected {
+            ("○ 未连接", p.red_soft_bg, p.red_soft_border, p.red_text)
+        } else if is_read_only {
+            (
+                "● 只读降级",
+                p.amber_soft_bg,
+                p.amber_soft_border,
+                p.amber_text,
+            )
+        } else if capturing {
+            (
+                "● 采集中",
+                p.green_soft_bg,
+                p.green_soft_border,
+                p.green_text,
+            )
+        } else {
+            (
+                "● 已暂停",
+                p.amber_soft_bg,
+                p.amber_soft_border,
+                p.amber_text,
+            )
+        };
+
+        let app_for_pause = self.app.clone();
+        let app_for_clear = self.app.clone();
+
+        let header_bar = div()
+            .w_full()
+            .min_h(px(44.0))
+            .pl(px(macos_traffic_light_gutter()))
+            .pr_3p5()
+            .py_1p5()
+            .bg(p.chrome_bar_bg)
+            .border_b_1()
+            .border_color(p.divider)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("网络请求"),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(p.accent_soft_bg)
+                            .border_1()
+                            .border_color(p.accent_soft_border)
+                            .text_xs()
+                            .text_color(p.accent_text)
+                            .truncate()
+                            .child(target_label),
+                    )
+                    .child(
+                        div()
+                            .id("net-capture-status")
+                            .role(Role::Status)
+                            .accessibility_id("net-capture-status")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(state_bg)
+                            .border_1()
+                            .border_color(state_border)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(state_fg)
+                            .child(state_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(action_btn(
+                        p,
+                        "btn-net-pause",
+                        if capturing {
+                            "暂停采集"
+                        } else {
+                            "继续采集"
+                        },
+                        if capturing {
+                            GlassBtnKind::Secondary
+                        } else {
+                            GlassBtnKind::TintGreen
+                        },
+                        is_connected && !is_read_only,
+                        move |_, _, cx| {
+                            app_for_pause.update(cx, |app, cx| {
+                                app.set_network_capture_enabled(!capturing, cx);
+                            });
+                        },
+                    ))
+                    .child(action_btn(
+                        p,
+                        "btn-net-clear",
+                        "清空",
+                        GlassBtnKind::TintDanger,
+                        total_records > 0,
+                        move |_, _, cx| {
+                            app_for_clear.update(cx, |app, cx| {
+                                app.clear_network_records(cx);
+                            });
+                        },
+                    )),
+            );
+
+        let filter_bar = div()
+            .w_full()
+            .px_3p5()
+            .py_2()
+            .bg(p.drawer_header_bg)
+            .border_b_1()
+            .border_color(p.divider)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .child(Input::new(&self.search_input).small()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .p_0p5()
+                    .rounded_full()
+                    .bg(p.segment_track_bg)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .children(
+                        [
+                            MethodFilter::All,
+                            MethodFilter::Get,
+                            MethodFilter::Post,
+                            MethodFilter::Put,
+                            MethodFilter::Delete,
+                        ]
+                        .into_iter()
+                        .map(|mf| {
+                            let active = self.method_filter == mf;
+                            let id = SharedString::from(format!("net-filter-{}", mf.label()));
+                            div()
+                                .id(id.clone())
+                                .role(Role::Button)
+                                .accessibility_id(id)
+                                .px_2p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .bg(if active {
+                                    p.segment_active_bg
+                                } else {
+                                    gpui::rgba(0x00000000)
+                                })
+                                .text_color(if active {
+                                    p.text_primary
+                                } else {
+                                    p.text_secondary
+                                })
+                                .hover(move |s| s.text_color(p.text_primary))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.method_filter = mf;
+                                    cx.notify();
+                                }))
+                                .child(mf.label())
+                        }),
+                    ),
+            );
+
+        let fallback_banner = is_read_only.then(|| {
+            div()
+                .w_full()
+                .px_4()
+                .py_2p5()
+                .bg(p.amber_soft_bg)
+                .border_b_1()
+                .border_color(p.amber_soft_border)
+                .text_xs()
+                .text_color(p.amber_text)
+                .child("当前处于纯 ADB 只读降级模式（非可调试进程或未挂载 JVMTI 探针），无法拦截进程内网络请求。切换至可调试 Debug 进程后将自动开启采集。")
+        });
+
+        let list_content = if filtered.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .p_6()
+                .text_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(if total_records == 0 {
+                            "暂无捕获的网络请求"
+                        } else {
+                            "没有匹配当前筛选条件的请求"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(if total_records == 0 {
+                            "在目标 Debug App 中触发 OkHttp / Retrofit / HttpURLConnection 请求后将自动输出 cURL（不支持 WebView / Flutter / 纯 Native 流量）。"
+                        } else {
+                            "尝试清空搜索关键词或切换方法筛选查看全部请求。"
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("network-request-scroll-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .children(filtered.into_iter().map(|(rec, curl)| {
+                    let req_id = rec.request_id;
+                    let is_open = self.expanded_ids.contains(&req_id);
+                    let headers_open = self.expanded_header_ids.contains(&req_id);
+                    let (m_bg, m_border, m_fg) = method_badge_style(p, &rec.method);
+                    let (st_text, st_bg, st_border, st_fg) = status_badge(p, &rec);
+                    let dur_text = rec
+                        .duration_ms
+                        .map(|ms| format!("{ms}ms"))
+                        .unwrap_or_else(|| "请求中...".into());
+                    let time_text = format_timestamp_hms(rec.started_at_ms, rec.tz_offset_ms);
+                    let has_resp = rec.has_response();
+
+                    let curl_for_copy = curl.clone();
+                    let resp_pretty = rec.pretty_response_body();
+                    let resp_for_copy = resp_pretty.clone();
+                    let binary_summary = rec.binary_response_summary();
+                    let resp_header_count = rec.response_headers.len();
+
+                    div()
+                        .id(SharedString::from(format!("net-card-{req_id}")))
+                        .w_full()
+                        .rounded(px(12.0))
+                        .bg(p.surface_bg())
+                        .border_1()
+                        .border_color(if is_open {
+                            p.border_accent
+                        } else {
+                            p.border_hairline
+                        })
+                        .shadow(p.panel_shadows())
+                        .overflow_hidden()
+                        .child(
+                            // Clickable cURL card header (default hides result; clicking toggles response)
+                            div()
+                                .id(SharedString::from(format!("net-curl-trigger-{req_id}")))
+                                .role(Role::Button)
+                                .accessibility_id(SharedString::from(format!(
+                                    "net-curl-trigger-{req_id}"
+                                )))
+                                .aria_expanded(is_open)
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(p.row_hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_expand(req_id, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(6.0))
+                                                        .bg(m_bg)
+                                                        .border_1()
+                                                        .border_color(m_border)
+                                                        .text_color(m_fg)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(rec.method.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(6.0))
+                                                        .bg(st_bg)
+                                                        .border_1()
+                                                        .border_color(st_border)
+                                                        .text_color(st_fg)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(st_text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(p.text_secondary)
+                                                        .child(dur_text),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(p.text_tertiary)
+                                                        .child(time_text),
+                                                )
+                                                .children((!rec.stack.is_empty()).then(|| {
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(6.0))
+                                                        .bg(p.subcard_bg)
+                                                        .border_1()
+                                                        .border_color(p.border_hairline)
+                                                        .text_color(p.text_tertiary)
+                                                        .child(rec.stack.clone())
+                                                }))
+                                                .children(rec.response_body_truncated.then(|| {
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(6.0))
+                                                        .bg(p.amber_soft_bg)
+                                                        .border_1()
+                                                        .border_color(p.amber_soft_border)
+                                                        .text_color(p.amber_text)
+                                                        .child(format!(
+                                                            "已截断 2MB (原始 {})",
+                                                            format_byte_size(
+                                                                rec.response_body_bytes
+                                                            )
+                                                        ))
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div().text_color(p.text_tertiary).child(
+                                                        if !has_resp {
+                                                            "等待响应"
+                                                        } else if is_open {
+                                                            "▾ 收起结果"
+                                                        } else {
+                                                            "▸ 点击 cURL 看结果"
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-copy-curl-{req_id}"
+                                                        )))
+                                                        .role(Role::Button)
+                                                        .accessibility_id(SharedString::from(
+                                                            format!("btn-copy-curl-{req_id}"),
+                                                        ))
+                                                        .px_2p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(p.pill_bg())
+                                                        .border_1()
+                                                        .border_color(p.border_hairline)
+                                                        .hover(move |s| {
+                                                            s.bg(p.pill_hover_bg())
+                                                                .border_color(p.border_accent)
+                                                        })
+                                                        .text_color(p.text_primary)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.copy_text(
+                                                                    curl_for_copy.clone(),
+                                                                    " cURL ",
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("复制 cURL"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(8.0))
+                                        .bg(p.input_bg)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .text_xs()
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(curl),
+                                ),
+                        )
+                        .children(is_open.then(|| {
+                            let headers_text: String = rec
+                                .response_headers
+                                .iter()
+                                .map(|h| format!("{}: {}", h.name, h.value))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+
+                            div()
+                                .w_full()
+                                .px_3()
+                                .pb_3()
+                                .pt_2p5()
+                                .bg(p.drawer_bg)
+                                .border_t_1()
+                                .border_color(p.divider)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child("响应结果"),
+                                                )
+                                                .children((resp_header_count > 0).then(|| {
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "btn-net-headers-{req_id}"
+                                                        )))
+                                                        .cursor_pointer()
+                                                        .text_color(p.accent_text)
+                                                        .hover(move |s| {
+                                                            s.text_color(p.text_primary)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.toggle_headers(req_id, cx);
+                                                            },
+                                                        ))
+                                                        .child(if headers_open {
+                                                            "隐藏响应 Headers".to_string()
+                                                        } else {
+                                                            format!(
+                                                                "查看响应 Headers ({resp_header_count})"
+                                                            )
+                                                        })
+                                                })),
+                                        )
+                                        .children(resp_for_copy.map(|body_copy| {
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-copy-resp-{req_id}"
+                                                )))
+                                                .role(Role::Button)
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(p.pill_bg())
+                                                .border_1()
+                                                .border_color(p.border_hairline)
+                                                .hover(move |s| {
+                                                    s.bg(p.pill_hover_bg())
+                                                        .border_color(p.border_accent)
+                                                })
+                                                .text_color(p.text_primary)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.copy_text(
+                                                        body_copy.clone(),
+                                                        "响应结果",
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("复制结果")
+                                        })),
+                                )
+                                .children((headers_open && !headers_text.is_empty()).then(|| {
+                                    div()
+                                        .w_full()
+                                        .p_2p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.subcard_bg)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .text_color(p.text_secondary)
+                                        .child(headers_text)
+                                }))
+                                .child(if let Some(err_msg) = &rec.error {
+                                    div()
+                                        .w_full()
+                                        .p_2p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.red_soft_bg)
+                                        .border_1()
+                                        .border_color(p.red_soft_border)
+                                        .text_color(p.red_text)
+                                        .child(format!("请求失败: {err_msg}"))
+                                        .into_any_element()
+                                } else if !has_resp {
+                                    div()
+                                        .py_1()
+                                        .text_color(p.text_tertiary)
+                                        .child("请求尚未返回响应结果…")
+                                        .into_any_element()
+                                } else if let Some(summary) = binary_summary {
+                                    div()
+                                        .w_full()
+                                        .p_2p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.subcard_bg)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .text_color(p.text_secondary)
+                                        .child(summary)
+                                        .into_any_element()
+                                } else if let Some(pretty) = resp_pretty {
+                                    let chunks = split_display_chunks(&pretty);
+                                    div()
+                                        .id(SharedString::from(format!("net-resp-body-{req_id}")))
+                                        .w_full()
+                                        .max_h(px(460.0))
+                                        .overflow_y_scroll()
+                                        .p_2p5()
+                                        .rounded(px(8.0))
+                                        .bg(p.input_bg)
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .text_color(p.text_primary)
+                                        .children(
+                                            chunks.into_iter().map(|chunk| div().child(chunk)),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .py_1()
+                                        .text_color(p.text_tertiary)
+                                        .child("(空响应体)")
+                                        .into_any_element()
+                                })
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        let status_bar = div()
+            .h(px(30.0))
+            .px_3p5()
+            .bg(p.status_bar_bg)
+            .border_t_1()
+            .border_color(p.divider)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if self.toast_text.is_some() {
+                        p.green_text
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(self.toast_text.clone().unwrap_or_else(|| {
+                        "点击任意 cURL 卡片展开/隐藏响应结果 · 右侧按钮一键复制完整单行 cURL".into()
+                    })),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(p.text_tertiary)
+                    .child(format!(
+                        "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
+                        format_byte_size(total_body_bytes as u64)
+                    )),
+            );
+
+        div()
+            .id("network-window-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.window_backdrop())
+            .text_color(p.text_primary)
+            .text_sm()
+            .child(header_bar)
+            .children(fallback_banner)
+            .child(filter_bar)
+            .child(list_content)
+            .child(status_bar)
+    }
+}

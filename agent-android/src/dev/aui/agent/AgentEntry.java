@@ -4,12 +4,14 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -29,6 +31,7 @@ public final class AgentEntry {
             Log.i(TAG, "Agent already running, reusing existing server");
             return;
         }
+        NetworkCaptureManager.ensureInstalledAsync();
         Thread serverThread = new Thread(() -> runServer(socketName), "AuiAgentServer");
         serverThread.setDaemon(true);
         serverThread.start();
@@ -61,20 +64,25 @@ public final class AgentEntry {
         Object writeLock = new Object();
         AtomicBoolean clientOpen = new AtomicBoolean(true);
         AtomicReference<String> pendingPushReason = new AtomicReference<>(null);
+        LinkedBlockingDeque<String> pendingNetEvents = new LinkedBlockingDeque<>(1024);
         Object pushSignal = new Object();
         PageChangeObserver.Listener myListener = null;
+        NetworkCaptureManager.Listener myNetListener = null;
 
         try (LocalSocket sock = client;
              DataInputStream in = new DataInputStream(sock.getInputStream());
              OutputStream out = sock.getOutputStream()) {
 
-            // Dedicated daemon push thread so main-thread PageChangeObserver never blocks on socket I/O or writeLock
+            // Dedicated daemon push thread so main-thread PageChangeObserver and app network threads never block on socket I/O
             Thread pushThread = new Thread(() -> {
                 while (clientOpen.get()) {
                     String reason = pendingPushReason.getAndSet(null);
-                    if (reason == null) {
+                    String netPayload = pendingNetEvents.pollFirst();
+                    if (reason == null && netPayload == null) {
                         synchronized (pushSignal) {
-                            if (clientOpen.get() && pendingPushReason.get() == null) {
+                            if (clientOpen.get()
+                                    && pendingPushReason.get() == null
+                                    && pendingNetEvents.isEmpty()) {
                                 try {
                                     pushSignal.wait(1000);
                                 } catch (InterruptedException ignored) {}
@@ -83,10 +91,15 @@ public final class AgentEntry {
                         continue;
                     }
                     try {
-                        JSONObject ev = new JSONObject();
-                        ev.put("msg", "PageChanged");
-                        ev.put("reason", reason);
-                        FrameIo.writeJson(out, writeLock, ev.toString());
+                        if (reason != null) {
+                            JSONObject ev = new JSONObject();
+                            ev.put("msg", "PageChanged");
+                            ev.put("reason", reason);
+                            FrameIo.writeJson(out, writeLock, ev.toString());
+                        }
+                        if (netPayload != null) {
+                            FrameIo.writeJson(out, writeLock, netPayload);
+                        }
                     } catch (Throwable ignored) {
                         break;
                     }
@@ -102,6 +115,21 @@ public final class AgentEntry {
                     pushSignal.notifyAll();
                 }
             };
+            myNetListener = recordJson -> {
+                if (!clientOpen.get()) return;
+                try {
+                    JSONObject ev = new JSONObject();
+                    ev.put("msg", "NetworkEvent");
+                    ev.put("record", recordJson);
+                    String payload = ev.toString();
+                    while (!pendingNetEvents.offerLast(payload)) {
+                        pendingNetEvents.pollFirst();
+                    }
+                    synchronized (pushSignal) {
+                        pushSignal.notifyAll();
+                    }
+                } catch (Throwable ignored) {}
+            };
             boolean listenerRegistered = false;
 
             while (true) {
@@ -111,10 +139,11 @@ public final class AgentEntry {
 
                 String body = new String(frame.payload, StandardCharsets.UTF_8);
                 dispatchRequest(body, out, writeLock);
-                // Register observer only after replying to the initial handshake frame so PageChanged never races Pong
+                // Register observers only after replying to the initial handshake frame so push events never race Pong
                 if (!listenerRegistered) {
                     listenerRegistered = true;
                     OBSERVER.setListener(myListener);
+                    NetworkCaptureManager.setListener(myNetListener);
                 }
             }
         } catch (IOException ignored) {
@@ -128,6 +157,9 @@ public final class AgentEntry {
             }
             if (myListener != null) {
                 OBSERVER.clearListener(myListener);
+            }
+            if (myNetListener != null) {
+                NetworkCaptureManager.clearListener(myNetListener);
             }
         }
     }
@@ -144,6 +176,7 @@ public final class AgentEntry {
                     break;
                 }
                 case "GetSnapshot": {
+                    NetworkCaptureManager.rescanOkHttpDebouncedAsync();
                     boolean includeShot = req.optBoolean("include_screenshot", true);
                     Object[] result = NodeRegistry.runOnMainThread(() -> {
                         WindowCollector.WindowContext ctx = WindowCollector.captureWindowContext();
@@ -221,6 +254,35 @@ public final class AgentEntry {
                 case "SetAutoSync": {
                     boolean enabled = req.optBoolean("enabled", true);
                     OBSERVER.setAutoSyncEnabled(enabled);
+                    JSONObject ok = new JSONObject();
+                    ok.put("msg", "ResetDone");
+                    ok.put("ok", true);
+                    ok.put("restored_count", 0);
+                    FrameIo.writeJson(out, writeLock, ok.toString());
+                    break;
+                }
+                case "SetNetworkCapture": {
+                    boolean enabled = req.optBoolean("enabled", true);
+                    NetworkCaptureManager.setCapturing(enabled);
+                    JSONObject ok = new JSONObject();
+                    ok.put("msg", "ResetDone");
+                    ok.put("ok", true);
+                    ok.put("restored_count", 0);
+                    FrameIo.writeJson(out, writeLock, ok.toString());
+                    break;
+                }
+                case "GetNetworkHistory": {
+                    NetworkCaptureManager.rescanOkHttpDebouncedAsync();
+                    JSONArray records = NetworkCaptureManager.snapshotHistoryJson();
+                    JSONObject resp = new JSONObject();
+                    resp.put("msg", "NetworkHistory");
+                    resp.put("records", records);
+                    resp.put("capturing", NetworkCaptureManager.isCapturing());
+                    FrameIo.writeJson(out, writeLock, resp.toString());
+                    break;
+                }
+                case "ClearNetworkHistory": {
+                    NetworkCaptureManager.clearHistory();
                     JSONObject ok = new JSONObject();
                     ok.put("msg", "ResetDone");
                     ok.put("ok", true);
