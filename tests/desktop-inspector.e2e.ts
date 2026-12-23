@@ -346,9 +346,13 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     screen,
     truth,
   }) => {
-    // Arrange: use `inc-width` which is always above the fold inside the 860px workspace viewport
+    // Arrange: select a non-window-root child if a PopupDecorView/DecorView is auto-selected
     await connectWorkspace(app, desktop, screen, truth);
     const dirtyIndicator = screen.getByTestId('status-dirty-indicator');
+    const selectedClass = (await screen.getByTestId('copy-node-class').textContent()) ?? '';
+    if (selectedClass.includes('DecorView')) {
+      await desktop.keyboard.press('ArrowDown');
+    }
     const incWidth = screen.getByTestId('inc-width');
     await expect(dirtyIndicator).not.toContainText('存在内存热修改');
     await expect(incWidth).toBeVisible({ timeout: 10_000 });
@@ -412,16 +416,17 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     const ideBtn = screen.getByTestId('btn-ide');
     const sourceBtn = screen.getByTestId('btn-workspace-source-root');
     const targetBtn = screen.getByTestId('workspace-target-label');
-    const modeBadge = screen.getByTestId('workspace-mode-badge');
+    const statusBar = screen.getByTestId('status-bar-text');
     const idePopover = screen.getByTestId('popover-ide-menu');
     const sourcePopover = screen.getByTestId('popover-source-menu');
     const procPopover = screen.getByTestId('popover-process-switcher');
 
-    const modeBadgeBox = await modeBadge.boundingBox();
-    expect(modeBadgeBox).not.toBeNull();
+    // Use bottom status bar as outside-click target (far from macOS titlebar/menu bar and all top popovers)
+    const statusBarBox = await statusBar.boundingBox();
+    expect(statusBarBox).not.toBeNull();
     const outsidePoint = {
-      x: Math.round(modeBadgeBox!.x + modeBadgeBox!.width * 0.5),
-      y: Math.round(modeBadgeBox!.y + modeBadgeBox!.height * 0.5),
+      x: Math.round(statusBarBox!.x + statusBarBox!.width * 0.5),
+      y: Math.round(statusBarBox!.y + statusBarBox!.height * 0.5),
     };
 
     // Act & Assert 1: Open IDE menu, verify placement below trigger and click-through occlusion over row 2
@@ -499,5 +504,62 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     await expect(wsThemeBtn).toContainText(toggledLabel);
     await wsThemeBtn.tap();
     await expect(wsThemeBtn).toContainText(initialLabel.includes('浅色') ? '浅色' : '深色');
+  });
+
+  test('stays fast and leak-free across repeated real-app refreshes and tree filtering', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    const readPssKb = (): number => {
+      const out = runAdb(['-s', truth.serial, 'shell', 'dumpsys', 'meminfo', truth.pkg]);
+      const match = out.match(/TOTAL\s+(\d+)/);
+      return match ? Number.parseInt(match[1]!, 10) : 0;
+    };
+
+    // Arrange
+    const pssBefore = readPssKb();
+    await openReadyLauncher(app, desktop, screen, truth);
+    const tConnect0 = Date.now();
+    await screen.getByTestId('launcher-start-btn').tap();
+    await expect(screen.getByTestId('workspace-mode-badge')).toContainText('探针已挂载', {
+      timeout: 20_000,
+    });
+    await expect(screen.getByTestId('phone-screen-stage')).toBeVisible({ timeout: 10_000 });
+    const connectMs = Date.now() - tConnect0;
+
+    // Act 1: 5 consecutive manual refreshes measuring end-to-end desktop roundtrip latency
+    const refreshBtn = screen.getByTestId('btn-refresh-snap');
+    const statusBar = screen.getByTestId('status-bar-text');
+    const refreshTimesMs: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const t0 = Date.now();
+      await refreshBtn.tap();
+      await expect(refreshBtn).not.toContainText('刷新中', { timeout: 10_000 });
+      await expect(statusBar).toContainText('个窗口快照', { timeout: 10_000 });
+      refreshTimesMs.push(Date.now() - t0);
+    }
+    refreshTimesMs.sort((a, b) => a - b);
+    const medianRefreshMs = refreshTimesMs[Math.floor(refreshTimesMs.length / 2)]!;
+
+    // Act 2: Live tree search on the full real-app hierarchy
+    const searchBox = screen.getByRole('textbox', '搜索 ID / 类名 / 文案 (⌘F)');
+    const tFilter0 = Date.now();
+    await searchBox.fill('TextView');
+    await expect(screen.getByTestId('tree-match-count')).toContainText('项', { timeout: 10_000 });
+    const filterMs = Date.now() - tFilter0;
+    await desktop.keyboard.press('Escape');
+    await expect(screen.getByTestId('tree-match-count')).toBeHidden();
+
+    // Assert: latency bounds, live target PID, and no runaway target memory growth
+    const pssAfter = readPssKb();
+    console.log(
+      `[Perf E2E] connect=${connectMs}ms, 5x refresh=[${refreshTimesMs.join(',')}]ms (median=${medianRefreshMs}ms), filter=${filterMs}ms, target PSS=${pssBefore}KB -> ${pssAfter}KB`,
+    );
+    expect(connectMs).toBeLessThan(8_000);
+    expect(medianRefreshMs).toBeLessThan(2_500);
+    expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
+    expect(pssAfter - pssBefore).toBeLessThan(80_000);
   });
 });

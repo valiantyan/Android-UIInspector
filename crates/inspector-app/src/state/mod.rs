@@ -155,6 +155,7 @@ pub struct InspectorApp {
 
     pub snapshot: Option<Snapshot>,
     pub snapshot_index: Option<SnapshotIndex>,
+    pub cached_visible_rects: Arc<Vec<inspector_protocol::Rect>>,
     pub snapshot_gen: u64,
     pub collapsed_gen: u64,
     pub(crate) prop_cache: HashMap<u64, Vec<PropertyItem>>,
@@ -579,6 +580,7 @@ impl InspectorApp {
             network_window: None,
             snapshot: None,
             snapshot_index: None,
+            cached_visible_rects: Arc::new(Vec::new()),
             snapshot_gen: 0,
             collapsed_gen: 0,
             prop_cache: HashMap::new(),

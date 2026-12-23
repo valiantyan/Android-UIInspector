@@ -63,31 +63,45 @@ struct FlatRow<'a> {
     is_direct_match: bool,
 }
 
-fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
-    let query = app.tree_filter_text.trim().to_ascii_lowercase();
-    let selected_wrapper_id = if app.compact_system_tree {
-        app.selected_node_id.filter(|&sel| {
-            app.snapshot.as_ref().is_some_and(|snap| {
-                snap.windows.iter().any(|win| {
-                    find_android_content(&win.root).is_some_and(|content| {
-                        content.find_node(sel).is_none() && win.root.find_node(sel).is_some()
-                    })
-                })
+fn compute_selected_wrapper_id(app: &InspectorApp) -> Option<u64> {
+    if !app.compact_system_tree {
+        return None;
+    }
+    let sel = app.selected_node_id?;
+    let snap = app.snapshot.as_ref()?;
+    if let Some(idx) = &app.snapshot_index {
+        let win_idx = idx.window_idx(sel)?;
+        let content_id = idx.android_content_id(win_idx)?;
+        if !idx.is_descendant_of(content_id, sel) {
+            return Some(sel);
+        }
+        return None;
+    }
+    snap.windows
+        .iter()
+        .any(|win| {
+            find_android_content(&win.root).is_some_and(|content| {
+                content.find_node(sel).is_none() && win.root.find_node(sel).is_some()
             })
         })
-    } else {
-        None
-    };
+        .then_some(sel)
+}
 
-    let next_key = TreeCacheKey {
+fn current_tree_cache_key(app: &InspectorApp, query: String) -> TreeCacheKey {
+    TreeCacheKey {
         snapshot_gen: app.snapshot_gen,
         collapsed_gen: app.collapsed_gen,
-        query: query.clone(),
+        query,
         compact_system: app.compact_system_tree,
         hide_invisible: app.hide_invisible_nodes,
         quick_filter: app.tree_quick_filter,
-        selected_wrapper_id,
-    };
+        selected_wrapper_id: compute_selected_wrapper_id(app),
+    }
+}
+
+fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
+    let query = app.tree_filter_text.trim().to_ascii_lowercase();
+    let next_key = current_tree_cache_key(app, query.clone());
 
     if app.cached_tree.key.as_ref() == Some(&next_key) {
         return (app.cached_tree.rows.clone(), app.cached_tree.match_count);
@@ -159,6 +173,22 @@ pub fn matching_node_ids(app: &InspectorApp) -> Vec<u64> {
     if query.is_empty() && app.tree_quick_filter == TreeQuickFilter::All {
         return Vec::new();
     }
+    let key = current_tree_cache_key(app, query.clone());
+    if app.cached_tree.key.as_ref() == Some(&key) {
+        return app
+            .cached_tree
+            .rows
+            .iter()
+            .filter_map(|item| match item {
+                TreeRowItem::Node {
+                    node_id,
+                    is_direct_match: true,
+                    ..
+                } => Some(*node_id),
+                _ => None,
+            })
+            .collect();
+    }
     let mut ids = Vec::new();
     let Some(snap) = &app.snapshot else {
         return ids;
@@ -186,6 +216,18 @@ pub fn matching_node_ids(app: &InspectorApp) -> Vec<u64> {
 /// Returns all currently visible tree node IDs in display order (used by keyboard navigation & canvas sync).
 pub fn visible_node_ids(app: &InspectorApp) -> Vec<u64> {
     let query = app.tree_filter_text.trim().to_ascii_lowercase();
+    let key = current_tree_cache_key(app, query.clone());
+    if app.cached_tree.key.as_ref() == Some(&key) {
+        return app
+            .cached_tree
+            .rows
+            .iter()
+            .filter_map(|item| match item {
+                TreeRowItem::Node { node_id, .. } => Some(*node_id),
+                _ => None,
+            })
+            .collect();
+    }
     let mut ids = Vec::new();
     let Some(snap) = &app.snapshot else {
         return ids;
@@ -1053,35 +1095,19 @@ fn node_matches(node: &UiNode, q: &str) -> bool {
 }
 
 fn node_matches_token(node: &UiNode, q: &str) -> bool {
-    node.simple_name.to_ascii_lowercase().contains(q)
-        || node.class_name.to_ascii_lowercase().contains(q)
+    use inspector_protocol::contains_ignore_ascii_case as ci;
+    ci(&node.simple_name, q)
+        || ci(&node.class_name, q)
+        || node.res_id_name.as_deref().is_some_and(|s| ci(s, q))
+        || node.source_layout_res.as_deref().is_some_and(|s| ci(s, q))
+        || node.fragment_name.as_deref().is_some_and(|s| ci(s, q))
+        || node.text_preview.as_deref().is_some_and(|s| ci(s, q))
+        || node.content_desc.as_deref().is_some_and(|s| ci(s, q))
+        || node.compose_source.as_deref().is_some_and(|s| ci(s, q))
         || node
-            .res_id_name
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node
-            .source_layout_res
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node
-            .fragment_name
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node
-            .text_preview
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node
-            .content_desc
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node
-            .compose_source
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || node.properties.iter().any(|p| {
-            p.key == "content_desc" && p.value.display_text().to_ascii_lowercase().contains(q)
-        })
+            .properties
+            .iter()
+            .any(|p| p.key == "content_desc" && ci(&p.value.display_text(), q))
 }
 
 #[cfg(test)]

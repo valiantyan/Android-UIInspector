@@ -2,6 +2,33 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.0.0
+
+### 真实大型应用全链路性能优化（#57）
+基于 `emulator-5554`（API 36）真实大型生产应用 `com.vanso.music.wsdebug`（541–634 节点、2 窗口 [`MainActivity` + `PopupWindow`]、10 个 `OkHttpClient`）与真实 4,031 文件仓库 `vansound-5-7` 的 ART 采样分析与优化：
+
+- **直写 UTF-8 `FastJsonWriter` + `Deflater` 复用（消除 ~84% 主线程 JNI 开销）**：
+  - 移除 `WindowCollector` 中基于未缓冲 `OutputStreamWriter` + `android.util.JsonWriter` 的 ~45,000 次/帧 `NativeConverter.encode` JNI 调用，新增 `FastJsonWriter` 直写 UTF-8 字节流；
+  - `FrameIo` 复用线程局部 `Deflater` 并限制大压缩缓冲区留存上限（4 MB）。
+- **O(1) 坐标传播、可见性剪枝与元数据缓存**：
+  - `ViewInspector` 新增有界 `ClassMeta` 缓存（消除逐节点 `getSimpleNameNative` 与前缀扫描）并缓存 `getSourceLayoutResName` 未命中；
+  - `WindowCollector` 在无变换子树采用 O(1) 自顶向下坐标累加，对不可见父容器子树跳过 `isShown()` / `getGlobalVisibleRect()`，仅对大面积可见叶节点检测 `transparent_bg`，并移除废弃的 `org.json` DOM 构建代码。
+- **异步流水线 `PixelCopy` 与多窗口零拷贝合成**：
+  - `ScreenCapturer` 在主线程序列化视图树之前先启动全屏主窗口非阻塞 `PixelCopy`，与树遍历并行执行；多窗口（`Dialog`/`PopupWindow`）直接复用主窗口位图作为 `composite`，消除额外 6.6 MB 位图分配与整屏 CPU 拷贝。
+- **网络 Hook 反射缓存与流式历史响应**：
+  - `OkHttpHook` 缓存全部反射 `Method` 与 `okio.Buffer` 元数据，仅在存在活跃监听者时构建 delta JSON；
+  - `NetworkCaptureManager` 预编码存储 UTF-8 字节并在 `GetNetworkHistory` 中直写流式帧，消除 3× Dalvik 堆峰值。
+- **协议索引与桌面渲染热路径优化**：
+  - `inspector-protocol` 新增 `SnapshotIndex::android_content_id` / `is_descendant_of` 与零分配 `contains_ignore_ascii_case`；
+  - `SnapshotIndex` 与有界 240 边框矩形列表移至后台线程单次构建，`screen_canvas.rs` 改用单个 GPUI `canvas()` + `paint_quad(outline(...))` 绘制全部边框；
+  - `hierarchy_tree.rs` 与 `network_window.rs` 复用缓存行索引与预分词零分配 ASCII 搜索。
+
+### 实机性能对比与 E2E 验证（`com.vanso.music.wsdebug`）
+- **20× `GetSnapshot`（无截图）**：v2.0.0 **p50 = 127.2 ms** → v3.0.0 **p50 = 6.8 ms / p95 = 10.2 ms**（**18.7× 更快**；较 v1.3.1 的 1,453.6 ms 提升 **213.8×**）；
+- **20× `GetSnapshot`（含 PixelCopy + JPEG）**：v2.0.0 **p50 = 136.3 ms / p95 = 154.0 ms** → v3.0.0 **p50 = 33.6 ms / p95 = 50.0 ms**；
+- **`GetNetworkHistory`**：**7.1 ms → 3.2 ms**；**`GetNodeProperties`**：**2.0 ms**；**`SourceIndex::build`（4,031 文件）**：**22.4 ms**；
+- **全量门禁与 E2E（`retries: 0`）**：`./scripts/build-agent.sh` 与 `./scripts/check.sh`（39/39 单元测试）通过；`examples/e2e.rs`（含性能 SLO 断言）通过；`tests/desktop-inspector.e2e.ts`（12/12，含新增真实应用性能与内存回归用例）与 `tests/network-curl-window.e2e.ts`（2/2）合计 **14/14 全部通过**（`27.12 s`）。
+
 ## v2.0.0
 
 ### 架构升级与全链路性能优化（#55）

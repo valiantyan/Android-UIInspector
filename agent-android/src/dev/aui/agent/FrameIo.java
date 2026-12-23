@@ -25,7 +25,10 @@ public final class FrameIo {
         }
     }
 
+    private static final int MAX_RETAINED_COMPRESS_BUF = 4 * 1024 * 1024;
     private static final ThreadLocal<byte[]> COMPRESS_BUF = new ThreadLocal<>();
+    private static final ThreadLocal<Deflater> DEFLATER = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> lastCompressedLen = new ThreadLocal<>();
 
     private FrameIo() {}
 
@@ -87,36 +90,40 @@ public final class FrameIo {
         writeFrameLocked(out, FRAME_JSON, utf8, len);
     }
 
-    private static final ThreadLocal<Integer> lastCompressedLen = new ThreadLocal<>();
-
     private static byte[] tryCompressFast(byte[] input, int inputLen) {
         try {
             byte[] buf = COMPRESS_BUF.get();
             if (buf == null || buf.length < inputLen) {
                 buf = new byte[Math.max(inputLen, 8192)];
-                COMPRESS_BUF.set(buf);
-            }
-            Deflater deflater = new Deflater(Deflater.BEST_SPEED);
-            try {
-                deflater.setInput(input, 0, inputLen);
-                deflater.finish();
-                int total = 0;
-                while (!deflater.finished()) {
-                    if (total >= buf.length) {
-                        // Compressed output would not be smaller than raw input
-                        return null;
-                    }
-                    int n = deflater.deflate(buf, total, buf.length - total);
-                    if (n <= 0) {
-                        break;
-                    }
-                    total += n;
+                if (buf.length <= MAX_RETAINED_COMPRESS_BUF) {
+                    COMPRESS_BUF.set(buf);
+                } else {
+                    COMPRESS_BUF.remove();
                 }
-                lastCompressedLen.set(total);
-                return buf;
-            } finally {
-                deflater.end();
             }
+            Deflater deflater = DEFLATER.get();
+            if (deflater == null) {
+                deflater = new Deflater(Deflater.BEST_SPEED);
+                DEFLATER.set(deflater);
+            } else {
+                deflater.reset();
+            }
+            deflater.setInput(input, 0, inputLen);
+            deflater.finish();
+            int total = 0;
+            while (!deflater.finished()) {
+                if (total >= buf.length) {
+                    // Compressed output would not be smaller than raw input
+                    return null;
+                }
+                int n = deflater.deflate(buf, total, buf.length - total);
+                if (n <= 0) {
+                    break;
+                }
+                total += n;
+            }
+            lastCompressedLen.set(total);
+            return buf;
         } catch (Throwable ignored) {
             return null;
         }

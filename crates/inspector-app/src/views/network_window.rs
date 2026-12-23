@@ -14,7 +14,7 @@ use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{CurlDisplayLine, NetworkRecord, NetworkState, format_byte_size};
 use serde_json::Value as JsonValue;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -592,11 +592,11 @@ impl NetworkWindowView {
 /// While pinned, keeps the frozen snapshot order untouched (zero list shift) while refreshing any
 /// in-flight record whose response completed after pinning.
 fn resolve_source_records(
-    live: &VecDeque<Arc<NetworkRecord>>,
+    live: &[Arc<NetworkRecord>],
     frozen: Option<&[Arc<NetworkRecord>]>,
 ) -> (Vec<Arc<NetworkRecord>>, usize) {
     let Some(frozen_slice) = frozen else {
-        return (live.iter().cloned().collect(), 0);
+        return (live.to_vec(), 0);
     };
     let live_by_id: HashMap<u64, &Arc<NetworkRecord>> =
         live.iter().map(|r| (r.request_id, r)).collect();
@@ -1093,17 +1093,23 @@ fn format_json_string_display(literal: &str) -> String {
 }
 
 /// Case-insensitive fuzzy search strictly against the request URL (supports space-separated tokens).
+#[cfg(test)]
 fn matches_network_url(rec: &NetworkRecord, query: &str) -> bool {
     let tokens: Vec<String> = query
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(str::to_ascii_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
-    if tokens.is_empty() {
+    matches_network_url_tokens(rec, &tokens)
+}
+
+fn matches_network_url_tokens(rec: &NetworkRecord, tokens_lower: &[String]) -> bool {
+    if tokens_lower.is_empty() {
         return true;
     }
-    let url_l = rec.url.to_lowercase();
-    tokens.iter().all(|tok| url_l.contains(tok))
+    tokens_lower
+        .iter()
+        .all(|tok| inspector_protocol::contains_ignore_ascii_case(&rec.url, tok))
 }
 
 fn render_curl_syntax_block(
@@ -1461,8 +1467,7 @@ impl Render for NetworkWindowView {
                         .map(|s| format!("{} (PID {})", s.package_name, s.pid))
                 })
                 .unwrap_or_else(|| "未连接进程".into());
-            let live_records: VecDeque<Arc<NetworkRecord>> =
-                app_ref.network_records_snapshot().into_iter().collect();
+            let live_records: Vec<Arc<NetworkRecord>> = app_ref.network_records_snapshot();
             (
                 p,
                 is_read_only,
@@ -1492,13 +1497,18 @@ impl Render for NetworkWindowView {
 
         // Keep chronological order so surrounding context stays visible by default,
         // highlighting every URL-matched card and allowing instant jump via ListState.
+        let query_tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
         let mut display_rows: Vec<DisplayRow> = Vec::with_capacity(source_records.len());
         let mut match_row_indices: Vec<usize> = Vec::new();
         for rec in source_records {
             if !method_filter.matches(&rec.method) {
                 continue;
             }
-            let matched = search_active && matches_network_url(&rec, &query);
+            let matched = search_active && matches_network_url_tokens(&rec, &query_tokens);
             if search_active && only_matches && !matched {
                 continue;
             }
@@ -3396,7 +3406,8 @@ mod tests {
 
     #[test]
     fn pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place() {
-        let mut live: VecDeque<Arc<NetworkRecord>> = VecDeque::new();
+        let mut live: std::collections::VecDeque<Arc<NetworkRecord>> =
+            std::collections::VecDeque::new();
         let mut r2 = sample_rec_with_id(2, "https://api.example.com/v2");
         r2.state = NetworkState::Pending;
         r2.status_code = None;
@@ -3425,7 +3436,8 @@ mod tests {
             *rec2 = Arc::new(updated);
         }
 
-        let (resolved, hidden_new) = resolve_source_records(&live, Some(&frozen));
+        let live_slice: Vec<Arc<NetworkRecord>> = live.iter().cloned().collect();
+        let (resolved, hidden_new) = resolve_source_records(&live_slice, Some(&frozen));
         assert_eq!(hidden_new, 2);
         // Order and length stay identical to snapshot (zero scroll shift)
         assert_eq!(

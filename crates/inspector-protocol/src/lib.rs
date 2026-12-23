@@ -328,22 +328,65 @@ struct NodeIndexEntry {
     child_path: Vec<usize>,
 }
 
+/// Zero-allocation case-insensitive ASCII substring search (assumes `needle_lower` is ASCII lowercase).
+pub fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            for j in 1..nb.len() {
+                if hb[i + j].to_ascii_lowercase() != nb[j] {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Precomputed per-snapshot index turning repeated O(N) tree walks into O(1) metadata lookups
 /// and O(depth) direct node access.
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotIndex {
     entries: HashMap<u64, NodeIndexEntry>,
+    android_content_ids: Vec<Option<u64>>,
 }
 
 impl SnapshotIndex {
     pub fn build(snap: &Snapshot) -> Self {
         let mut entries = HashMap::new();
+        let mut android_content_ids = vec![None; snap.windows.len()];
         let mut path = Vec::new();
         for (window_idx, win) in snap.windows.iter().enumerate() {
             path.clear();
-            Self::index_node(&win.root, window_idx, None, &mut path, &mut entries);
+            Self::index_node(
+                &win.root,
+                window_idx,
+                None,
+                &mut path,
+                &mut entries,
+                &mut android_content_ids[window_idx],
+            );
         }
-        Self { entries }
+        Self {
+            entries,
+            android_content_ids,
+        }
     }
 
     fn index_node(
@@ -352,7 +395,11 @@ impl SnapshotIndex {
         parent_id: Option<u64>,
         path: &mut Vec<usize>,
         entries: &mut HashMap<u64, NodeIndexEntry>,
+        content_id_slot: &mut Option<u64>,
     ) {
+        if content_id_slot.is_none() && node.res_id_name.as_deref() == Some("android:content") {
+            *content_id_slot = Some(node.node_id);
+        }
         entries.insert(
             node.node_id,
             NodeIndexEntry {
@@ -364,9 +411,32 @@ impl SnapshotIndex {
         );
         for (i, child) in node.children.iter().enumerate() {
             path.push(i);
-            Self::index_node(child, window_idx, Some(node.node_id), path, entries);
+            Self::index_node(
+                child,
+                window_idx,
+                Some(node.node_id),
+                path,
+                entries,
+                content_id_slot,
+            );
             path.pop();
         }
+    }
+
+    pub fn android_content_id(&self, window_idx: usize) -> Option<u64> {
+        self.android_content_ids.get(window_idx).copied().flatten()
+    }
+
+    /// Returns true if `node_id` equals `ancestor_id` or lies inside `ancestor_id`'s subtree (O(depth)).
+    pub fn is_descendant_of(&self, ancestor_id: u64, node_id: u64) -> bool {
+        let mut cur = Some(node_id);
+        while let Some(id) = cur {
+            if id == ancestor_id {
+                return true;
+            }
+            cur = self.entries.get(&id).and_then(|e| e.parent_id);
+        }
+        false
     }
 
     pub fn get_node<'a>(&self, snap: &'a Snapshot, id: u64) -> Option<&'a UiNode> {
@@ -1030,5 +1100,43 @@ mod tests {
             }],
         ));
         assert_eq!(idx.get_node(&skel_snap, 777).unwrap().properties.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_index_tracks_android_content_and_ascii_case_insensitive_search() {
+        let leaf = sample_node(3, Rect::default(), vec![]);
+        let mut content = sample_node(2, Rect::default(), vec![leaf]);
+        content.res_id_name = Some("android:content".into());
+        let root = sample_node(1, Rect::default(), vec![content]);
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            dirty_node_ids: vec![],
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "MainActivity".into(),
+                bounds: Rect::default(),
+                root,
+            }],
+        };
+        let idx = SnapshotIndex::build(&snap);
+        assert_eq!(idx.android_content_id(0), Some(2));
+        assert!(idx.is_descendant_of(2, 2));
+        assert!(idx.is_descendant_of(2, 3));
+        assert!(!idx.is_descendant_of(2, 1));
+
+        assert!(contains_ignore_ascii_case("MaterialTextView", "textview"));
+        assert!(contains_ignore_ascii_case(
+            "https://API.Example.com/V1/Item",
+            "api.example"
+        ));
+        assert!(!contains_ignore_ascii_case("TextView", "imageview"));
+        assert!(contains_ignore_ascii_case("abc", ""));
+        assert!(!contains_ignore_ascii_case("ab", "abc"));
     }
 }

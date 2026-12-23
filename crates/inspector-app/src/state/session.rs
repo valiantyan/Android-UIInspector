@@ -8,14 +8,41 @@ use inspector_adb::{
 use inspector_protocol::{Snapshot, SnapshotIndex, UiNode, WindowKind};
 use std::sync::Arc;
 
-/// Fetches a lightweight skeleton snapshot (+ screenshot) and guarantees properties are loaded for
-/// either `preferred_node_id` (if still present) or the default selected node in the same task.
+pub(super) struct PreparedSnapshot {
+    pub(super) snapshot: Snapshot,
+    pub(super) index: SnapshotIndex,
+    pub(super) visible_rects: Arc<Vec<inspector_protocol::Rect>>,
+    pub(super) image: Option<Arc<RenderImage>>,
+}
+
+const MAX_OVERLAY_BOUNDS_RECTS: usize = 240;
+
+fn collect_visible_rects_bounded(
+    node: &UiNode,
+    out: &mut Vec<inspector_protocol::Rect>,
+    depth: usize,
+) {
+    if !node.visible || depth > 24 || out.len() >= MAX_OVERLAY_BOUNDS_RECTS {
+        return;
+    }
+    if node.bounds.width() > 0 && node.bounds.height() > 0 {
+        out.push(node.bounds);
+    }
+    for c in &node.children {
+        collect_visible_rects_bounded(c, out, depth + 1);
+    }
+}
+
+/// Fetches a lightweight skeleton snapshot (+ screenshot), builds `SnapshotIndex` and bounded
+/// overlay rects once on the background thread, and guarantees properties are loaded for the
+/// selected node in the same task.
 pub(super) fn fetch_snapshot_with_selected_props(
     session: &InspectorSession,
     preferred_node_id: Option<u64>,
     svg_renderer: SvgRenderer,
-) -> std::io::Result<(Snapshot, Option<Arc<RenderImage>>)> {
+) -> std::io::Result<PreparedSnapshot> {
     let (mut snap, png) = session.fetch_snapshot_for(preferred_node_id)?;
+    let idx = SnapshotIndex::build(&snap);
     if !snap.read_only_mode {
         let top_win = snap
             .windows
@@ -24,19 +51,29 @@ pub(super) fn fetch_snapshot_with_selected_props(
             .find(|w| w.kind != WindowKind::Toast)
             .map(|w| w.root.node_id);
         let target_id = preferred_node_id
-            .filter(|&id| snap.find_node(id).is_some())
+            .filter(|&id| idx.get_node(&snap, id).is_some())
             .or_else(|| pick_default_selected_node(&snap, top_win));
         if let Some(tid) = target_id
-            && snap.find_node(tid).is_some_and(|n| n.properties.is_empty())
+            && idx
+                .get_node(&snap, tid)
+                .is_some_and(|n| n.properties.is_empty())
             && let Ok(props) = session.fetch_node_properties(tid)
             && !props.is_empty()
         {
-            let idx = SnapshotIndex::build(&snap);
             idx.merge_node_properties(&mut snap, tid, props);
         }
     }
-    let decoded = decode_screenshot_image(png, svg_renderer);
-    Ok((snap, decoded))
+    let mut visible_rects = Vec::with_capacity(MAX_OVERLAY_BOUNDS_RECTS);
+    for w in snap.windows.iter().rev() {
+        collect_visible_rects_bounded(&w.root, &mut visible_rects, 0);
+    }
+    let image = decode_screenshot_image(png, svg_renderer);
+    Ok(PreparedSnapshot {
+        snapshot: snap,
+        index: idx,
+        visible_rects: Arc::new(visible_rects),
+        image,
+    })
 }
 
 pub(super) fn decode_screenshot_image(
@@ -291,6 +328,7 @@ impl InspectorApp {
         self.event_rx = None;
         self.snapshot = None;
         self.snapshot_index = None;
+        self.cached_visible_rects = Arc::new(Vec::new());
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
         self.prop_cache.clear();
         self.prop_fetch_gen = self.prop_fetch_gen.wrapping_add(1);
@@ -548,8 +586,8 @@ impl InspectorApp {
                     )
                 })?;
             let (session, rx) = InspectorSession::connect_auto(&device, &proc)?;
-            let (snap, decoded) = fetch_snapshot_with_selected_props(&session, None, svg_renderer)?;
-            Ok::<_, std::io::Error>((proc, Arc::new(session), rx, snap, decoded))
+            let prepared = fetch_snapshot_with_selected_props(&session, None, svg_renderer)?;
+            Ok::<_, std::io::Error>((proc, Arc::new(session), rx, prepared))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -560,7 +598,7 @@ impl InspectorApp {
                 }
                 this.busy_op = BusyOp::Idle;
                 match res {
-                    Ok((proc, session, rx, snap, decoded)) => {
+                    Ok((proc, session, rx, prepared)) => {
                         let mode = session.mode().clone();
                         this.set_active_session(Some(session), cx);
                         this.install_session_event_rx(rx);
@@ -577,7 +615,7 @@ impl InspectorApp {
                             this.processes.push(proc);
                             this.selected_process_idx = Some(this.processes.len() - 1);
                         }
-                        this.apply_snapshot(snap, decoded, window, cx);
+                        this.apply_prepared_snapshot(prepared, window, cx);
                         this.status_text = match mode {
                             ConnectionMode::AgentAttached => "已重新附着探针 · 实时同步恢复".into(),
                             ConnectionMode::ReadOnlyFallback { reason } => reason,
@@ -663,16 +701,16 @@ impl InspectorApp {
                     Ok((session, rx, snap_res)) => {
                         let mode = session.mode().clone();
                         match snap_res {
-                            Ok((snap, decoded)) => {
+                            Ok(prepared) => {
                                 this.set_active_session(Some(session), cx);
                                 this.install_session_event_rx(rx);
                                 this.reset_network_state(cx);
                                 this.sync_network_history_from_session(cx);
                                 this.source_config.last_device_serial = Some(dev_serial);
                                 this.source_config.last_package_name =
-                                    Some(snap.package_name.clone());
+                                    Some(prepared.snapshot.package_name.clone());
                                 this.save_source_config(cx);
-                                this.apply_snapshot(snap, decoded, window, cx);
+                                this.apply_prepared_snapshot(prepared, window, cx);
                                 this.screen = AppScreen::Workspace;
                                 this.root_focus_handle.focus(window, cx);
                                 if let Some(root) = this.current_project_root() {
@@ -757,10 +795,10 @@ impl InspectorApp {
                 }
                 this.busy_op = BusyOp::Idle;
                 match res {
-                    Ok((snap, decoded)) => {
-                        let win_count = snap.windows.len();
-                        let missing_shot = decoded.is_none();
-                        this.apply_snapshot(snap, decoded, window, cx);
+                    Ok(prepared) => {
+                        let win_count = prepared.snapshot.windows.len();
+                        let missing_shot = prepared.image.is_none();
+                        this.apply_prepared_snapshot(prepared, window, cx);
                         this.status_text = if missing_shot {
                             format!(
                                 "已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）"
@@ -793,13 +831,18 @@ impl InspectorApp {
         .detach();
     }
 
-    pub(super) fn apply_snapshot(
+    pub(super) fn apply_prepared_snapshot(
         &mut self,
-        snap: Snapshot,
-        decoded_image: Option<Arc<RenderImage>>,
+        prepared: PreparedSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let PreparedSnapshot {
+            snapshot: snap,
+            index: idx,
+            visible_rects,
+            image: decoded_image,
+        } = prepared;
         let prev_top_win = self.snapshot.as_ref().and_then(|s| {
             s.windows
                 .iter()
@@ -820,7 +863,6 @@ impl InspectorApp {
             self.replace_screenshot_image(None, window, cx);
         }
 
-        let idx = SnapshotIndex::build(&snap);
         let top_window_changed = prev_top_win.is_some() && next_top_win != prev_top_win;
         let still_exists = self
             .selected_node_id
@@ -854,6 +896,7 @@ impl InspectorApp {
         }
         self.snapshot = Some(snap);
         self.snapshot_index = Some(idx);
+        self.cached_visible_rects = visible_rects;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
         self.rebuild_property_editors(window, cx);
         if let Some(sel) = self.selected_node_id {
