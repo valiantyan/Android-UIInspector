@@ -3,8 +3,8 @@ use crate::views::action_btn;
 use crate::views::theme::{GlassBtnKind, GlassPalette, macos_traffic_light_gutter};
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, WindowControlArea, div, px,
+    ParentElement, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowControlArea, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -52,6 +52,7 @@ pub struct NetworkWindowView {
     method_filter: MethodFilter,
     expanded_ids: HashSet<u64>,
     expanded_header_ids: HashSet<u64>,
+    list_scroll_handle: ScrollHandle,
     toast_text: Option<String>,
 }
 
@@ -77,6 +78,7 @@ impl NetworkWindowView {
             method_filter: MethodFilter::All,
             expanded_ids: HashSet::new(),
             expanded_header_ids: HashSet::new(),
+            list_scroll_handle: ScrollHandle::new(),
             toast_text: None,
         }
     }
@@ -269,6 +271,7 @@ impl Render for NetworkWindowView {
         let app_for_clear = self.app.clone();
 
         let header_bar = div()
+            .flex_shrink_0()
             .w_full()
             .min_h(px(44.0))
             .pl(px(macos_traffic_light_gutter()))
@@ -366,6 +369,7 @@ impl Render for NetworkWindowView {
             );
 
         let filter_bar = div()
+            .flex_shrink_0()
             .w_full()
             .px_3p5()
             .py_2()
@@ -440,6 +444,7 @@ impl Render for NetworkWindowView {
 
         let fallback_banner = is_read_only.then(|| {
             div()
+                .flex_shrink_0()
                 .w_full()
                 .px_4()
                 .py_2p5()
@@ -486,8 +491,10 @@ impl Render for NetworkWindowView {
         } else {
             div()
                 .id("network-request-scroll-list")
+                .track_scroll(&self.list_scroll_handle)
                 .flex_1()
-                .min_h_0()
+                .min_h(px(0.0))
+                .w_full()
                 .overflow_y_scroll()
                 .p_3()
                 .flex()
@@ -514,7 +521,10 @@ impl Render for NetworkWindowView {
 
                     div()
                         .id(SharedString::from(format!("net-card-{req_id}")))
+                        .flex_shrink_0()
                         .w_full()
+                        .flex()
+                        .flex_col()
                         .rounded(px(12.0))
                         .bg(p.surface_bg())
                         .border_1()
@@ -534,6 +544,8 @@ impl Render for NetworkWindowView {
                                     "net-curl-trigger-{req_id}"
                                 )))
                                 .aria_expanded(is_open)
+                                .flex_shrink_0()
+                                .w_full()
                                 .p_3()
                                 .flex()
                                 .flex_col()
@@ -671,9 +683,11 @@ impl Render for NetworkWindowView {
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    div()
+                                .child({
+                                    let curl_box = div()
+                                        .flex_shrink_0()
                                         .w_full()
+                                        .min_w_0()
                                         .px_2p5()
                                         .py_2()
                                         .rounded(px(8.0))
@@ -681,10 +695,13 @@ impl Render for NetworkWindowView {
                                         .border_1()
                                         .border_color(p.border_hairline)
                                         .text_xs()
-                                        .text_color(p.text_primary)
-                                        .truncate()
-                                        .child(curl),
-                                ),
+                                        .text_color(p.text_primary);
+                                    if is_open {
+                                        curl_box.child(curl)
+                                    } else {
+                                        curl_box.truncate().child(curl)
+                                    }
+                                }),
                         )
                         .children(is_open.then(|| {
                             let headers_text: String = rec
@@ -695,6 +712,7 @@ impl Render for NetworkWindowView {
                                 .join("\n");
 
                             div()
+                                .flex_shrink_0()
                                 .w_full()
                                 .px_3()
                                 .pb_3()
@@ -821,6 +839,7 @@ impl Render for NetworkWindowView {
                                     let chunks = split_display_chunks(&pretty);
                                     div()
                                         .id(SharedString::from(format!("net-resp-body-{req_id}")))
+                                        .flex_shrink_0()
                                         .w_full()
                                         .max_h(px(460.0))
                                         .overflow_y_scroll()
@@ -833,9 +852,9 @@ impl Render for NetworkWindowView {
                                         .flex_col()
                                         .gap_1()
                                         .text_color(p.text_primary)
-                                        .children(
-                                            chunks.into_iter().map(|chunk| div().child(chunk)),
-                                        )
+                                        .children(chunks.into_iter().map(|chunk| {
+                                            div().flex_shrink_0().w_full().min_w_0().child(chunk)
+                                        }))
                                         .into_any_element()
                                 } else {
                                     div()
@@ -850,6 +869,7 @@ impl Render for NetworkWindowView {
         };
 
         let status_bar = div()
+            .flex_shrink_0()
             .h(px(30.0))
             .px_3p5()
             .bg(p.status_bar_bg)
