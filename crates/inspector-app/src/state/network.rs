@@ -331,4 +331,64 @@ mod tests {
         assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
         assert_eq!(merged.response_body.as_ref().map(String::len), Some(128));
     }
+
+    #[test]
+    fn delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body() {
+        let pending = NetworkRecord {
+            state: NetworkState::Pending,
+            request_headers: vec![
+                HttpHeader {
+                    name: "traceId".into(),
+                    value: String::new(),
+                },
+                HttpHeader {
+                    name: "rawTraceId".into(),
+                    value: String::new(),
+                },
+                HttpHeader {
+                    name: "businessTag".into(),
+                    value: "APP-API".into(),
+                },
+            ],
+            status_code: None,
+            response_body: None,
+            response_body_bytes: 0,
+            ..make_record(8, 0)
+        };
+        let delta = NetworkRecord {
+            request_headers: vec![
+                HttpHeader {
+                    name: "Host".into(),
+                    value: "qa-bff.vansound.com".into(),
+                },
+                HttpHeader {
+                    name: "User-Agent".into(),
+                    value: "okhttp/4.11.0".into(),
+                },
+                HttpHeader {
+                    name: "dev-trace-id".into(),
+                    value: "e58992d624544ef68a1daedf0b539706".into(),
+                },
+            ],
+            request_body: None,
+            request_body_bytes: 0,
+            request_content_type: None,
+            delta_update: true,
+            ..make_record(8, 64)
+        };
+        let merged = merge_delta_record(&pending, delta);
+        assert!(!merged.delta_update);
+        let names: Vec<&str> = merged
+            .request_headers
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Host", "User-Agent", "dev-trace-id"]);
+        assert_eq!(
+            merged.request_headers[2].value,
+            "e58992d624544ef68a1daedf0b539706"
+        );
+        assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
+        assert_eq!(merged.response_body.as_ref().map(String::len), Some(64));
+    }
 }

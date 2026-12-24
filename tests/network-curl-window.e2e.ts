@@ -161,10 +161,16 @@ describe('Network cURL standalone window E2E', () => {
     await firstUrlCard.tap();
     await expect(screen.getByRole('group', '完整 cURL')).toBeHidden({ timeout: 10_000 });
 
-    // Act 4: Filter to a JSON API endpoint while pinned and verify JSON tree starts collapsed and expands on node click
+    // Act 4: Filter to a JSON API endpoint while pinned and verify wire-level cURL headers and collapsible JSON tree
     const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
     await searchBox.fill('api/');
     await screen.getByTestId('btn-net-only-matches').tap();
+    const apiCopyBtn = screen.getByRole('button', '复制 cURL').first();
+    await expect(apiCopyBtn).toBeVisible({ timeout: 10_000 });
+    await apiCopyBtn.tap();
+    const apiCopiedCurl = readClipboard();
+    expect(apiCopiedCurl).toContain('curl --request ');
+    expect(apiCopiedCurl).toMatch(/--header 'Host:\s*\S+'/i);
     const apiRespBtn = screen.getByRole('button', '查看结果').first();
     await expect(apiRespBtn).toBeVisible({ timeout: 10_000 });
     await apiRespBtn.tap();

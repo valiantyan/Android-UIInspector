@@ -454,7 +454,7 @@ public final class NetworkCaptureManager {
             String respContentType,
             String error
     ) {
-        JSONObject obj = buildRecordJson(
+        return buildDeltaUpdateJson(
                 requestId,
                 startedAtMs,
                 durationMs,
@@ -463,6 +463,44 @@ public final class NetworkCaptureManager {
                 method,
                 url,
                 null,
+                statusCode,
+                statusMessage,
+                respHeaders,
+                respBody,
+                respContentType,
+                error
+        );
+    }
+
+    /**
+     * Builds a lightweight live update omitting request body already sent in Pending, while
+     * optionally carrying updated wire-level request headers (e.g. post-Bridge / networkInterceptors).
+     */
+    public static JSONObject buildDeltaUpdateJson(
+            long requestId,
+            long startedAtMs,
+            Long durationMs,
+            String state,
+            String stack,
+            String method,
+            String url,
+            List<String[]> reqHeaders,
+            Integer statusCode,
+            String statusMessage,
+            List<String[]> respHeaders,
+            DecodedBody respBody,
+            String respContentType,
+            String error
+    ) {
+        JSONObject obj = buildRecordJson(
+                requestId,
+                startedAtMs,
+                durationMs,
+                state,
+                stack,
+                method,
+                url,
+                reqHeaders,
                 null,
                 null,
                 statusCode,
