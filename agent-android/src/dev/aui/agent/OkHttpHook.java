@@ -18,8 +18,10 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Zero-dependency reflective OkHttp 3/4/5 hook.
- * Discovers live OkHttpClient instances via JVMTI IterateThroughHeap and injects a dynamic Proxy
- * Interceptor into `interceptors`. Derived clients via `newBuilder()` inherit the interceptor automatically.
+ * Discovers live OkHttpClient instances via JVMTI IterateThroughHeap and injects dynamic Proxy
+ * Interceptors into `interceptors` (for full call lifecycle & decompressed response peek) and
+ * `networkInterceptors` (to observe post-Bridge / post-networkInterceptor wire requests on failure).
+ * Derived clients via `newBuilder()` inherit both interceptors automatically.
  */
 public final class OkHttpHook {
     private static final String TAG = "AuiAgentNet";
@@ -55,31 +57,52 @@ public final class OkHttpHook {
         return newlyHooked;
     }
 
-    @SuppressWarnings("unchecked")
     private static boolean patchClient(
             Object client,
             Class<?> clientCls,
             Class<?> interceptorCls,
             ClassLoader appCl
     ) {
+        boolean patchedApp = appendInterceptorIfAbsent(
+                client, clientCls, "interceptors", interceptorCls, appCl, false);
+        boolean patchedNet = appendInterceptorIfAbsent(
+                client, clientCls, "networkInterceptors", interceptorCls, appCl, true);
+        return patchedApp || patchedNet;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean appendInterceptorIfAbsent(
+            Object client,
+            Class<?> clientCls,
+            String fieldName,
+            Class<?> interceptorCls,
+            ClassLoader appCl,
+            boolean isNetworkObserver
+    ) {
         try {
-            Field f = findField(clientCls, "interceptors");
+            Field f = findField(clientCls, fieldName);
             if (f == null) return false;
             Object existingObj = f.get(client);
             if (!(existingObj instanceof List)) return false;
             List<Object> existing = (List<Object>) existingObj;
             for (Object it : existing) {
-                if (it != null && Proxy.isProxyClass(it.getClass())
-                        && Proxy.getInvocationHandler(it) instanceof AuiInterceptorHandler) {
-                    return false;
+                if (it != null && Proxy.isProxyClass(it.getClass())) {
+                    InvocationHandler handler = Proxy.getInvocationHandler(it);
+                    if (isNetworkObserver
+                            ? (handler instanceof AuiNetworkObserverHandler)
+                            : (handler instanceof AuiInterceptorHandler)) {
+                        return false;
+                    }
                 }
             }
 
-            Object cookieJar = readFieldQuiet(client, clientCls, "cookieJar");
+            InvocationHandler handler = isNetworkObserver
+                    ? new AuiNetworkObserverHandler()
+                    : new AuiInterceptorHandler(appCl, readFieldQuiet(client, clientCls, "cookieJar"));
             Object proxy = Proxy.newProxyInstance(
                     appCl,
                     new Class<?>[]{interceptorCls},
-                    new AuiInterceptorHandler(appCl, cookieJar)
+                    handler
             );
             List<Object> updated = new ArrayList<>(existing.size() + 1);
             updated.addAll(existing);
@@ -87,7 +110,7 @@ public final class OkHttpHook {
             f.set(client, Collections.unmodifiableList(updated));
             return true;
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to patch OkHttpClient: " + t.getMessage());
+            Log.w(TAG, "Failed to patch OkHttpClient." + fieldName + ": " + t.getMessage());
             return false;
         }
     }
@@ -187,8 +210,68 @@ public final class OkHttpHook {
         return meta;
     }
 
+    private static final class RequestSlot {
+        volatile Object wireRequest;
+    }
+
+    private static final ThreadLocal<RequestSlot> ACTIVE_WIRE_REQUEST = new ThreadLocal<>();
+
     private static Object invokeNoArg(Object target, String name) {
         return ComposeInspector.invokeZeroArg(target, name);
+    }
+
+    private static Object invokeChecked(Object target, String name) throws Throwable {
+        Method m = ComposeInspector.findMethod(target.getClass(), name);
+        if (m == null) throw new NoSuchMethodException(target.getClass().getName() + "." + name + "()");
+        try {
+            return m.invoke(target);
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+    }
+
+    private static Object proceed(Object chain, Object request) throws Throwable {
+        try {
+            Method proceedMethod = lookupCachedOneArg(PROCEED_CACHE, chain.getClass(), "proceed");
+            if (proceedMethod == null) {
+                throw new NoSuchMethodException("Chain.proceed(Request)");
+            }
+            return proceedMethod.invoke(chain, request);
+        } catch (InvocationTargetException ite) {
+            throw ite.getCause() != null ? ite.getCause() : ite;
+        }
+    }
+
+    /**
+     * Lightweight observer at the end of `networkInterceptors` so even failed calls after
+     * ConnectInterceptor retain the post-Bridge / post-networkInterceptor wire request.
+     */
+    private static final class AuiNetworkObserverHandler implements InvocationHandler {
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            String mName = method.getName();
+            if ("equals".equals(mName) && args != null && args.length == 1) {
+                return proxy == args[0];
+            }
+            if ("hashCode".equals(mName)) {
+                return System.identityHashCode(proxy);
+            }
+            if ("toString".equals(mName)) {
+                return "AuiNetworkWireObserver";
+            }
+            if (!"intercept".equals(mName) || args == null || args.length != 1) {
+                return null;
+            }
+            Object chain = args[0];
+            Object request = invokeChecked(chain, "request");
+            if (NetworkCaptureManager.isCapturing() && request != null) {
+                RequestSlot slot = ACTIVE_WIRE_REQUEST.get();
+                if (slot != null) {
+                    slot.wireRequest = request;
+                }
+            }
+            return proceed(chain, request);
+        }
     }
 
     private static final class AuiInterceptorHandler implements InvocationHandler {
@@ -256,21 +339,34 @@ public final class OkHttpHook {
             );
             NetworkCaptureManager.emitRecord(pending, requestId, reqCost);
 
+            RequestSlot prevSlot = ACTIVE_WIRE_REQUEST.get();
+            RequestSlot slot = new RequestSlot();
+            ACTIVE_WIRE_REQUEST.set(slot);
             Object response;
             try {
                 response = proceed(chain, request);
             } catch (Throwable err) {
                 long dur = Math.max(0L, System.currentTimeMillis() - startedAtMs);
                 String msg = err.getMessage() != null ? err.getMessage() : err.toString();
+                Object wireReq = slot.wireRequest;
+                String finalMethod = resolveMethod(wireReq, httpMethod);
+                String finalUrl = resolveUrl(wireReq, urlStr);
+                List<String[]> finalHeaders = wireReq != null
+                        ? extractHeaders(invokeNoArg(wireReq, "headers"))
+                        : reqHeaders;
+                boolean headersUpdated = wireReq != null && !finalHeaders.isEmpty();
+                if (!headersUpdated) {
+                    finalHeaders = reqHeaders;
+                }
                 JSONObject failed = NetworkCaptureManager.buildRecordJson(
                         requestId,
                         startedAtMs,
                         dur,
                         "Failed",
                         "OkHttp",
-                        httpMethod,
-                        urlStr,
-                        reqHeaders,
+                        finalMethod,
+                        finalUrl,
+                        finalHeaders,
                         reqBody,
                         reqContentType,
                         null,
@@ -282,15 +378,45 @@ public final class OkHttpHook {
                 );
                 JSONObject failedDelta = NetworkCaptureManager.hasActiveListener()
                         ? NetworkCaptureManager.buildDeltaUpdateJson(
-                                requestId, startedAtMs, dur, "Failed", "OkHttp", httpMethod, urlStr,
+                                requestId, startedAtMs, dur, "Failed", "OkHttp", finalMethod, finalUrl,
+                                headersUpdated ? finalHeaders : null,
                                 null, null, null, null, null, msg)
                         : null;
                 NetworkCaptureManager.emitRecordUpdate(failed, failedDelta, requestId, reqCost);
                 throw err;
+            } finally {
+                if (prevSlot != null) {
+                    ACTIVE_WIRE_REQUEST.set(prevSlot);
+                } else {
+                    ACTIVE_WIRE_REQUEST.remove();
+                }
             }
 
             try {
                 long dur = Math.max(0L, System.currentTimeMillis() - startedAtMs);
+                // CallServerInterceptor attaches the exact final wire Request (after BridgeInterceptor
+                // and all networkInterceptors) onto response.networkResponse().request().
+                Object networkResp = invokeNoArg(response, "networkResponse");
+                Object networkRespReq = networkResp != null ? invokeNoArg(networkResp, "request") : null;
+                Object wireReq = networkRespReq != null ? networkRespReq : slot.wireRequest;
+                boolean fromWire = wireReq != null;
+                Object finalReq = fromWire ? wireReq : invokeNoArg(response, "request");
+
+                String finalMethod = resolveMethod(finalReq, httpMethod);
+                String finalUrl = resolveUrl(finalReq, urlStr);
+                List<String[]> finalReqHeaders = reqHeaders;
+                boolean headersUpdated = false;
+                if (finalReq != null && (fromWire || finalReq != request)) {
+                    List<String[]> extracted = extractHeaders(invokeNoArg(finalReq, "headers"));
+                    if (!fromWire) {
+                        appendCookieJarHeaders(extracted, invokeNoArg(finalReq, "url"));
+                    }
+                    if (!extracted.isEmpty() || reqHeaders.isEmpty()) {
+                        finalReqHeaders = extracted;
+                        headersUpdated = true;
+                    }
+                }
+
                 Object codeObj = invokeNoArg(response, "code");
                 Integer statusCode = codeObj instanceof Integer ? (Integer) codeObj : null;
                 Object msgObj = invokeNoArg(response, "message");
@@ -314,9 +440,9 @@ public final class OkHttpHook {
                         dur,
                         "Completed",
                         "OkHttp",
-                        httpMethod,
-                        urlStr,
-                        reqHeaders,
+                        finalMethod,
+                        finalUrl,
+                        finalReqHeaders,
                         reqBody,
                         reqContentType,
                         statusCode,
@@ -328,7 +454,8 @@ public final class OkHttpHook {
                 );
                 JSONObject completedDelta = NetworkCaptureManager.hasActiveListener()
                         ? NetworkCaptureManager.buildDeltaUpdateJson(
-                                requestId, startedAtMs, dur, "Completed", "OkHttp", httpMethod, urlStr,
+                                requestId, startedAtMs, dur, "Completed", "OkHttp", finalMethod, finalUrl,
+                                headersUpdated ? finalReqHeaders : null,
                                 statusCode, statusMsg, respHeaders, respBody, respContentType, null)
                         : null;
                 NetworkCaptureManager.emitRecordUpdate(completed, completedDelta, requestId, totalCost);
@@ -337,26 +464,16 @@ public final class OkHttpHook {
             return response;
         }
 
-        private static Object invokeChecked(Object target, String name) throws Throwable {
-            Method m = ComposeInspector.findMethod(target.getClass(), name);
-            if (m == null) throw new NoSuchMethodException(target.getClass().getName() + "." + name + "()");
-            try {
-                return m.invoke(target);
-            } catch (InvocationTargetException ite) {
-                throw ite.getCause() != null ? ite.getCause() : ite;
-            }
+        private static String resolveMethod(Object req, String fallback) {
+            if (req == null) return fallback;
+            Object m = invokeNoArg(req, "method");
+            return m != null ? String.valueOf(m) : fallback;
         }
 
-        private static Object proceed(Object chain, Object request) throws Throwable {
-            try {
-                Method proceedMethod = lookupCachedOneArg(PROCEED_CACHE, chain.getClass(), "proceed");
-                if (proceedMethod == null) {
-                    throw new NoSuchMethodException("Chain.proceed(Request)");
-                }
-                return proceedMethod.invoke(chain, request);
-            } catch (InvocationTargetException ite) {
-                throw ite.getCause() != null ? ite.getCause() : ite;
-            }
+        private static String resolveUrl(Object req, String fallback) {
+            if (req == null) return fallback;
+            Object u = invokeNoArg(req, "url");
+            return u != null ? u.toString() : fallback;
         }
 
         private List<String[]> extractHeaders(Object headersObj) {

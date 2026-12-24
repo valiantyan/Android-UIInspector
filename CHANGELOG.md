@@ -2,6 +2,14 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.0.2
+
+### OkHttp 抓包请求头对齐最终真实发包头（#61）
+- **端侧 `OkHttpHook` 捕获最终网络层请求**：
+  - 响应完成时优先从 `response.networkResponse().request()` 读取经 `BridgeInterceptor` 与目标 App 全部 `networkInterceptors` 处理后的真实发包 `Request`（覆盖 `Host`、`Connection`、`Accept-Encoding`、`User-Agent`、`dev-trace-id` 等最终头，消除应用层发包前残留的中间占位头如 `traceId` / `rawTraceId` / `businessTag`）；
+  - 同步在 `OkHttpClient.networkInterceptors` 注入轻量线程局部观测器（`try/finally` 自动清理并支持同线程嵌套调用），使 `ConnectInterceptor` 之后失败的请求也能保留最终发包头；
+  - 增量推送 `buildDeltaUpdateJson` 携带更新后的最终请求头，确保桌面端实时覆盖 `Pending` 阶段旧头，与 Android Studio Network Inspector 捕获结果完全一致。
+
 ## v3.0.1
 
 ### 桌面图标重设计（#59）
