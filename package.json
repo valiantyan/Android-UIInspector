@@ -1,6 +1,5 @@
 {
   "name": "android-ui-inspector",
-  "version": "1.1.0",
   "private": true,
   "scripts": {
     "build:desktop-app": "./scripts/build-desktop-app.sh",

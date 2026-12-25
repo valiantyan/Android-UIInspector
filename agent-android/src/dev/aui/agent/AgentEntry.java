@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Entry point invoked via JNI from jvmti_loader.c.
- * Hosts an abstract LocalServerSocket so desktop connects over `adb forward` without INTERNET permission.
+ * Hosts an abstract LocalServerSocket so desktop connects directly via ADB smart-socket `localabstract:` without INTERNET permission.
  */
 public final class AgentEntry {
     private static final String TAG = "AuiAgent";

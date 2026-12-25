@@ -1139,4 +1139,42 @@ mod tests {
         assert!(contains_ignore_ascii_case("abc", ""));
         assert!(!contains_ignore_ascii_case("ab", "abc"));
     }
+
+    #[test]
+    fn java_fast_json_writer_contract_fixture_deserializes() {
+        let embedded = r##"{"msg":"Snapshot","has_screenshot_frame":true,"snapshot":{"package_name":"com.example.contract","pid":1234,"screen_width":1080,"screen_height":2400,"density":2.75,"read_only_mode":false,"dirty_node_ids":[7],"windows":[{"window_id":1,"kind":"Activity","title":"MainActivity","bounds":{"left":0,"top":0,"right":1080,"bottom":2400},"root":{"node_id":7,"kind":"XmlView","class_name":"android.widget.TextView","simple_name":"TextView","res_id_name":"title","source_layout_res":"activity_main","text_preview":"你好 \"UI\"\n🚀","transparent_bg":false,"bounds":{"left":10,"top":20,"right":300,"bottom":90},"visible":true,"properties":[{"key":"alpha_int","label":"AlphaInt","group":"Appearance","value":{"type":"Int","val":255},"editable":true},{"key":"bg_color","label":"Background","group":"Appearance","value":{"type":"Color","val":"#FF112233"},"editable":true},{"key":"text","label":"Text","group":"Typography","value":{"type":"String","val":"你好 🚀"},"editable":true}],"children":[]}}]}}"##;
+        let raw = if let Ok(path) = std::env::var("AUI_JAVA_CONTRACT_JSON") {
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read AUI_JAVA_CONTRACT_JSON={path}: {e}"))
+        } else {
+            embedded.to_string()
+        };
+        let msg: AgentMessage = decode_json_payload(FRAME_JSON, raw.as_bytes())
+            .expect("Java FastJsonWriter Snapshot fixture must deserialize into AgentMessage");
+        let AgentMessage::Snapshot {
+            snapshot,
+            has_screenshot_frame,
+        } = msg
+        else {
+            panic!("expected AgentMessage::Snapshot");
+        };
+        assert!(has_screenshot_frame);
+        assert_eq!(snapshot.package_name, "com.example.contract");
+        assert_eq!(snapshot.pid, 1234);
+        assert_eq!(snapshot.dirty_node_ids, vec![7]);
+        assert_eq!(snapshot.windows.len(), 1);
+        let root = &snapshot.windows[0].root;
+        assert_eq!(root.node_id, 7);
+        assert_eq!(root.text_preview.as_deref(), Some("你好 \"UI\"\n🚀"));
+        assert_eq!(root.properties.len(), 3);
+        assert_eq!(root.properties[0].value, PropertyValue::Int(255));
+        assert_eq!(
+            root.properties[1].value,
+            PropertyValue::Color("#FF112233".into())
+        );
+        assert_eq!(
+            root.properties[2].value,
+            PropertyValue::String("你好 🚀".into())
+        );
+    }
 }
