@@ -7,7 +7,7 @@
 - 快照刷新并发保护：当已有刷新请求在飞时，新的页面变更事件必须合并记录到 `pending_refresh_reason` 并在当前请求结束后触发最新一次同步，避免丢事件或并发重入。
 
 ## 2. 零侵入与 JVMTI 探针部署安全
-- **禁止就地覆盖已映射 `.so`**：推送到设备的文件名必须包含内容哈希（`short_hash`），并在目标 App `code_cache` 内执行「不存在才 `cp -> chmod 755 -> mv`」原子部署，防止目标进程发生 `SIGBUS`。
+- **禁止就地覆盖已映射 `.so`**：推送到设备的文件名必须包含内容哈希（`short_hash`），并在目标 App `code_cache` 内执行「不存在才 `cp -> chmod -> mv`」原子部署（`.so` 设 `chmod 555`、`.dex` 设 `chmod 444`，满足 Android 14+ Safer DCL），防止目标进程发生 `SIGBUS`（详见 [`docs/adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md`](./adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md)）。
 - **复用已有探针连接**：挂载前优先尝试连接 `localabstract:aui_<pid>`；已挂载进程直接复用连接，绝不重复触发 `am attach-agent`。
 - **兼容现代 Android 页大小与符号解析**：Native 加载器必须保持 `-fPIC -fno-builtin -fno-stack-protector` 及 16KB 最大页对齐（`-Wl,-z,max-page-size=16384`），支持 `arm64-v8a`、`armeabi-v7a`、`x86_64`。
 - **仅暴露可调试目标**：启动页默认过滤 Release 包、系统应用与 HAL 噪声进程，只对具备 JDWP 调试能力的进程执行探针挂载。
@@ -26,5 +26,5 @@
 
 ## 6. 渲染流畅度与内存安全（宿主 + 端侧）
 - **桌面渲染热路径零冗余计算**：`render()` 与滚轮/悬停等高频路径禁止对全量数据做无条件深拷贝（大对象优先 `Arc` 共享），禁止对折叠或不可见项执行 JSON 解析、格式化或 cURL 拼接；条目数可能超过 50 的滚动列表必须使用虚拟化组件（`gpui::list` / `uniform_list`）并避免嵌套滚动硬阻断（如在可滚动子区外层滥用 `.occlude()`）。
-- **跨视图按需通知**：观察 `InspectorApp` 的独立窗口或子视图必须按版本号或相关字段过滤变更，禁止由无关高频事件（如每 220ms 的 logcat 刷新、主画布悬停）连带触发整窗重绘。
+- **跨视图按需通知**：观察 `InspectorApp` 的独立窗口或子视图必须按版本号或相关字段过滤变更，禁止由无关高频事件（如高频 logcat 或主画布悬停事件）连带触发整窗重绘（详见 [`docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`](./adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md)）。
 - **有界缓存与零内存泄漏**：所有内存队列、解析缓存与按 ID 索引的 UI 状态/滚动句柄（如 `network_records`、`adb_logs`、`resp_cache`、`resp_scroll_handles`）必须具备明确容量上限，或在收起、清空、淘汰、断开连接时对称清理；端侧探针严禁长期持有已销毁 `Activity` / `View` 强引用，或泄漏后台线程与 Socket FD。

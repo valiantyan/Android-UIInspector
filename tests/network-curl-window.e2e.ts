@@ -165,14 +165,29 @@ describe('Network cURL standalone window E2E', () => {
     const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
     await searchBox.fill('api/');
     await screen.getByTestId('btn-net-only-matches').tap();
-    const apiCopyBtn = screen.getByRole('button', '复制 cURL').first();
-    await expect(apiCopyBtn).toBeVisible({ timeout: 10_000 });
+    // Pick the first completed `api/` card and copy cURL from that exact same row (avoiding Pending cards without wire Host header)
+    const apiRespBtn = screen.getByRole('button', '查看结果').first();
+    await expect(apiRespBtn).toBeVisible({ timeout: 10_000 });
+    const apiRespBtnBox = await apiRespBtn.boundingBox();
+    expect(apiRespBtnBox).not.toBeNull();
+    const copyBtns = screen.getByRole('button', '复制 cURL');
+    const copyCount = await copyBtns.count();
+    let apiCopyBtn = copyBtns.first();
+    let matchedRow = false;
+    for (let i = 0; i < copyCount; i++) {
+      const candidate = copyBtns.nth(i);
+      const box = await candidate.boundingBox();
+      if (box && Math.abs(box.y - apiRespBtnBox!.y) <= 12) {
+        apiCopyBtn = candidate;
+        matchedRow = true;
+        break;
+      }
+    }
+    expect(matchedRow).toBe(true);
     await apiCopyBtn.tap();
     const apiCopiedCurl = readClipboard();
     expect(apiCopiedCurl).toContain('curl --request ');
     expect(apiCopiedCurl).toMatch(/--header 'Host:\s*\S+'/i);
-    const apiRespBtn = screen.getByRole('button', '查看结果').first();
-    await expect(apiRespBtn).toBeVisible({ timeout: 10_000 });
     await apiRespBtn.tap();
     await expect(screen.getByText('响应结果')).toBeVisible({ timeout: 10_000 });
 

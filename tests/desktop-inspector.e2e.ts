@@ -194,7 +194,10 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     await expect(screen.getByTestId('copy-node-bounds')).toContainText('dp');
     await expect(screen.getByTestId('btn-jump-code')).toBeVisible();
     await expect(screen.getByTestId('btn-jump-class')).toBeVisible();
-    await expect(screen.getByTestId('status-bar-text')).toContainText('探针自动挂载成功');
+    await expect(screen.getByTestId('status-bar-text')).toContainText(
+      /探针自动挂载成功|已同步 \d+ 个窗口快照/,
+      { timeout: 10_000 },
+    );
     expect(hasAgentSocket(truth.serial, truth.pid)).toBe(true);
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
   });
@@ -205,28 +208,44 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     screen,
     truth,
   }) => {
-    // Arrange
+    // Arrange: pause auto-sync on animated real apps so it cannot overwrite the hit-test status message
     await connectWorkspace(app, desktop, screen, truth);
-    const stage = screen.getByTestId('phone-screen-stage');
-    const box = await stage.boundingBox();
-    expect(box).not.toBeNull();
-    expect(box!.width).toBeGreaterThan(100);
-    expect(box!.height).toBeGreaterThan(200);
+    const autoSyncBtn = screen.getByTestId('btn-auto-sync');
+    const wasAutoSyncOn = ((await autoSyncBtn.textContent()) ?? '').includes('开');
+    try {
+      if (wasAutoSyncOn) {
+        await autoSyncBtn.tap();
+        await expect(autoSyncBtn).toContainText('自动同步: 关');
+      }
+      await expect(screen.getByTestId('btn-refresh-snap')).toContainText('刷新 (⌘R)', {
+        timeout: 10_000,
+      });
+      const stage = screen.getByTestId('phone-screen-stage');
+      const box = await stage.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThan(100);
+      expect(box!.height).toBeGreaterThan(200);
 
-    // Act: click inside the rendered phone screenshot canvas to trigger hit-test selection
-    await screen.tapAt({
-      x: Math.round(box!.x + box!.width * 0.5),
-      y: Math.round(box!.y + box!.height * 0.5),
-    });
+      // Act: click inside the rendered phone screenshot canvas to trigger hit-test selection
+      await screen.tapAt({
+        x: Math.round(box!.x + box!.width * 0.5),
+        y: Math.round(box!.y + box!.height * 0.5),
+      });
 
-    // Assert: status bar reports canvas hit-test coordinates & node id, and property panel stays populated
-    await expect(screen.getByTestId('status-bar-text')).toContainText('画面拾取', {
-      timeout: 10_000,
-    });
-    await expect(screen.getByTestId('status-bar-text')).toContainText('→ 节点 #');
-    await expect(screen.getByTestId('copy-node-class')).toBeVisible();
-    await expect(screen.getByTestId('copy-node-bounds')).toContainText('px');
-    expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
+      // Assert: status bar reports canvas hit-test coordinates & node id, and property panel stays populated
+      await expect(screen.getByTestId('status-bar-text')).toContainText('画面拾取', {
+        timeout: 10_000,
+      });
+      await expect(screen.getByTestId('status-bar-text')).toContainText('→ 节点 #');
+      await expect(screen.getByTestId('copy-node-class')).toBeVisible();
+      await expect(screen.getByTestId('copy-node-bounds')).toContainText('px');
+      expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
+    } finally {
+      if (wasAutoSyncOn) {
+        await autoSyncBtn.tap();
+        await expect(autoSyncBtn).toContainText('自动同步: 开');
+      }
+    }
   });
 
   test('navigates hierarchy tree via keyboard arrows and copies node metadata to clipboard', async ({
@@ -529,28 +548,43 @@ describe('Android UI Inspector desktop app', { platforms: ['macos'] }, () => {
     await expect(screen.getByTestId('phone-screen-stage')).toBeVisible({ timeout: 10_000 });
     const connectMs = Date.now() - tConnect0;
 
-    // Act 1: 5 consecutive manual refreshes measuring end-to-end desktop roundtrip latency
+    // Disable auto-sync before measuring manual refreshes so background animations cannot disable btn-refresh-snap
+    const autoSyncBtn = screen.getByTestId('btn-auto-sync');
+    const wasAutoSyncOn = ((await autoSyncBtn.textContent()) ?? '').includes('开');
     const refreshBtn = screen.getByTestId('btn-refresh-snap');
     const statusBar = screen.getByTestId('status-bar-text');
     const refreshTimesMs: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const t0 = Date.now();
-      await refreshBtn.tap();
-      await expect(refreshBtn).not.toContainText('刷新中', { timeout: 10_000 });
-      await expect(statusBar).toContainText('个窗口快照', { timeout: 10_000 });
-      refreshTimesMs.push(Date.now() - t0);
-    }
-    refreshTimesMs.sort((a, b) => a - b);
-    const medianRefreshMs = refreshTimesMs[Math.floor(refreshTimesMs.length / 2)]!;
+    let filterMs = 0;
+    try {
+      if (wasAutoSyncOn) {
+        await autoSyncBtn.tap();
+        await expect(autoSyncBtn).toContainText('自动同步: 关');
+      }
+      for (let i = 0; i < 5; i++) {
+        await expect(refreshBtn).toContainText('刷新 (⌘R)', { timeout: 10_000 });
+        const t0 = Date.now();
+        await refreshBtn.tap();
+        await expect(refreshBtn).not.toContainText('刷新中', { timeout: 10_000 });
+        await expect(statusBar).toContainText('个窗口快照', { timeout: 10_000 });
+        refreshTimesMs.push(Date.now() - t0);
+      }
+      refreshTimesMs.sort((a, b) => a - b);
 
-    // Act 2: Live tree search on the full real-app hierarchy
-    const searchBox = screen.getByRole('textbox', '搜索 ID / 类名 / 文案 (⌘F)');
-    const tFilter0 = Date.now();
-    await searchBox.fill('TextView');
-    await expect(screen.getByTestId('tree-match-count')).toContainText('项', { timeout: 10_000 });
-    const filterMs = Date.now() - tFilter0;
-    await desktop.keyboard.press('Escape');
-    await expect(screen.getByTestId('tree-match-count')).toBeHidden();
+      // Act 2: Live tree search on the full real-app hierarchy
+      const searchBox = screen.getByRole('textbox', '搜索 ID / 类名 / 文案 (⌘F)');
+      const tFilter0 = Date.now();
+      await searchBox.fill('TextView');
+      await expect(screen.getByTestId('tree-match-count')).toContainText('项', { timeout: 10_000 });
+      filterMs = Date.now() - tFilter0;
+      await desktop.keyboard.press('Escape');
+      await expect(screen.getByTestId('tree-match-count')).toBeHidden();
+    } finally {
+      if (wasAutoSyncOn) {
+        await autoSyncBtn.tap();
+        await expect(autoSyncBtn).toContainText('自动同步: 开');
+      }
+    }
+    const medianRefreshMs = refreshTimesMs[Math.floor(refreshTimesMs.length / 2)]!;
 
     // Assert: latency bounds, live target PID, and no runaway target memory growth
     const pssAfter = readPssKb();

@@ -93,7 +93,7 @@ while IFS= read -r -d '' f; do
   JAVA_FILES+=("$f")
 done < <(find "$ROOT_DIR/agent-android/src" -name '*.java' -print0)
 
-"$JAVAC" --release 11 -Xlint:unchecked -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" "${JAVA_FILES[@]}"
+"$JAVAC" --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$BUILD_DIR/classes" "${JAVA_FILES[@]}"
 
 CLASS_FILES=()
 while IFS= read -r -d '' f; do

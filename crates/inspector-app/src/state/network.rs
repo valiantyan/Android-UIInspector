@@ -359,7 +359,7 @@ mod tests {
             request_headers: vec![
                 HttpHeader {
                     name: "Host".into(),
-                    value: "qa-bff.vansound.com".into(),
+                    value: "api.example.com".into(),
                 },
                 HttpHeader {
                     name: "User-Agent".into(),
