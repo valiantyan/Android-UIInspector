@@ -2,6 +2,15 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.0.3
+
+### 网络窗口模块化重写与缓存/Pin 泄漏修复（#65）
+- **局部等价重写 `network_window`**：将原 3,557 行单文件 `views/network_window.rs` 拆分为 5 个高内聚子模块（`mod.rs`、`store.rs`、`json_tree.rs`、`request_card.rs`、`response_view.rs`），所有生产文件均低于 1,000 行并移除 `scripts/check.sh` 中的行数基线配额豁免。
+- **修复切进程/外部清空/淘汰缓存泄漏与 Pin 残留**：新增纯 Rust `NetworkWindowStore::sync` 作为唯一生命周期入口：
+  - `session_gen`（会话世代）变更或外部清空列表时，自动全量重置 `resp_cache`、`curl_cache`、`expanded_*`、`json_expand_gens`、`resp_scroll_handles` 与 **Pin Freeze**（`pinned_request_id` / `frozen_records`），消除切进程后残留旧固定视图与内存滞留；
+  - 500 条 / 32MB 环形缓冲淘汰旧请求时，按活跃集合对称裁剪全部 7 个状态/缓存集合并同步回收对应 `resp_scroll_handles`。
+- **合并重复虚拟滚动容器**：提取统一的 `render_virtual_response_scroller` 复用 JSON 树与纯文本响应滚动区（保持边缘滚动交接，不加 `.occlude()`），保留全部既有无障碍 ID 与交互契约。
+
 ## v3.0.2
 
 ### OkHttp 抓包请求头对齐最终真实发包头（#61）
