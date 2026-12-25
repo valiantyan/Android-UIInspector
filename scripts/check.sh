@@ -58,7 +58,6 @@ import sys
 
 DEFAULT_MAX = 1000
 BASELINES = {
-    "crates/inspector-app/src/views/network_window.rs": 3289,
     "crates/inspector-app/src/views/hierarchy_tree.rs": 1113,
     "crates/inspector-app/src/state/session.rs": 1037,
     "crates/inspector-app/src/views/property_panel.rs": 1017,
