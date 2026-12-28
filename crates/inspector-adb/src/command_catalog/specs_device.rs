@@ -81,37 +81,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
     AdbCommandSpec {
         streaming_hint: true,
         ..cmd(
-            "bugreport",
-            "bugreport · 采集系统诊断报告",
-            AdbCategory::Diagnostics,
-            "长耗时流式采集完整 bugreport.zip 到本地目录，支持随时中止。",
-            TargetScope::Device,
-            DangerLevel::Safe,
-            &["bugreport"],
-            &[p_dir(
-                "path",
-                "本地保存目录（可选）",
-                "选择导出目录，留空使用当前目录",
-                false,
-            )],
-        )
-    },
-    AdbCommandSpec {
-        streaming_hint: true,
-        ..cmd(
-            "jdwp",
-            "jdwp · 监听可调试 JDWP PID",
-            AdbCategory::Diagnostics,
-            "流式输出当前托管 JDWP 调试通道的进程 PID（需手动停止结束监听）。",
-            TargetScope::Device,
-            DangerLevel::Safe,
-            &["jdwp"],
-            &[],
-        )
-    },
-    AdbCommandSpec {
-        streaming_hint: true,
-        ..cmd(
             "logcat",
             "logcat · 读取/流式监听设备日志",
             AdbCategory::Diagnostics,
@@ -166,35 +135,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
                 "top",
                 false,
             ),
-        ],
-    ),
-    cmd(
-        "getprop",
-        "getprop · 读取系统属性",
-        AdbCategory::Diagnostics,
-        "读取指定 Android 系统属性，留空列出全部属性。",
-        TargetScope::Device,
-        DangerLevel::Safe,
-        &["shell", "getprop"],
-        &[p_text(
-            "key",
-            "属性键（留空查全部）",
-            "ro.build.version.release",
-            "",
-            false,
-        )],
-    ),
-    cmd(
-        "setprop",
-        "setprop · 设置系统属性",
-        AdbCategory::Diagnostics,
-        "设置运行时 Android 系统属性（部分属性需要 root 或 debug 开关）。",
-        TargetScope::Device,
-        DangerLevel::Caution,
-        &["shell", "setprop"],
-        &[
-            p_text("key", "属性键", "debug.layout", "", true),
-            p_text("val", "属性值", "true", "", true),
         ],
     ),
     AdbCommandSpec {
@@ -263,6 +203,66 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         )
     },
     cmd(
+        "getprop",
+        "getprop · 读取系统属性",
+        AdbCategory::Diagnostics,
+        "读取指定 Android 系统属性，留空列出全部属性。",
+        TargetScope::Device,
+        DangerLevel::Safe,
+        &["shell", "getprop"],
+        &[p_text(
+            "key",
+            "属性键（留空查全部）",
+            "ro.build.version.release",
+            "",
+            false,
+        )],
+    ),
+    cmd(
+        "setprop",
+        "setprop · 设置系统属性",
+        AdbCategory::Diagnostics,
+        "设置运行时 Android 系统属性（部分属性需要 root 或 debug 开关）。",
+        TargetScope::Device,
+        DangerLevel::Caution,
+        &["shell", "setprop"],
+        &[
+            p_text("key", "属性键", "debug.layout", "", true),
+            p_text("val", "属性值", "true", "", true),
+        ],
+    ),
+    AdbCommandSpec {
+        streaming_hint: true,
+        ..cmd(
+            "bugreport",
+            "bugreport · 采集系统诊断报告",
+            AdbCategory::Diagnostics,
+            "长耗时流式采集完整 bugreport.zip 到本地目录，支持随时中止。",
+            TargetScope::Device,
+            DangerLevel::Safe,
+            &["bugreport"],
+            &[p_dir(
+                "path",
+                "本地保存目录（可选）",
+                "选择导出目录，留空使用当前目录",
+                false,
+            )],
+        )
+    },
+    AdbCommandSpec {
+        streaming_hint: true,
+        ..cmd(
+            "jdwp",
+            "jdwp · 监听可调试 JDWP PID",
+            AdbCategory::Diagnostics,
+            "流式输出当前托管 JDWP 调试通道的进程 PID（需手动停止结束监听）。",
+            TargetScope::Device,
+            DangerLevel::Safe,
+            &["jdwp"],
+            &[],
+        )
+    },
+    cmd(
         "backup",
         "backup · 备份设备/应用数据 (Legacy)",
         AdbCategory::Diagnostics,
@@ -302,6 +302,55 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         )],
     ),
     // ==================== 7. Display, Input & Settings ====================
+    AdbCommandSpec {
+        streaming_hint: true,
+        ..cmd(
+            "shell_custom",
+            "shell · 执行自定义 Shell 命令",
+            AdbCategory::DisplayInput,
+            "在目标设备执行任意单条 shell 命令（支持 -n / -T / -x 参数）。",
+            TargetScope::Device,
+            DangerLevel::Caution,
+            &["shell"],
+            &[
+                p_flag("no_stdin", "不读 stdin (-n)", "-n", true),
+                p_flag("no_pty", "禁用 PTY (-T)", "-T", false),
+                p_flag("no_sep", "关闭分离退出码 (-x)", "-x", false),
+                p_tokens(
+                    "cmd",
+                    "Shell 命令与参数",
+                    "例如 ls -la /sdcard",
+                    "uname -a",
+                    true,
+                ),
+            ],
+        )
+    },
+    cmd(
+        "input_action",
+        "input · 模拟文本/按键/点击/滑动",
+        AdbCategory::DisplayInput,
+        "向设备注入文本、系统按键（KEYCODE_BACK/HOME）、坐标点击或滑动手势。",
+        TargetScope::Device,
+        DangerLevel::Safe,
+        &["shell", "input"],
+        &[
+            p_choice(
+                "mode",
+                "动作类型",
+                &["keyevent", "text", "tap", "swipe"],
+                "keyevent",
+                None,
+            ),
+            p_tokens(
+                "args",
+                "动作参数",
+                "KEYCODE_BACK / hello / 500 900",
+                "KEYCODE_BACK",
+                true,
+            ),
+        ],
+    ),
     cmd(
         "wm_size",
         "wm size · 查询/修改分辨率",
@@ -335,31 +384,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         )],
     ),
     cmd(
-        "input_action",
-        "input · 模拟文本/按键/点击/滑动",
-        AdbCategory::DisplayInput,
-        "向设备注入文本、系统按键（KEYCODE_BACK/HOME）、坐标点击或滑动手势。",
-        TargetScope::Device,
-        DangerLevel::Safe,
-        &["shell", "input"],
-        &[
-            p_choice(
-                "mode",
-                "动作类型",
-                &["keyevent", "text", "tap", "swipe"],
-                "keyevent",
-                None,
-            ),
-            p_tokens(
-                "args",
-                "动作参数",
-                "KEYCODE_BACK / hello / 500 900",
-                "KEYCODE_BACK",
-                true,
-            ),
-        ],
-    ),
-    cmd(
         "settings_cmd",
         "settings · 读写系统设置项",
         AdbCategory::DisplayInput,
@@ -385,30 +409,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             ),
         ],
     ),
-    AdbCommandSpec {
-        streaming_hint: true,
-        ..cmd(
-            "shell_custom",
-            "shell · 执行自定义 Shell 命令",
-            AdbCategory::DisplayInput,
-            "在目标设备执行任意单条 shell 命令（支持 -n / -T / -x 参数）。",
-            TargetScope::Device,
-            DangerLevel::Caution,
-            &["shell"],
-            &[
-                p_flag("no_stdin", "不读 stdin (-n)", "-n", true),
-                p_flag("no_pty", "禁用 PTY (-T)", "-T", false),
-                p_flag("no_sep", "关闭分离退出码 (-x)", "-x", false),
-                p_tokens(
-                    "cmd",
-                    "Shell 命令与参数",
-                    "例如 ls -la /sdcard",
-                    "uname -a",
-                    true,
-                ),
-            ],
-        )
-    },
     // ==================== 8. Device Control, Scripting & Security ====================
     cmd(
         "get_state",
@@ -420,6 +420,29 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         &["get-state"],
         &[],
     ),
+    cmd_refresh(
+        "reboot",
+        "reboot · 重启设备",
+        AdbCategory::DeviceControl,
+        "将设备重启到正常系统、Bootloader、Recovery、Sideload 或 Fastboot。",
+        TargetScope::Device,
+        DangerLevel::Destructive,
+        &["reboot"],
+        &[p_choice(
+            "mode",
+            "重启模式",
+            &[
+                "(正常重启)",
+                "bootloader",
+                "recovery",
+                "sideload",
+                "sideload-auto-reboot",
+                "fastboot",
+            ],
+            "(正常重启)",
+            Some("(正常重启)"),
+        )],
+    ),
     cmd(
         "get_serialno",
         "get-serialno · 获取设备序列号",
@@ -428,16 +451,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         TargetScope::Device,
         DangerLevel::Safe,
         &["get-serialno"],
-        &[],
-    ),
-    cmd(
-        "get_devpath",
-        "get-devpath · 获取设备 USB 路径",
-        AdbCategory::DeviceControl,
-        "打印设备底层传输路径。",
-        TargetScope::Device,
-        DangerLevel::Safe,
-        &["get-devpath"],
         &[],
     ),
     AdbCommandSpec {
@@ -468,29 +481,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             )],
         )
     },
-    cmd_refresh(
-        "reboot",
-        "reboot · 重启设备",
-        AdbCategory::DeviceControl,
-        "将设备重启到正常系统、Bootloader、Recovery、Sideload 或 Fastboot。",
-        TargetScope::Device,
-        DangerLevel::Destructive,
-        &["reboot"],
-        &[p_choice(
-            "mode",
-            "重启模式",
-            &[
-                "(正常重启)",
-                "bootloader",
-                "recovery",
-                "sideload",
-                "sideload-auto-reboot",
-                "fastboot",
-            ],
-            "(正常重启)",
-            Some("(正常重启)"),
-        )],
-    ),
     cmd_refresh(
         "root",
         "root · 以 Root 重启 adbd",
@@ -557,22 +547,6 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         )
     },
     cmd(
-        "keygen",
-        "keygen · 生成 ADB 密钥对",
-        AdbCategory::DeviceControl,
-        "生成新的 ADB 公私钥对，私钥保存到指定路径，公钥保存为 <FILE>.pub。",
-        TargetScope::Host,
-        DangerLevel::Caution,
-        &["keygen"],
-        &[p_text(
-            "file",
-            "私钥保存路径",
-            "/tmp/adbkey_custom",
-            "",
-            true,
-        )],
-    ),
-    cmd(
         "emu",
         "emu · 发送模拟器控制台指令",
         AdbCategory::DeviceControl,
@@ -585,6 +559,32 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             "Emulator 命令",
             "例如 geo fix -122.084 37.422",
             "avd name",
+            true,
+        )],
+    ),
+    cmd(
+        "get_devpath",
+        "get-devpath · 获取设备 USB 路径",
+        AdbCategory::DeviceControl,
+        "打印设备底层传输路径。",
+        TargetScope::Device,
+        DangerLevel::Safe,
+        &["get-devpath"],
+        &[],
+    ),
+    cmd(
+        "keygen",
+        "keygen · 生成 ADB 密钥对",
+        AdbCategory::DeviceControl,
+        "生成新的 ADB 公私钥对，私钥保存到指定路径，公钥保存为 <FILE>.pub。",
+        TargetScope::Host,
+        DangerLevel::Caution,
+        &["keygen"],
+        &[p_text(
+            "file",
+            "私钥保存路径",
+            "/tmp/adbkey_custom",
+            "",
             true,
         )],
     ),

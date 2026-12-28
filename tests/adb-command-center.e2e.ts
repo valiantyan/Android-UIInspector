@@ -64,6 +64,14 @@ describe('ADB Command Center independent window', () => {
       timeout: 10_000,
     });
 
+    // 0. Default book-style landing tab is "高频常用" with curated commands (not dumping all 66)
+    await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('高频常用', {
+      timeout: 5_000,
+    });
+    await expect(screen.getByTestId('adb-cmd-devices')).toBeVisible({ timeout: 5_000 });
+    await expect(screen.getByTestId('adb-cmd-install')).toBeVisible({ timeout: 5_000 });
+    await expect(screen.getByTestId('adb-cmd-sideload')).not.toBeVisible();
+
     // 1. Run default Host command (`devices -l`) and verify exit 0 + real serial in output
     await screen.getByTestId('btn-adb-run-form').tap();
     await expect(screen.getByTestId('adb-console-status')).toContainText('exit 0', {
@@ -77,7 +85,11 @@ describe('ADB Command Center independent window', () => {
       .poll(() => readClipboard(), { timeout: 5_000 })
       .toContain(truth.serial);
 
-    // 2. Destructive command (`kill-server`) must show secondary confirmation banner and NOT run on cancel
+    // 2. Flip to "常规与服务" chapter bookmark; verify destructive guard on `kill-server`
+    await screen.getByTestId('adb-cat-0').tap();
+    await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('常规与服务', {
+      timeout: 5_000,
+    });
     await screen.getByTestId('adb-cmd-kill_server').tap();
     await expect(screen.getByTestId('adb-cmd-preview')).toContainText('adb kill-server', {
       timeout: 5_000,
@@ -106,8 +118,11 @@ describe('ADB Command Center independent window', () => {
       .poll(() => readClipboard(), { timeout: 5_000 })
       .toContain('docs/user/adb.1.md');
 
-    // 4. Filter to "设备控制/安全" category, run device-scoped `get-state`, verify `-s <serial>` & real state
+    // 4. Flip to "设备控制/安全" chapter bookmark, run device-scoped `get-state`, verify `-s <serial>` & real state
     await screen.getByTestId('adb-cat-7').tap();
+    await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('设备控制/安全', {
+      timeout: 5_000,
+    });
     await screen.getByTestId('adb-cmd-get_state').tap();
     await expect(screen.getByTestId('adb-cmd-preview')).toContainText(
       `adb -s ${truth.serial} get-state`,
@@ -124,5 +139,15 @@ describe('ADB Command Center independent window', () => {
     await expect
       .poll(() => readClipboard(), { timeout: 5_000 })
       .toContain(truth.state);
+
+    // 5. Star built-in command `get_state`, verify it appears in "我的收藏" bookmark, then unstar to restore clean state
+    await screen.getByTestId('adb-cmd-star-get_state').tap();
+    await screen.getByTestId('adb-cat-fav').tap();
+    await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('我的收藏', {
+      timeout: 5_000,
+    });
+    await expect(screen.getByTestId('adb-cmd-get_state')).toBeVisible({ timeout: 5_000 });
+    await screen.getByTestId('adb-cmd-star-get_state').tap();
+    await expect(screen.getByTestId('adb-cmd-get_state')).not.toBeVisible({ timeout: 5_000 });
   });
 });

@@ -52,6 +52,9 @@ pub struct SourceConfig {
     pub window_height: Option<f32>,
     #[serde(default)]
     pub adb_favorites: Vec<AdbFavoriteCommand>,
+    /// Starred built-in ADB catalog command IDs (e.g. `"dumpsys"`, `"pm_clear"`).
+    #[serde(default)]
+    pub adb_favorite_cmd_ids: Vec<String>,
 }
 
 impl Default for SourceConfig {
@@ -72,6 +75,7 @@ impl Default for SourceConfig {
             window_width: None,
             window_height: None,
             adb_favorites: Vec::new(),
+            adb_favorite_cmd_ids: Vec::new(),
         }
     }
 }
@@ -288,6 +292,7 @@ mod tests {
         assert!(!cfg.auto_refresh);
         assert!(!cfg.use_dp_unit);
         assert!(cfg.adb_favorites.is_empty());
+        assert!(cfg.adb_favorite_cmd_ids.is_empty());
     }
 
     #[test]
@@ -295,14 +300,17 @@ mod tests {
         let json = r#"{
             "adb_favorites": [
                 { "id": "f1", "title": "Top Activity", "raw_args": "shell dumpsys activity top" }
-            ]
+            ],
+            "adb_favorite_cmd_ids": ["dumpsys", "pm_clear"]
         }"#;
         let cfg: SourceConfig = serde_json::from_str(json).unwrap();
         assert_eq!(cfg.adb_favorites.len(), 1);
         assert!(cfg.adb_favorites[0].device_scoped);
+        assert_eq!(cfg.adb_favorite_cmd_ids, vec!["dumpsys", "pm_clear"]);
 
         let serialized = serde_json::to_string(&cfg).unwrap();
         let reparsed: SourceConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(reparsed.adb_favorites, cfg.adb_favorites);
+        assert_eq!(reparsed.adb_favorite_cmd_ids, cfg.adb_favorite_cmd_ids);
     }
 }

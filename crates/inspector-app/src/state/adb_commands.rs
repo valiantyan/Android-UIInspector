@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 pub const MAX_ADB_HISTORY: usize = 50;
 pub const MAX_HISTORY_OUTPUT_BYTES: usize = 64 * 1024;
+pub const MAX_CATALOG_FAVORITES: usize = 66;
 
 const ADB_WINDOW_WIDTH: f32 = 1060.0;
 const ADB_WINDOW_HEIGHT: f32 = 720.0;
@@ -45,6 +46,17 @@ pub(crate) fn push_history_bounded(
     queue.push_front(entry);
     while queue.len() > MAX_ADB_HISTORY {
         queue.pop_back();
+    }
+}
+
+pub(crate) fn toggle_catalog_favorite_ids(list: &mut Vec<String>, cmd_id: &str) -> bool {
+    if let Some(pos) = list.iter().position(|id| id == cmd_id) {
+        list.remove(pos);
+        false
+    } else {
+        list.insert(0, cmd_id.to_string());
+        list.truncate(MAX_CATALOG_FAVORITES);
+        true
     }
 }
 
@@ -96,6 +108,15 @@ impl InspectorApp {
             self.save_source_config(cx);
             cx.notify();
         }
+    }
+
+    pub fn toggle_adb_catalog_favorite(&mut self, cmd_id: &str, cx: &mut Context<Self>) -> bool {
+        let added =
+            toggle_catalog_favorite_ids(&mut self.source_config.adb_favorite_cmd_ids, cmd_id);
+        self.adb_favorites_version = self.adb_favorites_version.wrapping_add(1);
+        self.save_source_config(cx);
+        cx.notify();
+        added
     }
 
     pub fn open_or_focus_adb_window(&mut self, cx: &mut Context<Self>) {
@@ -194,5 +215,21 @@ mod tests {
         let head = q.front().unwrap();
         assert!(head.truncated);
         assert!(head.output_preview.len() <= MAX_HISTORY_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn toggle_catalog_favorite_ids_adds_removes_and_bounds() {
+        let mut favs = Vec::new();
+        assert!(toggle_catalog_favorite_ids(&mut favs, "dumpsys"));
+        assert!(toggle_catalog_favorite_ids(&mut favs, "pm_clear"));
+        assert_eq!(favs, vec!["pm_clear", "dumpsys"]);
+
+        assert!(!toggle_catalog_favorite_ids(&mut favs, "dumpsys"));
+        assert_eq!(favs, vec!["pm_clear"]);
+
+        for i in 0..80 {
+            toggle_catalog_favorite_ids(&mut favs, &format!("cmd_{i}"));
+        }
+        assert_eq!(favs.len(), MAX_CATALOG_FAVORITES);
     }
 }

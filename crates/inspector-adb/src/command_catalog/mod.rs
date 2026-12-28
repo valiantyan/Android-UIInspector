@@ -44,6 +44,20 @@ impl AdbCategory {
             Self::DeviceControl => "设备控制/安全",
         }
     }
+
+    /// Concise 2-char bookmark tab label for the book-spine index rail.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::GeneralServer => "常规",
+            Self::Networking => "无线",
+            Self::PortForwarding => "端口",
+            Self::AppPackage => "应用",
+            Self::FileTransfer => "文件",
+            Self::Diagnostics => "诊断",
+            Self::DisplayInput => "显示",
+            Self::DeviceControl => "控制",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +144,27 @@ pub struct AdbCommandSpec {
     pub params: &'static [ParamSpec],
 }
 
+impl AdbCommandSpec {
+    /// Splits `"<cmd> · <中文简称>"` into `(command_token, chinese_label)`.
+    pub fn split_title(&self) -> (&'static str, &'static str) {
+        self.title.split_once(" · ").unwrap_or((self.title, ""))
+    }
+}
+
+/// Curated daily high-frequency ADB commands shown on the default "常用" bookmark tab.
+pub const FEATURED_COMMAND_IDS: &[&str] = &[
+    "devices",
+    "install",
+    "am_start",
+    "am_force_stop",
+    "pm_clear",
+    "logcat",
+    "dumpsys",
+    "screencap",
+    "push",
+    "connect",
+];
+
 static ALL_COMMANDS: LazyLock<Vec<AdbCommandSpec>> = LazyLock::new(|| {
     let mut all = Vec::with_capacity(specs::CORE_SPECS.len() + specs_device::DEVICE_SPECS.len());
     all.extend_from_slice(specs::CORE_SPECS);
@@ -139,6 +174,13 @@ static ALL_COMMANDS: LazyLock<Vec<AdbCommandSpec>> = LazyLock::new(|| {
 
 pub fn all_commands() -> &'static [AdbCommandSpec] {
     ALL_COMMANDS.as_slice()
+}
+
+pub fn featured_commands() -> Vec<&'static AdbCommandSpec> {
+    FEATURED_COMMAND_IDS
+        .iter()
+        .filter_map(|id| find_command(id))
+        .collect()
 }
 
 pub fn find_command(id: &str) -> Option<&'static AdbCommandSpec> {
@@ -688,5 +730,31 @@ mod tests {
             "adb -s SER1 shell 'echo hello world'"
         );
         assert_eq!(strip_leading_serial(&args), "shell 'echo hello world'");
+    }
+
+    #[test]
+    fn featured_commands_and_book_labels_are_valid_and_unique() {
+        let featured = featured_commands();
+        assert_eq!(featured.len(), FEATURED_COMMAND_IDS.len());
+        let mut seen = HashSet::new();
+        for spec in &featured {
+            assert!(seen.insert(spec.id), "duplicate featured id: {}", spec.id);
+        }
+        assert_eq!(featured[0].id, "devices");
+
+        for &cat in AdbCategory::ALL {
+            assert!(!cat.short_label().is_empty());
+            assert!(all_commands().iter().any(|c| c.category == cat));
+        }
+
+        for spec in all_commands() {
+            let (cmd_tok, zh) = spec.split_title();
+            assert!(!cmd_tok.is_empty(), "empty cmd token for {}", spec.id);
+            assert!(
+                !zh.is_empty(),
+                "missing Chinese title split for {}",
+                spec.id
+            );
+        }
     }
 }

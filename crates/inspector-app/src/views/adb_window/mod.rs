@@ -42,6 +42,13 @@ pub(super) enum BottomTab {
     History,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogTab {
+    Featured,
+    Favorites,
+    Category(AdbCategory),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingExecution {
     pub title: String,
@@ -87,6 +94,7 @@ pub(super) struct AppContextSnapshot {
     pub main_serial: Option<String>,
     pub active_package: Option<String>,
     pub favorites: Vec<AdbFavoriteCommand>,
+    pub favorite_cmd_ids: Vec<String>,
     pub history: Vec<AdbHistoryEntry>,
 }
 
@@ -98,8 +106,7 @@ pub struct AdbWindowView {
     pub(super) target_override: TargetOverride,
     pub(super) show_device_menu: bool,
 
-    pub(super) selected_category: Option<AdbCategory>,
-    pub(super) show_favorites_only: bool,
+    pub(super) catalog_tab: CatalogTab,
     pub(super) search_input: Entity<InputState>,
     _search_sub: Subscription,
     pub(super) search_text: String,
@@ -144,10 +151,8 @@ impl AdbWindowView {
             }
         });
 
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索全部 ADB / shell 命令（如 install / pair / dumpsys）...")
-        });
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("搜索全部 66 条命令（跨章检索）..."));
         let search_sub = cx.subscribe(&search_input, |this, inp, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.search_text = inp.read(cx).value().to_string();
@@ -185,8 +190,7 @@ impl AdbWindowView {
             observed_app: initial_observed,
             target_override: TargetOverride::FollowMain,
             show_device_menu: false,
-            selected_category: None,
-            show_favorites_only: false,
+            catalog_tab: CatalogTab::Featured,
             search_input,
             _search_sub: search_sub,
             search_text: String::new(),
@@ -228,6 +232,7 @@ impl AdbWindowView {
             main_serial: app_ref.active_device_serial(),
             active_package: app_ref.active_package_name(),
             favorites: app_ref.source_config.adb_favorites.clone(),
+            favorite_cmd_ids: app_ref.source_config.adb_favorite_cmd_ids.clone(),
             history: app_ref.adb_history.iter().cloned().collect(),
         }
     }
@@ -337,6 +342,33 @@ impl AdbWindowView {
             }
         })
         .detach();
+    }
+
+    pub(super) fn switch_catalog_tab(
+        &mut self,
+        tab: CatalogTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catalog_tab = tab;
+        if !self.search_text.is_empty() {
+            self.search_text.clear();
+            self.search_input
+                .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_catalog_favorite(&mut self, cmd_id: &'static str, cx: &mut Context<Self>) {
+        let added = self
+            .app
+            .update(cx, |app, cx| app.toggle_adb_catalog_favorite(cmd_id, cx));
+        self.toast_text = Some(if added {
+            "★ 已收藏到 config.json".to_string()
+        } else {
+            "☆ 已取消收藏".to_string()
+        });
+        cx.notify();
     }
 
     pub(super) fn fill_raw_input(
