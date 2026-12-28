@@ -40,6 +40,9 @@
 - **切页自动同步、零插件源码跳转与崩溃日志**
   - 开启自动同步后，手机端切页或弹窗自动防抖刷新快照；内置实时 ADB / 崩溃日志抽屉，支持按级别/Agent 过滤与未读错误提醒。
   - 按包名可选关联本地 Android 源码目录（本地只读并行倒排索引，自动拦截根目录与系统/家目录误扫），点击控件、`OnClick` 或顶部 `Activity / Fragment` 徽标直接唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Zed 定位对应文件与行号。
+- **独立 ADB 命令中心（全量 ADB 命令集成）**
+  - 启动页与工作区工具栏均可一键打开独立「ADB 命令」窗口，涵盖 8 大分类、66 条官方 `adb` 全量子命令与高频 `adb shell` 调试命令（连接/无线配对、APK 安装卸载、文件推送拉取、端口正反向转发、`am`/`pm`/`dumpsys`/`wm`/`input`/`settings`/`screencap`/`screenrecord`/`bugreport`、`reboot`/`root`/`remount`/`sideload` 等），并提供原始 ADB 命令栏兜底与一键拉起系统交互式终端。
+  - 支持目标设备自动跟随/切换、当前 App 包名预填、原生文件/目录选择器、实时流式输出与一键中止、高危命令二次确认、会话历史回填重跑及收藏命令持久化至 `config.json`。
 
 ## 安装使用（macOS Apple Silicon / arm64）
 

@@ -1,3 +1,4 @@
+pub mod adb_window;
 pub mod diff_drawer;
 pub mod hierarchy_tree;
 pub mod launcher;

@@ -1,8 +1,11 @@
+mod adb_commands;
 mod events;
 mod network;
 pub mod properties;
 mod session;
 mod source;
+
+pub use adb_commands::AdbHistoryEntry;
 
 use crate::views;
 use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
@@ -152,6 +155,11 @@ pub struct InspectorApp {
     pub network_version: u64,
     pub network_signal: Entity<NetworkSignal>,
     pub network_window: Option<WindowHandle<Root>>,
+
+    pub adb_window: Option<WindowHandle<Root>>,
+    pub adb_history: VecDeque<AdbHistoryEntry>,
+    pub adb_history_version: u64,
+    pub adb_favorites_version: u64,
 
     pub snapshot: Option<Snapshot>,
     pub snapshot_index: Option<SnapshotIndex>,
@@ -578,6 +586,10 @@ impl InspectorApp {
             network_version: 0,
             network_signal,
             network_window: None,
+            adb_window: None,
+            adb_history: VecDeque::new(),
+            adb_history_version: 0,
+            adb_favorites_version: 0,
             snapshot: None,
             snapshot_index: None,
             cached_visible_rects: Arc::new(Vec::new()),
