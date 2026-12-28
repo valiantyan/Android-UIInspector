@@ -111,7 +111,7 @@ fn adb_exe_name() -> &'static str {
     if cfg!(windows) { "adb.exe" } else { "adb" }
 }
 
-fn configure_no_window(cmd: &mut Command) -> &mut Command {
+pub(crate) fn configure_no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

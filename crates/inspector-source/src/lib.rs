@@ -3,7 +3,7 @@ mod ide;
 mod index;
 mod resolve;
 
-pub use config::{SourceConfig, validate_source_root};
+pub use config::{AdbFavoriteCommand, SourceConfig, validate_source_root};
 pub use ide::{detect_default_ide, detect_installed_ides, open_in_ide};
 pub use index::SourceIndex;
 pub use resolve::{

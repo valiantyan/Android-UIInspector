@@ -2,6 +2,18 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.1.0
+
+### 独立 ADB 命令中心（覆盖全量 ADB 命令与流式执行，#67）
+- **声明式全量 ADB 命令目录与原始命令兜底**：
+  - 在 `inspector-adb` 新增 8 大分类、66 条结构化命令目录，完整覆盖官方 `adb --help` 全部分组子命令（常规与服务、无线连接与配对 `connect`/`pair`/`mdns`、端口正向/反向转发 `forward`/`reverse`、单包/多 Split APK 安装与卸载、文件 `push`/`pull`/`sync`、诊断 `bugreport`/`jdwp`/`logcat`/`backup`/`restore`、设备控制与安全 `reboot`/`root`/`remount`/`verity`/`sideload`/`keygen`/`emu`/`wait-for-*`）及高频 `adb shell` 调试命令（`am`/`pm`/`dumpsys`/`wm`/`input`/`settings`/`getprop`/`setprop`/`screencap`/`screenrecord`）；
+  - 顶部常驻「原始 ADB 命令栏」，支持 POSIX 引号分词解析、前导 `adb` 自动剥离与任意自定义参数执行；无参交互式 `adb shell` 提供一键「⌘ 交互式终端」拉起系统终端。
+- **独立窗口、渲染隔离与安全流式执行**：
+  - 沿用独立窗口渲染隔离架构新增 `AdbWindowView`，可在启动页与工作区工具栏随时打开，无需先连接目标 App；
+  - 后台独立线程异步派生 `adb` 子进程实时流式回显 stdout/stderr，支持一键「■ 停止运行」并防止子进程/孙进程管道死锁或僵尸进程残留；`screencap` 直写本地 PNG 文件；
+  - 默认自动跟随主窗口当前设备（自动注入 `-s <serial>`，Host 级命令自动忽略 `-s`）并支持在窗口内自由切换或选全局；连接 App 时自动预填包名；高危/破坏性命令（如 `reboot`、`uninstall`、`pm clear`、`kill-server`、`remount`、`sideload`、`rm -rf` 等）强制弹出二次确认条；
+  - 复用 GPUI 原生文件/目录选择器点选 APK 与导出目录；支持会话内有界命令历史（上限 50 条）以及收藏常用命令持久化至 `config.json`（向后兼容 `#[serde(default)]`）。
+
 ## v3.0.3
 
 ### 网络窗口模块化重写与缓存/Pin 泄漏修复（#65）

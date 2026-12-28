@@ -303,6 +303,18 @@ pub fn render(
         .gap_2()
         .child(action_btn(
             p,
+            "btn-open-adb-window",
+            "ADB 命令",
+            if app.adb_window.is_some() {
+                GlassBtnKind::TintBlue
+            } else {
+                GlassBtnKind::Secondary
+            },
+            true,
+            cx.listener(|this, _, _, cx| this.open_or_focus_adb_window(cx)),
+        ))
+        .child(action_btn(
+            p,
             "btn-open-network-window",
             network_btn_label,
             network_btn_kind,

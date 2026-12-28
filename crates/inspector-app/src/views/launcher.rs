@@ -593,6 +593,18 @@ pub fn render(
         ))
         .child(action_btn(
             p,
+            "launcher-open-adb-window",
+            "ADB 命令",
+            if app.adb_window.is_some() {
+                GlassBtnKind::TintBlue
+            } else {
+                GlassBtnKind::Secondary
+            },
+            true,
+            cx.listener(|this, _, _, cx| this.open_or_focus_adb_window(cx)),
+        ))
+        .child(action_btn(
+            p,
             "launcher-open-health",
             "环境体检",
             GlassBtnKind::Secondary,

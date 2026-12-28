@@ -8,6 +8,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbFavoriteCommand {
+    pub id: String,
+    pub title: String,
+    /// Raw adb arguments (without leading `adb` or `-s <serial>`), e.g. `shell dumpsys activity top`.
+    pub raw_args: String,
+    #[serde(default = "default_true")]
+    pub device_scoped: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
     /// User-selected IDE `.app` bundle or CLI executable path.
@@ -40,6 +50,8 @@ pub struct SourceConfig {
     pub window_width: Option<f32>,
     #[serde(default)]
     pub window_height: Option<f32>,
+    #[serde(default)]
+    pub adb_favorites: Vec<AdbFavoriteCommand>,
 }
 
 impl Default for SourceConfig {
@@ -59,6 +71,7 @@ impl Default for SourceConfig {
             theme_mode: None,
             window_width: None,
             window_height: None,
+            adb_favorites: Vec::new(),
         }
     }
 }
@@ -262,4 +275,34 @@ fn has_project_marker(dir: &Path, markers: &[&str], remaining_depth: usize) -> b
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_without_adb_favorites_deserializes_with_default() {
+        let legacy_json = r#"{"auto_refresh":false,"use_dp_unit":false}"#;
+        let cfg: SourceConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(!cfg.auto_refresh);
+        assert!(!cfg.use_dp_unit);
+        assert!(cfg.adb_favorites.is_empty());
+    }
+
+    #[test]
+    fn adb_favorites_roundtrip_and_default_device_scoped_true() {
+        let json = r#"{
+            "adb_favorites": [
+                { "id": "f1", "title": "Top Activity", "raw_args": "shell dumpsys activity top" }
+            ]
+        }"#;
+        let cfg: SourceConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.adb_favorites.len(), 1);
+        assert!(cfg.adb_favorites[0].device_scoped);
+
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        let reparsed: SourceConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.adb_favorites, cfg.adb_favorites);
+    }
 }

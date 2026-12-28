@@ -7,7 +7,7 @@
 | 层级 | 路径 | 职责说明 | 允许依赖 |
 | --- | --- | --- | --- |
 | 桌面 UI 应用 | `crates/inspector-app` | GPUI 窗口生命周期、状态编排、异步事件泵、各业务视图渲染与 E2E 示例 | `inspector-adb`, `inspector-source`, `inspector-protocol` |
-| ADB 与探针会话 | `crates/inspector-adb` | 设备与可调试进程发现、探针二进制内嵌、JVMTI 挂载与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级 | `inspector-protocol` |
+| ADB 与探针会话 | `crates/inspector-adb` | 设备与可调试进程发现、探针二进制内嵌、JVMTI 挂载与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与流式执行器 | `inspector-protocol` |
 | 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
 | 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含单行 POSIX cURL 格式化与 JSON 美化）、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
 | Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`NativeBridge`、`WindowCollector`、`FastJsonWriter`、`ViewInspector`、`ComposeInspector`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
@@ -24,7 +24,7 @@
 
 - `crates/inspector-app/src/main.rs`：GPUI 应用初始化、主题配置与主窗口生命周期。
 - `crates/inspector-app/src/state/`（状态与异步编排层）：统一持有 `InspectorApp` 状态、设备/探针会话、属性热改/还原、源码索引配置、事件泵（`async-channel` 零空转唤醒）与网络请求有界缓冲（500 条 / 32MB）。
-- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、工具栏、画布、视图树、属性面板、日志抽屉与独立网络窗口；高频局部更新经独立 GPUI 实体隔离（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
+- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、工具栏、画布、视图树、属性面板、日志抽屉、独立网络窗口与独立 ADB 命令中心窗口；高频局部更新经独立 GPUI 实体隔离（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
 - `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引、定位 Compose/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 唤起。
 - `crates/inspector-app/examples/e2e.rs`：端侧探针参数化实机冒烟入口；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
 
