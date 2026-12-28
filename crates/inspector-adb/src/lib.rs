@@ -9,10 +9,10 @@ mod session;
 
 pub use adb_client::host_version;
 pub use command_catalog::{
-    AdbCategory, AdbCommandSpec, CommandOutputMode, DangerLevel, ParamKind, ParamSpec, TargetScope,
-    all_commands, build_command_args, default_params_for, find_command, format_command_preview,
-    is_raw_command_destructive, parse_raw_adb_input, raw_command_refreshes_devices,
-    split_shell_tokens, strip_leading_serial,
+    AdbCategory, AdbCommandSpec, CommandOutputMode, DangerLevel, FEATURED_COMMAND_IDS, ParamKind,
+    ParamSpec, TargetScope, all_commands, build_command_args, default_params_for,
+    featured_commands, find_command, format_command_preview, is_raw_command_destructive,
+    parse_raw_adb_input, raw_command_refreshes_devices, split_shell_tokens, strip_leading_serial,
 };
 pub use command_runner::{
     AdbCommandHandle, AdbRunEvent, OutputLine, OutputStreamKind,
