@@ -2,6 +2,12 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.1.1
+
+### 修复 ADB 命令中心实时输出长行截断与横向滚动失效（#69）
+- **双向虚拟化滚动支持**：`adb-console-output` 改用 `ListHorizontalSizingBehavior::Unconstrained`、`with_width_from_item`（按等宽显示宽度自动识别最宽行）与 `ScrollbarAxis::Both` 双轴滚动条，窄窗口或长行输出（如 `adb help`、`adb devices -l`、`dumpsys`）可自由横向/纵向滑动完整查看，底部与右侧预留内边距防滚动条遮挡。
+- **消除热路径冗余拷贝**：在 `AdbWindowView` 中按变更脏标缓存 `Arc<Vec<OutputLine>>` 与最宽行索引，滚动与悬停重绘期间零全量 `Vec` 拷贝。
+
 ## v3.1.0
 
 ### 独立 ADB 命令中心（覆盖全量 ADB 命令与流式执行，#67）
