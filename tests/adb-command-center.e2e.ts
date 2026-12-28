@@ -91,7 +91,22 @@ describe('ADB Command Center independent window', () => {
       timeout: 5_000,
     });
 
-    // 3. Filter to "设备控制/安全" category, run device-scoped `get-state`, verify `-s <serial>` & real state
+    // 3. Run `adb help` (long output lines) and verify bidirectional scroll region + complete long URL preserved
+    await screen.getByTestId('adb-cmd-help').tap();
+    await expect(screen.getByTestId('adb-cmd-preview')).toContainText('adb help', {
+      timeout: 5_000,
+    });
+    await screen.getByTestId('btn-adb-run-form').tap();
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (2)', {
+      timeout: 15_000,
+    });
+    await expect(screen.getByTestId('adb-console-output-wrap')).toBeVisible({ timeout: 5_000 });
+    await screen.getByTestId('btn-adb-copy-output').tap();
+    await expect
+      .poll(() => readClipboard(), { timeout: 5_000 })
+      .toContain('docs/user/adb.1.md');
+
+    // 4. Filter to "设备控制/安全" category, run device-scoped `get-state`, verify `-s <serial>` & real state
     await screen.getByTestId('adb-cat-7').tap();
     await screen.getByTestId('adb-cmd-get_state').tap();
     await expect(screen.getByTestId('adb-cmd-preview')).toContainText(
@@ -99,7 +114,7 @@ describe('ADB Command Center independent window', () => {
       { timeout: 5_000 },
     );
     await screen.getByTestId('btn-adb-run-form').tap();
-    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (2)', {
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (3)', {
       timeout: 15_000,
     });
     await expect(screen.getByTestId('adb-console-status')).toContainText('exit 0', {

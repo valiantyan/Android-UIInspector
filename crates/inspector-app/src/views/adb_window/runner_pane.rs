@@ -2,16 +2,17 @@ use super::{AdbWindowView, AppContextSnapshot, BottomTab};
 use crate::views::theme::{GlassBtnKind, GlassPalette};
 use crate::views::{action_btn, panel_frame};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
+    ParentElement, Role, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px,
+    uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
+use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_adb::{
     DangerLevel, OutputLine, OutputStreamKind, ParamKind, TargetScope, build_command_args,
     format_command_preview, strip_leading_serial,
 };
-use std::sync::Arc;
 
 const CONSOLE_ROW_HEIGHT: f32 = 19.0;
 
@@ -637,38 +638,64 @@ impl AdbWindowView {
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::Output => {
-                let rows: Arc<Vec<OutputLine>> =
-                    Arc::new(self.output_lines.iter().cloned().collect());
-                uniform_list("adb-console-output", line_count, move |range, _, _| {
-                    range
-                        .map(|i| {
-                            let Some(line) = rows.get(i) else {
-                                return div().h(px(CONSOLE_ROW_HEIGHT)).into_any_element();
-                            };
-                            let color = match line.stream {
-                                OutputStreamKind::Stdout => p.text_primary,
-                                OutputStreamKind::Stderr => p.red_text,
-                                OutputStreamKind::System => p.text_tertiary,
-                            };
-                            div()
-                                .id(SharedString::from(format!("adb-out-row-{i}")))
-                                .h(px(CONSOLE_ROW_HEIGHT))
-                                .w_full()
-                                .px_2()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_family("Menlo")
-                                .text_color(color)
-                                .child(line.text.clone())
-                                .into_any_element()
+                self.ensure_output_cache();
+                let rows = self.output_rows_cache.clone();
+                let widest_idx = self.output_widest_idx;
+                div()
+                    .id("adb-console-output-wrap")
+                    .role(Role::Region)
+                    .accessibility_id("adb-console-output-wrap")
+                    .aria_label("实时输出滚动区")
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .min_w(px(0.0))
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(p.input_bg)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .overflow_hidden()
+                    .child(
+                        uniform_list("adb-console-output", line_count, move |range, _, _| {
+                            range
+                                .map(|i| {
+                                    let Some(line) = rows.get(i) else {
+                                        return div().h(px(CONSOLE_ROW_HEIGHT)).into_any_element();
+                                    };
+                                    let color = match line.stream {
+                                        OutputStreamKind::Stdout => p.text_primary,
+                                        OutputStreamKind::Stderr => p.red_text,
+                                        OutputStreamKind::System => p.text_tertiary,
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("adb-out-row-{i}")))
+                                        .h(px(CONSOLE_ROW_HEIGHT))
+                                        .min_w_full()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(color)
+                                        .child(line.text.clone())
+                                        .into_any_element()
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&self.output_scroll)
-                .flex_1()
-                .min_h(px(0.0))
-                .into_any_element()
+                        .size_full()
+                        .py_2()
+                        .pl_2p5()
+                        .pr_4()
+                        .pb_4()
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .with_width_from_item(widest_idx)
+                        .track_scroll(&self.output_scroll),
+                    )
+                    .scrollbar(&self.output_scroll, ScrollbarAxis::Both)
+                    .into_any_element()
             }
             BottomTab::History => {
                 if snap.history.is_empty() {
@@ -767,8 +794,7 @@ impl AdbWindowView {
                                             GlassBtnKind::Secondary,
                                             true,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.output_lines.clear();
-                                                this.output_bytes = 0;
+                                                this.clear_output();
                                                 for l in view_out.lines() {
                                                     this.append_output_line(OutputLine {
                                                         stream: OutputStreamKind::Stdout,
@@ -828,6 +854,8 @@ impl AdbWindowView {
         panel_frame(p)
             .flex_1()
             .min_h(px(180.0))
+            .min_w(px(0.0))
+            .overflow_hidden()
             .p_3()
             .flex()
             .flex_col()
@@ -927,9 +955,7 @@ impl AdbWindowView {
                                     if this.bottom_tab == BottomTab::History {
                                         this.app.update(cx, |app, cx| app.clear_adb_history(cx));
                                     } else {
-                                        this.output_lines.clear();
-                                        this.output_bytes = 0;
-                                        this.output_truncated = false;
+                                        this.clear_output();
                                         cx.notify();
                                     }
                                 }),

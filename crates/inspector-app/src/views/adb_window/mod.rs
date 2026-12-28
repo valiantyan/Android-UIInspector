@@ -21,6 +21,7 @@ use inspector_adb::{
 use inspector_source::AdbFavoriteCommand;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -119,6 +120,9 @@ pub struct AdbWindowView {
     pub(super) output_lines: VecDeque<OutputLine>,
     pub(super) output_bytes: usize,
     pub(super) output_truncated: bool,
+    pub(super) output_rows_cache: Arc<Vec<OutputLine>>,
+    pub(super) output_widest_idx: Option<usize>,
+    pub(super) output_cache_dirty: bool,
     pub(super) output_scroll: UniformListScrollHandle,
     pub(super) pending_scroll_bottom: bool,
 
@@ -203,6 +207,9 @@ impl AdbWindowView {
             }]),
             output_bytes: 0,
             output_truncated: false,
+            output_rows_cache: Arc::new(Vec::new()),
+            output_widest_idx: None,
+            output_cache_dirty: true,
             output_scroll: UniformListScrollHandle::new(),
             pending_scroll_bottom: false,
             bottom_tab: BottomTab::Output,
@@ -472,9 +479,7 @@ impl AdbWindowView {
         self.pending_danger = None;
         self.toast_text = None;
         self.bottom_tab = BottomTab::Output;
-        self.output_lines.clear();
-        self.output_bytes = 0;
-        self.output_truncated = false;
+        self.clear_output();
         self.append_output_line(OutputLine {
             stream: OutputStreamKind::System,
             text: format!("$ {}", exec.display_cmd),
@@ -589,6 +594,30 @@ impl AdbWindowView {
         .detach();
     }
 
+    pub(super) fn clear_output(&mut self) {
+        self.output_lines.clear();
+        self.output_bytes = 0;
+        self.output_truncated = false;
+        self.output_rows_cache = Arc::new(Vec::new());
+        self.output_widest_idx = None;
+        self.output_cache_dirty = false;
+        self.output_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
+    }
+
+    pub(super) fn ensure_output_cache(&mut self) {
+        if !self.output_cache_dirty {
+            return;
+        }
+        let rows: Vec<OutputLine> = self.output_lines.iter().cloned().collect();
+        self.output_widest_idx = widest_output_line_index(&rows);
+        self.output_rows_cache = Arc::new(rows);
+        self.output_cache_dirty = false;
+    }
+
     pub(super) fn append_output_line(&mut self, line: OutputLine) {
         self.output_bytes = self.output_bytes.saturating_add(line.text.len());
         self.output_lines.push_back(line);
@@ -600,6 +629,7 @@ impl AdbWindowView {
                 self.output_truncated = true;
             }
         }
+        self.output_cache_dirty = true;
     }
 
     pub(super) fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
@@ -893,5 +923,56 @@ impl Render for AdbWindowView {
                     .child(self.render_catalog_pane(&snap, cx))
                     .child(self.render_runner_pane(&snap, cx)),
             )
+    }
+}
+
+pub(super) fn widest_output_line_index(lines: &[OutputLine]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, line)| {
+            line.text
+                .chars()
+                .map(|c| if c.is_ascii() { 1usize } else { 2usize })
+                .sum::<usize>()
+        })
+        .map(|(idx, _)| idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widest_output_line_index_accounts_for_long_urls_and_cjk_width() {
+        assert_eq!(widest_output_line_index(&[]), None);
+
+        let lines = vec![
+            OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: "short".into(),
+            },
+            OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: "Online documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md".into(),
+            },
+            OutputLine {
+                stream: OutputStreamKind::System,
+                text: "[system] 执行完成 · exit 0 · 23 ms".into(),
+            },
+        ];
+        assert_eq!(widest_output_line_index(&lines), Some(1));
+
+        let cjk_lines = vec![
+            OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: "1234567890".into(),
+            },
+            OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: "一二三四五六".into(),
+            },
+        ];
+        assert_eq!(widest_output_line_index(&cjk_lines), Some(1));
     }
 }
