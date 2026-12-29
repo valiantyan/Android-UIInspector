@@ -15,7 +15,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Pure-reflection Jetpack Compose inspector (compatible with Compose 1.0–1.8+ on Android 8+).
+ * Pure-reflection Jetpack Compose inspector (compatible with Compose 1.0–1.11+ on Android 8+).
  * Caches reflection lookups to avoid main-thread GC churn and never throws into the host app.
  */
 public final class ComposeInspector {
@@ -31,6 +31,7 @@ public final class ComposeInspector {
     private static final byte[] K_RES_ID = FastJsonWriter.keyBytes("res_id_name");
     private static final byte[] K_COMPOSE_SRC = FastJsonWriter.keyBytes("compose_source");
     private static final byte[] K_TEXT = FastJsonWriter.keyBytes("text_preview");
+    private static final byte[] K_DESC = FastJsonWriter.keyBytes("content_desc");
     private static final byte[] K_BOUNDS = FastJsonWriter.keyBytes("bounds");
     private static final byte[] K_LEFT = FastJsonWriter.keyBytes("left");
     private static final byte[] K_TOP = FastJsonWriter.keyBytes("top");
@@ -40,8 +41,9 @@ public final class ComposeInspector {
     private static final byte[] K_PROPS = FastJsonWriter.keyBytes("properties");
     private static final byte[] K_CHILDREN = FastJsonWriter.keyBytes("children");
 
-    private static final class SemanticsInfo {
+    static final class SemanticsInfo {
         String text;
+        String contentDesc;
         String testTag;
         String role;
         String stateDesc;
@@ -61,8 +63,8 @@ public final class ComposeInspector {
         if (layoutNode == null) return new JSONArray();
         int[] bounds = extractBounds(layoutNode, 0, 0);
         SemanticsInfo sem = extractSemanticsInfo(layoutNode);
-        String sourceHint = extractComposeSourceHint(layoutNode);
-        return collectComposeProperties(layoutNode, bounds, sem, sourceHint);
+        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, true);
+        return collectComposeProperties(layoutNode, bounds, sem, modHints.sourceHint, modHints.summary);
     }
 
     public static void writeComposeChildren(
@@ -83,8 +85,9 @@ public final class ComposeInspector {
         try {
             Object rootLayoutNode = getRootLayoutNode(composeView);
             if (rootLayoutNode == null) return;
+            Map<Object, ComposeNodeNamer.ComposableOrigin> origins = ComposeNodeNamer.extractComposableOrigins(composeView);
             writeLayoutNode(
-                    w, rootLayoutNode, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
+                    w, rootLayoutNode, origins, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
                     viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
         } catch (Throwable ignored) {}
     }
@@ -92,6 +95,7 @@ public final class ComposeInspector {
     private static void writeLayoutNode(
             FastJsonWriter w,
             Object layoutNode,
+            Map<Object, ComposeNodeNamer.ComposableOrigin> origins,
             int hostLeft,
             int hostTop,
             int depth,
@@ -111,9 +115,21 @@ public final class ComposeInspector {
         long nodeId = NodeRegistry.idFor(layoutNode);
         int[] bounds = extractBounds(layoutNode, hostLeft, hostTop);
         SemanticsInfo sem = extractSemanticsInfo(layoutNode);
-        String textPreview = sem.text;
-        String sourceHint = extractComposeSourceHint(layoutNode);
-        String simpleName = formatComposeSimpleName(sem, sourceHint);
+        Object interopHolder = findInteropViewHolder(layoutNode);
+        ComposeNodeNamer.ComposableOrigin origin = origins != null ? origins.get(layoutNode) : null;
+        boolean needProps = includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId);
+        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, needProps);
+        String sourceHint = (origin != null && origin.source != null) ? origin.source : modHints.sourceHint;
+        String mpName = ComposeNodeNamer.inferMeasurePolicyName(layoutNode);
+        String simpleName = ComposeNodeNamer.formatSimpleName(
+                origin != null ? origin.name : null,
+                interopHolder != null,
+                mpName,
+                modHints,
+                sem,
+                sourceHint);
+        String rawPreview = (sem.text != null && !sem.text.isEmpty()) ? sem.text : sem.contentDesc;
+        String textPreview = ComposeNodeNamer.truncatePreview(rawPreview);
 
         Object placedObj = invokeZeroArg(layoutNode, "isPlaced");
         boolean hasArea = bounds[2] > bounds[0] && bounds[3] > bounds[1];
@@ -135,6 +151,9 @@ public final class ComposeInspector {
         if (textPreview != null && !textPreview.isEmpty()) {
             w.key(K_TEXT).value(textPreview);
         }
+        if (sem.contentDesc != null && !sem.contentDesc.isEmpty()) {
+            w.key(K_DESC).value(sem.contentDesc);
+        }
         w.key(K_BOUNDS).beginObject();
         w.key(K_LEFT).value(bounds[0]);
         w.key(K_TOP).value(bounds[1]);
@@ -143,15 +162,12 @@ public final class ComposeInspector {
         w.endObject();
         w.key(K_VISIBLE).value(visible);
 
-        if (includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
-            w.key(K_PROPS).writeJsonArray(collectComposeProperties(layoutNode, bounds, sem, sourceHint));
+        if (needProps) {
+            w.key(K_PROPS).writeJsonArray(
+                    collectComposeProperties(layoutNode, bounds, sem, sourceHint, modHints.summary));
         }
 
         w.key(K_CHILDREN).beginArray();
-        Object interopHolder = invokeZeroArg(layoutNode, "getInteropViewFactoryHolder$ui_release");
-        if (interopHolder == null) {
-            interopHolder = readField(layoutNode, "interopViewFactoryHolder");
-        }
         if (interopHolder instanceof View && viewDepth < 64 && budget[0] > 0) {
             View holderView = (View) interopHolder;
             if (embeddedInteropViews != null) {
@@ -165,11 +181,25 @@ public final class ComposeInspector {
         for (Object child : getLayoutChildren(layoutNode)) {
             if (budget[0] <= 0) break;
             writeLayoutNode(
-                    w, child, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
+                    w, child, origins, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
                     viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
         }
         w.endArray();
         w.endObject();
+    }
+
+    private static Object findInteropViewHolder(Object layoutNode) {
+        Object holder = invokeFirstZeroArg(
+                layoutNode,
+                "getInteropViewFactoryHolder$ui",
+                "getInteropViewFactoryHolder$ui_release");
+        if (holder == null) {
+            holder = readField(layoutNode, "interopViewFactoryHolder");
+        }
+        if (holder == null) {
+            holder = invokeZeroArg(layoutNode, "getInteropView");
+        }
+        return holder;
     }
 
     private static Object getRootLayoutNode(View composeView) {
@@ -216,29 +246,12 @@ public final class ComposeInspector {
         return h;
     }
 
-    private static String formatComposeSimpleName(SemanticsInfo sem, String sourceHint) {
-        String rolePrefix = (sem.role != null && !sem.role.isEmpty()) ? (sem.role + " ") : "";
-        if (sem.text != null && !sem.text.isEmpty()) {
-            String trimmed = sem.text.length() > 24 ? sem.text.substring(0, 24) + "…" : sem.text;
-            return "Compose(" + rolePrefix + "\"" + trimmed + "\")";
-        }
-        if (sem.testTag != null && !sem.testTag.isEmpty()) {
-            return "Compose[" + rolePrefix + "#" + sem.testTag + "]";
-        }
-        if (sem.role != null && !sem.role.isEmpty()) {
-            return "Compose[" + sem.role + "]";
-        }
-        if (sourceHint != null) {
-            return "Compose[" + sourceHint + "]";
-        }
-        return "ComposeNode";
-    }
-
-    public static JSONArray collectComposeProperties(
+    private static JSONArray collectComposeProperties(
             Object layoutNode,
             int[] bounds,
             SemanticsInfo sem,
-            String sourceHint
+            String sourceHint,
+            String modifierChain
     ) throws JSONException {
         JSONArray props = new JSONArray();
 
@@ -252,6 +265,10 @@ public final class ComposeInspector {
         if (sem.text != null) {
             props.put(ViewInspector.prop("text", "Semantics Text", "Typography", "String", sem.text, false,
                     "Compose 不可变文本状态（零侵入模式只读）"));
+        }
+        if (sem.contentDesc != null) {
+            props.put(ViewInspector.prop("content_desc", "ContentDescription", "Compose", "String", sem.contentDesc, false,
+                    "Compose 语义无障碍描述"));
         }
         if (sem.role != null) {
             props.put(ViewInspector.prop("compose_role", "Role", "Compose", "String", sem.role, false,
@@ -275,7 +292,6 @@ public final class ComposeInspector {
             props.put(ViewInspector.prop("compose_source", "Source", "Compose", "String", sourceHint, false,
                     "Compose 源码位置"));
         }
-        String modifierChain = extractModifierSummary(layoutNode);
         if (modifierChain != null) {
             props.put(ViewInspector.prop("compose_modifiers", "Modifiers", "Compose", "String", modifierChain, false,
                     "来自 LayoutNode.getModifierInfo()"));
@@ -302,42 +318,18 @@ public final class ComposeInspector {
         return props;
     }
 
-    private static String extractModifierSummary(Object layoutNode) {
-        try {
-            Object raw = invokeZeroArg(layoutNode, "getModifierInfo");
-            if (!(raw instanceof List)) return null;
-            List<?> infos = (List<?>) raw;
-            if (infos.isEmpty()) return null;
-            StringBuilder sb = new StringBuilder();
-            int count = 0;
-            for (Object info : infos) {
-                if (info == null || count >= 12) break;
-                Object mod = invokeZeroArg(info, "getModifier");
-                if (mod == null) continue;
-                String name = mod.getClass().getSimpleName();
-                if (name.isEmpty()) continue;
-                if (sb.length() > 0) sb.append(" → ");
-                sb.append(name.replace("Element", ""));
-                count++;
-            }
-            return sb.length() > 0 ? sb.toString() : null;
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
     public static Object findOwnedLayer(Object layoutNode) {
         try {
-            Object coord = invokeZeroArg(layoutNode, "getOuterCoordinator$ui_release");
+            Object coord = invokeFirstZeroArg(layoutNode, "getOuterCoordinator$ui", "getOuterCoordinator$ui_release");
             if (coord == null) {
                 Object chain = readField(layoutNode, "nodes");
                 if (chain != null) {
-                    coord = invokeZeroArg(chain, "getOuterCoordinator$ui_release");
+                    coord = invokeFirstZeroArg(chain, "getOuterCoordinator$ui", "getOuterCoordinator$ui_release");
                     if (coord == null) coord = readField(chain, "outerCoordinator");
                 }
             } else if (coord.getClass().getSimpleName().contains("NodeChain")) {
                 Object chain = coord;
-                coord = invokeZeroArg(chain, "getOuterCoordinator$ui_release");
+                coord = invokeFirstZeroArg(chain, "getOuterCoordinator$ui", "getOuterCoordinator$ui_release");
                 if (coord == null) coord = readField(chain, "outerCoordinator");
             }
             if (coord == null) return null;
@@ -372,9 +364,12 @@ public final class ComposeInspector {
     private static List<Object> getLayoutChildren(Object layoutNode) {
         List<Object> list = new ArrayList<>();
         try {
-            Object raw = invokeZeroArg(layoutNode, "getZSortedChildren");
-            if (raw == null) raw = invokeZeroArg(layoutNode, "getChildren$ui_release");
-            if (raw == null) raw = invokeZeroArg(layoutNode, "getChildren");
+            Object raw = invokeFirstZeroArg(
+                    layoutNode,
+                    "getZSortedChildren",
+                    "getChildren$ui",
+                    "getChildren$ui_release",
+                    "getChildren");
             if (raw == null) return list;
 
             if (raw instanceof Collection) {
@@ -440,16 +435,21 @@ public final class ComposeInspector {
         return new int[]{left, top, left + Math.max(0, width), top + Math.max(0, height)};
     }
 
-    private static SemanticsInfo extractSemanticsInfo(Object layoutNode) {
+    static SemanticsInfo extractSemanticsInfo(Object layoutNode) {
         SemanticsInfo info = new SemanticsInfo();
         try {
-            Object sem = invokeZeroArg(layoutNode, "getCollapsedSemantics$ui_release");
+            Object sem = invokeFirstZeroArg(
+                    layoutNode,
+                    "getSemanticsConfiguration",
+                    "getCollapsedSemantics$ui_release",
+                    "getCollapsedSemantics$ui");
+            if (sem == null) sem = readField(layoutNode, "_semanticsConfiguration");
             if (sem == null) sem = readField(layoutNode, "_collapsedSemantics");
             if (sem == null) return info;
 
             Iterable<?> entries = null;
             if (sem instanceof Iterable) {
-                // SemanticsConfiguration implements Iterable<Map.Entry<...>> across Compose 1.0–1.8+
+                // SemanticsConfiguration implements Iterable<Map.Entry<...>> across Compose 1.0–1.11+
                 entries = (Iterable<?>) sem;
             } else {
                 Object propsMap = readField(sem, "props");
@@ -460,40 +460,78 @@ public final class ComposeInspector {
             if (entries == null) return info;
 
             StringBuilder textSb = new StringBuilder();
+            StringBuilder descSb = new StringBuilder();
             for (Object entryObj : entries) {
                 if (!(entryObj instanceof Map.Entry)) continue;
                 Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entryObj;
-                String keyStr = String.valueOf(entry.getKey());
+                String keyName = extractSemanticsKeyName(entry.getKey());
                 Object val = entry.getValue();
-                if (val == null) continue;
-                if (keyStr.contains("TestTag")) {
-                    info.testTag = String.valueOf(val).trim();
-                } else if (keyStr.contains("Role")) {
-                    info.role = String.valueOf(val).trim();
-                } else if (keyStr.contains("StateDescription")) {
-                    info.stateDesc = String.valueOf(val).trim();
-                } else if (keyStr.contains("ToggleableState")) {
-                    info.toggleState = String.valueOf(val).trim();
-                } else if (keyStr.contains("Disabled")) {
-                    info.disabled = true;
-                } else if (keyStr.contains("Selected") && Boolean.TRUE.equals(val)) {
-                    info.selected = true;
-                } else if (keyStr.contains("OnClick")) {
-                    info.hasOnClick = true;
-                } else if (keyStr.contains("Text") || keyStr.contains("ContentDescription")) {
-                    String s = formatSemanticsValue(val);
-                    if (!s.isEmpty()) {
-                        if (textSb.length() > 0) textSb.append(" ");
-                        textSb.append(s);
+                if (keyName == null || val == null) continue;
+                switch (keyName) {
+                    case "TestTag":
+                        info.testTag = String.valueOf(val).trim();
+                        break;
+                    case "Role":
+                        info.role = String.valueOf(val).trim();
+                        break;
+                    case "StateDescription":
+                        info.stateDesc = String.valueOf(val).trim();
+                        break;
+                    case "ToggleableState":
+                        info.toggleState = String.valueOf(val).trim();
+                        break;
+                    case "Disabled":
+                        info.disabled = true;
+                        break;
+                    case "Selected":
+                        if (Boolean.TRUE.equals(val)) info.selected = true;
+                        break;
+                    case "OnClick":
+                        info.hasOnClick = true;
+                        break;
+                    case "Text":
+                    case "EditableText": {
+                        String s = formatSemanticsValue(val);
+                        if (!s.isEmpty()) {
+                            if (textSb.length() > 0) textSb.append(" ");
+                            textSb.append(s);
+                        }
+                        break;
                     }
+                    case "ContentDescription": {
+                        String s = formatSemanticsValue(val);
+                        if (!s.isEmpty()) {
+                            if (descSb.length() > 0) descSb.append(" ");
+                            descSb.append(s);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
                 }
             }
-            String out = textSb.toString().trim();
-            if (!out.isEmpty()) {
-                info.text = out;
+            String outText = textSb.toString().trim();
+            if (!outText.isEmpty()) {
+                info.text = outText;
+            }
+            String outDesc = descSb.toString().trim();
+            if (!outDesc.isEmpty()) {
+                info.contentDesc = outDesc;
             }
         } catch (Throwable ignored) {}
         return info;
+    }
+
+    private static String extractSemanticsKeyName(Object key) {
+        if (key == null) return null;
+        Object name = invokeZeroArg(key, "getName");
+        if (name instanceof String) return (String) name;
+        String s = String.valueOf(key);
+        int idx = s.indexOf("AccessibilityKey:");
+        if (idx >= 0) {
+            return s.substring(idx + "AccessibilityKey:".length()).trim();
+        }
+        return s.trim();
     }
 
     private static String formatSemanticsValue(Object val) {
@@ -510,54 +548,6 @@ public final class ComposeInspector {
             return sb.toString();
         }
         return String.valueOf(val).trim();
-    }
-
-    private static String extractComposeSourceHint(Object layoutNode) {
-        // 1. Prefer Modifier.Node / ModifierInfo toString hints skipping androidx.compose internal frames
-        try {
-            Object raw = invokeZeroArg(layoutNode, "getModifierInfo");
-            if (raw instanceof List) {
-                for (Object info : (List<?>) raw) {
-                    if (info == null) continue;
-                    Object mod = invokeZeroArg(info, "getModifier");
-                    if (mod == null) continue;
-                    String clsName = mod.getClass().getName();
-                    if (clsName.startsWith("androidx.compose.")) continue;
-                    String hint = extractKtLine(mod.toString());
-                    if (hint != null) return hint;
-                }
-            }
-        } catch (Throwable ignored) {}
-        // 2. Fallback to legacy Modifier chain toString()
-        try {
-            Object modifier = invokeZeroArg(layoutNode, "getModifier");
-            if (modifier != null) {
-                return extractKtLine(modifier.toString());
-            }
-        } catch (Throwable ignored) {}
-        return null;
-    }
-
-    private static String extractKtLine(String s) {
-        if (s == null) return null;
-        int search = 0;
-        while (search < s.length()) {
-            int ktIdx = s.indexOf(".kt:", search);
-            if (ktIdx <= 0) break;
-            int start = ktIdx;
-            while (start > 0 && Character.isJavaIdentifierPart(s.charAt(start - 1))) {
-                start--;
-            }
-            int end = ktIdx + 4;
-            while (end < s.length() && Character.isDigit(s.charAt(end))) {
-                end++;
-            }
-            if (end > ktIdx + 4) {
-                return s.substring(start, end);
-            }
-            search = ktIdx + 4;
-        }
-        return null;
     }
 
     private static double readFloatProp(Object target, String getter, float fallback) {
@@ -590,6 +580,15 @@ public final class ComposeInspector {
         }
         METHOD_CACHE.put(cacheKey, found != null ? found : MISSING);
         return found;
+    }
+
+    static Object invokeFirstZeroArg(Object target, String... methodNames) {
+        if (target == null) return null;
+        for (String name : methodNames) {
+            Object res = invokeZeroArg(target, name);
+            if (res != null) return res;
+        }
+        return null;
     }
 
     static Object invokeZeroArg(Object target, String methodName) {

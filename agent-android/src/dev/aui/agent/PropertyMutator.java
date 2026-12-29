@@ -477,8 +477,11 @@ public final class PropertyMutator {
         }
         m.invoke(layerTarget, v);
         ComposeInspector.invokeZeroArg(ownedLayer, "invalidate");
-        ComposeInspector.invokeZeroArg(layoutNode, "invalidateLayer$ui_release");
-        Object owner = ComposeInspector.invokeZeroArg(layoutNode, "getOwner$ui_release");
+        ComposeInspector.invokeFirstZeroArg(layoutNode, "invalidateLayer$ui", "invalidateLayer$ui_release");
+        Object owner = ComposeInspector.invokeFirstZeroArg(layoutNode, "getOwner$ui", "getOwner$ui_release");
+        if (owner == null) {
+            owner = ComposeInspector.readField(layoutNode, "owner");
+        }
         if (owner instanceof View) {
             ((View) owner).invalidate();
         }

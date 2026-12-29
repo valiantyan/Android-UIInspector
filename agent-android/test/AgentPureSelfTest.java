@@ -4,6 +4,10 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -244,9 +248,153 @@ public final class AgentPureSelfTest {
         assertEq((long) huge.length, trunc.totalBytes, "totalBytes preserved");
     }
 
+    private static final class FakeSemKey {
+        private final String name;
+
+        FakeSemKey(String name) {
+            this.name = name;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        @Override
+        public String toString() {
+            return "AccessibilityKey: " + name;
+        }
+    }
+
+    private static final class FakeSemConfig implements Iterable<Map.Entry<FakeSemKey, Object>> {
+        private final Map<FakeSemKey, Object> entries = new LinkedHashMap<>();
+
+        FakeSemConfig put(String key, Object val) {
+            entries.put(new FakeSemKey(key), val);
+            return this;
+        }
+
+        @Override
+        public Iterator<Map.Entry<FakeSemKey, Object>> iterator() {
+            return entries.entrySet().iterator();
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeCompose111Node {
+        private final FakeSemConfig cfg;
+
+        FakeCompose111Node(FakeSemConfig cfg) {
+            this.cfg = cfg;
+        }
+
+        public FakeSemConfig getSemanticsConfiguration() {
+            return cfg;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeCompose16Node {
+        private final FakeSemConfig cfg;
+
+        FakeCompose16Node(FakeSemConfig cfg) {
+            this.cfg = cfg;
+        }
+
+        public FakeSemConfig getCollapsedSemantics$ui_release() {
+            return cfg;
+        }
+    }
+
+    private static void testComposeInspectorHelpers() {
+        // MeasurePolicy classification across Compose 1.0-1.11 + Material3 + Coil + custom composables
+        assertEq("ComposeRoot", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.ui.layout.RootMeasurePolicy"), "RootMeasurePolicy");
+        assertEq("Box", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.BoxMeasurePolicy"), "BoxMeasurePolicy");
+        assertEq("Box", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.BoxKt$EmptyBoxMeasurePolicy$1"), "EmptyBoxMeasurePolicy");
+        assertEq("Column", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.ColumnMeasurePolicy"), "ColumnMeasurePolicy");
+        assertEq("Row", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.RowMeasurePolicy"), "RowMeasurePolicy");
+        assertEq("Spacer", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.SpacerMeasurePolicy"), "SpacerMeasurePolicy");
+        assertEq("FlowRow", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.FlowLayoutKt$rowMeasurementHelper$1$1"), "FlowRow");
+        assertEq("FlowColumn", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.FlowLayoutKt$columnMeasurementHelper$1$1"), "FlowColumn");
+        assertEq("Image", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.ImageKt$Image$1$1"), "ImageKt");
+        assertEq("Text", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.text.EmptyMeasurePolicy"), "EmptyMeasurePolicy");
+        assertEq("Text", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.text.LinksTextMeasurePolicy"), "LinksTextMeasurePolicy");
+        assertEq("TextField", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.text.CoreTextFieldKt$CoreTextField$8$1$1$2"), "CoreTextField");
+        assertEq("TopAppBar", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.material3.TopAppBarMeasurePolicy"), "TopAppBar");
+        assertEq("Chip", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.material3.ChipLayoutMeasurePolicy"), "ChipLayout");
+        assertEq("NavigationBarItem", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.material3.NavigationBarKt$NavigationBarItemLayout$1$1"), "NavigationBarItem");
+        assertEq("NavigationSuiteScaffold", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffoldKt$NavigationSuiteScaffoldLayout$2$1"), "NavigationSuiteScaffold");
+        assertEq("AsyncImage", ComposeNodeNamer.classifyMeasurePolicyName("coil.compose.AsyncImageKt$Content$2"), "AsyncImage");
+        assertEq("Scrollbar", ComposeNodeNamer.classifyMeasurePolicyName("com.google.samples.apps.nowinandroid.core.designsystem.component.scrollbar.ScrollbarKt$Scrollbar$5$2$1"), "Custom Scrollbar");
+        assertEq("SubcomposeLayout", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.ui.layout.LayoutNodeSubcompositionsState$createMeasurePolicy$1"), "SubcomposeLayout");
+        assertEq("Dialog", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.ui.window.AndroidDialog_androidKt$DialogLayout$1$1"), "Dialog");
+        assertEq("Box", ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.foundation.layout.BoxKt$$ExternalSyntheticLambda0"), "Indy lambda");
+        assertEq(null, ComposeNodeNamer.classifyMeasurePolicyName("androidx.compose.ui.spatial.EmptyFillMeasurePolicy"), "Generic EmptyFill");
+
+        // SlotTable sourceInfo parsing
+        String[] parsed = ComposeNodeNamer.parseComposeSourceInfo(
+                "C(NewsResourceCardExpanded)P(1,2)45@1820L123:NewsResourceCard.kt#2w3rfo");
+        assertEq("NewsResourceCardExpanded", parsed[0], "sourceInfo name");
+        assertEq("NewsResourceCard.kt:45", parsed[1], "sourceInfo file:line");
+        String[] parsedNoLine = ComposeNodeNamer.parseComposeSourceInfo("CC(Column):Column.kt#2w3rfo");
+        assertEq("Column", parsedNoLine[0], "sourceInfo CC name");
+        assertEq("Column.kt:1", parsedNoLine[1], "sourceInfo fallback line");
+
+        // Compose 1.11 semantics extraction + ensuring GetTextLayoutResult does NOT pollute text
+        FakeSemConfig cfg111 = new FakeSemConfig()
+                .put("Text", Arrays.asList("Now in Android"))
+                .put("GetTextLayoutResult", "AccessibilityAction(label=null, action=Function1)")
+                .put("ContentDescription", Arrays.asList("Search"))
+                .put("TestTag", "niaTopAppBar")
+                .put("Role", "Button")
+                .put("OnClick", "AccessibilityAction(label=null)")
+                .put("Selected", Boolean.TRUE);
+        ComposeInspector.SemanticsInfo sem111 = ComposeInspector.extractSemanticsInfo(new FakeCompose111Node(cfg111));
+        assertEq("Now in Android", sem111.text, "Compose 1.11 text");
+        assertEq("Search", sem111.contentDesc, "Compose 1.11 contentDesc");
+        assertEq("niaTopAppBar", sem111.testTag, "Compose 1.11 testTag");
+        assertEq("Button", sem111.role, "Compose 1.11 role");
+        assertTrue(sem111.hasOnClick, "Compose 1.11 clickable");
+        assertTrue(sem111.selected, "Compose 1.11 selected");
+
+        // Compose 1.0-1.7 legacy semantics extraction
+        FakeSemConfig cfg16 = new FakeSemConfig()
+                .put("EditableText", "Hello")
+                .put("Disabled", "Unit");
+        ComposeInspector.SemanticsInfo sem16 = ComposeInspector.extractSemanticsInfo(new FakeCompose16Node(cfg16));
+        assertEq("Hello", sem16.text, "Compose 1.6 EditableText");
+        assertTrue(sem16.disabled, "Compose 1.6 disabled");
+
+        // Simple name priority
+        ComposeInspector.SemanticsInfo emptySem = new ComposeInspector.SemanticsInfo();
+        ComposeNodeNamer.ModifierHints textMod = new ComposeNodeNamer.ModifierHints();
+        textMod.isText = true;
+        assertEq("Text", ComposeNodeNamer.formatSimpleName(null, false, "Box", textMod, emptySem, null), "Text modifier wins");
+        assertEq("NewsCard", ComposeNodeNamer.formatSimpleName("NewsCard", false, "Column", null, emptySem, null), "Composable origin wins");
+        assertEq("AndroidView", ComposeNodeNamer.formatSimpleName(null, true, "Box", null, emptySem, null), "Interop AndroidView");
+        ComposeNodeNamer.ModifierHints iconMod = new ComposeNodeNamer.ModifierHints();
+        iconMod.isImage = true;
+        assertEq("Icon", ComposeNodeNamer.formatSimpleName(null, false, "Box", iconMod, emptySem, null), "Box+Painter -> Icon");
+        assertEq("Image", ComposeNodeNamer.formatSimpleName(null, false, "Image", iconMod, emptySem, null), "Image+Painter -> Image");
+        ComposeNodeNamer.ModifierHints canvasMod = new ComposeNodeNamer.ModifierHints();
+        canvasMod.isCanvas = true;
+        assertEq("Canvas", ComposeNodeNamer.formatSimpleName(null, false, "Spacer", canvasMod, emptySem, null), "Spacer+DrawBehind -> Canvas");
+        ComposeNodeNamer.ModifierHints lazyMod = new ComposeNodeNamer.ModifierHints();
+        lazyMod.lazyName = "LazyStaggeredGrid";
+        assertEq("LazyStaggeredGrid", ComposeNodeNamer.formatSimpleName(null, false, "SubcomposeLayout", lazyMod, emptySem, null), "Subcompose+Lazy -> LazyStaggeredGrid");
+        assertEq("Button", ComposeNodeNamer.formatSimpleName(null, false, "Box", null, sem111, null), "Box+Role -> Button");
+        assertEq("Column", ComposeNodeNamer.formatSimpleName(null, false, "Column", null, emptySem, null), "Column kept");
+        assertEq("ComposeNode", ComposeNodeNamer.formatSimpleName(null, false, null, null, emptySem, null), "Fallback ComposeNode");
+
+        // Preview truncation & newline normalization
+        assertEq("line1 line2", ComposeNodeNamer.truncatePreview("line1\nline2"), "newline collapse");
+        assertEq("1234567890123456789012345678901234567890…",
+                ComposeNodeNamer.truncatePreview("12345678901234567890123456789012345678901"), "40-char truncation");
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testNetworkCapturePureHelpers();
+        testComposeInspectorHelpers();
         if (args.length > 0 && !args[0].isEmpty()) {
             writeSnapshotContractFixture(Path.of(args[0]));
         }

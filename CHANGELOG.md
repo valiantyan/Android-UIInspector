@@ -2,6 +2,13 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.2.1
+
+### 修复 Compose 1.8+/1.11 控件树全部显示 `ComposeNode` 与语义丢失（#73）
+- **兼容 Compose 1.0–1.11+ 反射 API 变更**：`ComposeInspector` 与 `PropertyMutator` 同步适配 Compose 1.8+/1.11 的 `getSemanticsConfiguration()` / `_semanticsConfiguration` 及 Kotlin internal `$ui` 方法后缀（`getInteropViewFactoryHolder$ui`、`getOuterCoordinator$ui`、`getChildren$ui`、`invalidateLayer$ui`、`getOwner$ui`），同时保留对 Compose 1.0–1.7（`$ui_release` / `_collapsedSemantics`）的向后兼容，并改用 `SemanticsPropertyKey.getName()` 精确匹配语义键（避免 `GetTextLayoutResult` 等动作键污染文本预览）。
+- **推断真实 Compose 节点类型与只读 SlotTable 来源**：新增 `ComposeNodeNamer`，在不修改目标进程状态的前提下优先只读复用已有 `CompositionData`/`SlotTable` 的 `@Composable` 名与源码位置，否则结合 `MeasurePolicy`（带容量有界缓存）、`ModifierInfo` 与 `SemanticsInfo` 推断 `Text`、`Box`、`Column`、`Row`、`Image`/`Icon`、`Spacer`/`Canvas`、`TopAppBar`、`NavigationSuiteScaffold`、`LazyGrid`/`SubcomposeLayout`、`AndroidView`、`Button` 等真实节点名称，并对 `text_preview` 做单行 40 字截断与 `content_desc` 分离上报，消除与桌面端右侧 `Compose` 标签和文案预览的重复包裹。
+- **单测与实机 E2E 回归覆盖**：在 `AgentPureSelfTest` 新增 Compose 1.11/1.6 语义解析、`MeasurePolicy` 分类、`SlotTable` sourceInfo 解析与命名优先级单测，在 `examples/e2e.rs` 增加 Compose 节点命名回归断言。
+
 ## v3.2.0
 
 ### ADB 命令中心「书本式侧边书签目录」、高频常用首页与内置命令星标（#71）
