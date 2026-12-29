@@ -158,6 +158,43 @@ fn main() {
         shot.len() / 1024
     );
 
+    let compose_nodes: Vec<&&UiNode> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::ComposeNode)
+        .collect();
+    if !compose_nodes.is_empty() {
+        let named = compose_nodes
+            .iter()
+            .filter(|n| n.simple_name != "ComposeNode")
+            .count();
+        let with_text = compose_nodes
+            .iter()
+            .filter(|n| n.text_preview.is_some())
+            .count();
+        let with_tag = compose_nodes
+            .iter()
+            .filter(|n| n.res_id_name.is_some())
+            .count();
+        println!(
+            "[4b] Compose nodes: total={}, named={}, with_text={}, with_test_tag={}",
+            compose_nodes.len(),
+            named,
+            with_text,
+            with_tag
+        );
+        for n in compose_nodes.iter().take(25) {
+            println!(
+                "     compose: {} id={:?} text={:?} src={:?}",
+                n.simple_name, n.res_id_name, n.text_preview, n.compose_source
+            );
+        }
+        assert!(
+            named > 0,
+            "All {} Compose nodes degraded to 'ComposeNode'",
+            compose_nodes.len()
+        );
+    }
+
     // Check zero leaked `aui_` adb forward entries
     let fwd_out = String::from_utf8_lossy(
         &run_adb(&["-s", &dev.serial, "forward", "--list"]).unwrap_or_default(),
