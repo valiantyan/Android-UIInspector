@@ -20,9 +20,124 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ComposeInspector {
     private static final Object MISSING = new Object();
-    private static final ConcurrentHashMap<String, Object> METHOD_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, Object> FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final int MAX_CLASS_CACHE = 1024;
+    private static final int MAX_CL_CACHE = 64;
+    private static final int MAX_BINDINGS_CACHE = 64;
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> METHOD_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ClassLoader, Object> POSITION_METHOD_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ComposeBindings> LAYOUT_NODE_BINDINGS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, MutableVectorBindings> MV_BINDINGS = new ConcurrentHashMap<>();
+
+    /** Per-LayoutNode-class pre-resolved reflection handles eliminating per-node string key lookups. */
+    static final class ComposeBindings {
+        final Method isPlaced;
+        final Method getWidth;
+        final Method getHeight;
+        final Method getCoordinates;
+        final Method positionInRoot;
+        final Method getSemantics;
+        final Field semanticsField;
+        final Method getModifierInfo;
+        final Method getMeasurePolicy;
+        final Field measurePolicyField;
+        final Method getInteropHolder;
+        final Field interopHolderField;
+        final Method getChildren;
+
+        ComposeBindings(Class<?> nodeCls) {
+            this.isPlaced = findMethod(nodeCls, "isPlaced");
+            this.getWidth = findMethod(nodeCls, "getWidth");
+            this.getHeight = findMethod(nodeCls, "getHeight");
+            this.getCoordinates = findMethod(nodeCls, "getCoordinates");
+            this.positionInRoot = resolvePositionInRootMethod(nodeCls.getClassLoader());
+            this.getSemantics = findFirstMethod(nodeCls,
+                    "getSemanticsConfiguration",
+                    "getCollapsedSemantics$ui_release",
+                    "getCollapsedSemantics$ui");
+            Field sf = findField(nodeCls, "_semanticsConfiguration");
+            if (sf == null) sf = findField(nodeCls, "_collapsedSemantics");
+            this.semanticsField = sf;
+            this.getModifierInfo = findMethod(nodeCls, "getModifierInfo");
+            this.getMeasurePolicy = findMethod(nodeCls, "getMeasurePolicy");
+            this.measurePolicyField = findField(nodeCls, "measurePolicy");
+            Method ih = findFirstMethod(nodeCls,
+                    "getInteropViewFactoryHolder$ui",
+                    "getInteropViewFactoryHolder$ui_release",
+                    "getInteropView");
+            this.getInteropHolder = ih;
+            this.interopHolderField = findField(nodeCls, "interopViewFactoryHolder");
+            this.getChildren = findFirstMethod(nodeCls,
+                    "getZSortedChildren",
+                    "getChildren$ui",
+                    "getChildren$ui_release",
+                    "getChildren");
+        }
+    }
+
+    /** Direct MutableVector.content[] + size field bindings to avoid asMutableList() + ArrayList copies. */
+    static final class MutableVectorBindings {
+        final Field contentField;
+        final Field sizeField;
+        final Method asMutableList;
+
+        MutableVectorBindings(Class<?> mvCls) {
+            this.contentField = findField(mvCls, "content");
+            this.sizeField = findField(mvCls, "size");
+            this.asMutableList = findMethod(mvCls, "asMutableList");
+        }
+    }
+
+    /** Zero-copy view over a LayoutNode's children (MutableVector.content[] or List). */
+    static final class ChildSeq {
+        Object[] array;
+        List<?> list;
+        int size;
+
+        Object get(int idx) {
+            return array != null ? array[idx] : list.get(idx);
+        }
+    }
+
+    static ComposeBindings bindingsFor(Class<?> nodeCls) {
+        ComposeBindings cached = LAYOUT_NODE_BINDINGS.get(nodeCls);
+        if (cached != null) return cached;
+        ComposeBindings created = new ComposeBindings(nodeCls);
+        if (LAYOUT_NODE_BINDINGS.size() >= MAX_BINDINGS_CACHE) {
+            LAYOUT_NODE_BINDINGS.clear();
+        }
+        LAYOUT_NODE_BINDINGS.put(nodeCls, created);
+        return created;
+    }
+
+    private static MutableVectorBindings mvBindingsFor(Class<?> mvCls) {
+        MutableVectorBindings cached = MV_BINDINGS.get(mvCls);
+        if (cached != null) return cached;
+        MutableVectorBindings created = new MutableVectorBindings(mvCls);
+        if (MV_BINDINGS.size() >= MAX_BINDINGS_CACHE) {
+            MV_BINDINGS.clear();
+        }
+        MV_BINDINGS.put(mvCls, created);
+        return created;
+    }
+
+    private static Object invokeQuiet(Method m, Object target) {
+        if (m == null || target == null) return null;
+        try {
+            return m.invoke(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readQuiet(Field f, Object target) {
+        if (f == null || target == null) return null;
+        try {
+            return f.get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     private static final byte[] K_NODE_ID = FastJsonWriter.keyBytes("node_id");
     private static final byte[] K_KIND = FastJsonWriter.keyBytes("kind");
@@ -61,9 +176,10 @@ public final class ComposeInspector {
 
     public static JSONArray collectPropertiesForNode(Object layoutNode) throws JSONException {
         if (layoutNode == null) return new JSONArray();
-        int[] bounds = extractBounds(layoutNode, 0, 0);
-        SemanticsInfo sem = extractSemanticsInfo(layoutNode);
-        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, true);
+        ComposeBindings b = bindingsFor(layoutNode.getClass());
+        int[] bounds = extractBounds(layoutNode, b, 0, 0);
+        SemanticsInfo sem = extractSemanticsInfo(layoutNode, b);
+        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, b, true);
         return collectComposeProperties(layoutNode, bounds, sem, modHints.sourceHint, modHints.summary);
     }
 
@@ -79,22 +195,27 @@ public final class ComposeInspector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
+            int[] verifyLoc,
             android.graphics.Rect scratchRect,
-            long screenArea
+            long screenArea,
+            int[] fastPathStats
     ) {
         try {
             Object rootLayoutNode = getRootLayoutNode(composeView);
             if (rootLayoutNode == null) return;
+            ComposeBindings b = bindingsFor(rootLayoutNode.getClass());
             Map<Object, ComposeNodeNamer.ComposableOrigin> origins = ComposeNodeNamer.extractComposableOrigins(composeView);
             writeLayoutNode(
-                    w, rootLayoutNode, origins, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
-                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
+                    w, rootLayoutNode, b, origins, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
+                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                    screenArea, fastPathStats);
         } catch (Throwable ignored) {}
     }
 
     private static void writeLayoutNode(
             FastJsonWriter w,
             Object layoutNode,
+            ComposeBindings b,
             Map<Object, ComposeNodeNamer.ComposableOrigin> origins,
             int hostLeft,
             int hostTop,
@@ -106,21 +227,26 @@ public final class ComposeInspector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
+            int[] verifyLoc,
             android.graphics.Rect scratchRect,
-            long screenArea
+            long screenArea,
+            int[] fastPathStats
     ) throws IOException, JSONException {
         if (layoutNode == null || depth > 48 || budget[0] <= 0) return;
         budget[0]--;
+        if (b == null) {
+            b = bindingsFor(layoutNode.getClass());
+        }
 
         long nodeId = NodeRegistry.idFor(layoutNode);
-        int[] bounds = extractBounds(layoutNode, hostLeft, hostTop);
-        SemanticsInfo sem = extractSemanticsInfo(layoutNode);
-        Object interopHolder = findInteropViewHolder(layoutNode);
+        int[] bounds = extractBounds(layoutNode, b, hostLeft, hostTop);
+        SemanticsInfo sem = extractSemanticsInfo(layoutNode, b);
+        Object interopHolder = findInteropViewHolder(layoutNode, b);
         ComposeNodeNamer.ComposableOrigin origin = origins != null ? origins.get(layoutNode) : null;
         boolean needProps = includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId);
-        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, needProps);
+        ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, b, needProps);
         String sourceHint = (origin != null && origin.source != null) ? origin.source : modHints.sourceHint;
-        String mpName = ComposeNodeNamer.inferMeasurePolicyName(layoutNode);
+        String mpName = ComposeNodeNamer.inferMeasurePolicyName(layoutNode, b);
         String simpleName = ComposeNodeNamer.formatSimpleName(
                 origin != null ? origin.name : null,
                 interopHolder != null,
@@ -131,7 +257,7 @@ public final class ComposeInspector {
         String rawPreview = (sem.text != null && !sem.text.isEmpty()) ? sem.text : sem.contentDesc;
         String textPreview = ComposeNodeNamer.truncatePreview(rawPreview);
 
-        Object placedObj = invokeZeroArg(layoutNode, "isPlaced");
+        Object placedObj = invokeQuiet(b.isPlaced, layoutNode);
         boolean hasArea = bounds[2] > bounds[0] && bounds[3] > bounds[1];
         boolean visible = (placedObj instanceof Boolean)
                 ? (((Boolean) placedObj) && hasArea)
@@ -175,29 +301,27 @@ public final class ComposeInspector {
             }
             WindowCollector.writeViewNode(
                     w, holderView, fragmentMap, viewDepth + 1, budget,
-                    includeProperties, propertyNodeId, scratchLoc, scratchRect,
-                    0, 0, 0, 0, true, true, screenArea);
+                    includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                    0, 0, 0, 0, true, true, 0, 0, 0, 0, screenArea, fastPathStats);
         }
-        for (Object child : getLayoutChildren(layoutNode)) {
-            if (budget[0] <= 0) break;
+        ChildSeq children = extractChildren(layoutNode, b);
+        for (int i = 0; i < children.size && budget[0] > 0; i++) {
+            Object child = children.get(i);
+            if (child == null) continue;
+            ComposeBindings childB = (child.getClass() == layoutNode.getClass()) ? b : bindingsFor(child.getClass());
             writeLayoutNode(
-                    w, child, origins, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
-                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
+                    w, child, childB, origins, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
+                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                    screenArea, fastPathStats);
         }
         w.endArray();
         w.endObject();
     }
 
-    private static Object findInteropViewHolder(Object layoutNode) {
-        Object holder = invokeFirstZeroArg(
-                layoutNode,
-                "getInteropViewFactoryHolder$ui",
-                "getInteropViewFactoryHolder$ui_release");
+    private static Object findInteropViewHolder(Object layoutNode, ComposeBindings b) {
+        Object holder = invokeQuiet(b.getInteropHolder, layoutNode);
         if (holder == null) {
-            holder = readField(layoutNode, "interopViewFactoryHolder");
-        }
-        if (holder == null) {
-            holder = invokeZeroArg(layoutNode, "getInteropView");
+            holder = readQuiet(b.interopHolderField, layoutNode);
         }
         return holder;
     }
@@ -215,33 +339,34 @@ public final class ComposeInspector {
         try {
             Object rootLayoutNode = getRootLayoutNode(composeView);
             if (rootLayoutNode != null) {
-                return hashLayoutNode(rootLayoutNode, h, 0, budget);
+                return hashLayoutNode(rootLayoutNode, bindingsFor(rootLayoutNode.getClass()), h, 0, budget);
             }
         } catch (Throwable ignored) {}
         return h;
     }
 
-    private static long hashLayoutNode(Object layoutNode, long h, int depth, int[] budget) {
+    private static long hashLayoutNode(Object layoutNode, ComposeBindings b, long h, int depth, int[] budget) {
         if (layoutNode == null || depth > 24 || budget[0] <= 0) {
             return h;
         }
         budget[0]--;
         h = ViewInspector.mix(h, System.identityHashCode(layoutNode));
-        boolean placed = Boolean.TRUE.equals(invokeZeroArg(layoutNode, "isPlaced"));
+        boolean placed = Boolean.TRUE.equals(invokeQuiet(b.isPlaced, layoutNode));
         h = ViewInspector.mix(h, placed ? 1 : 0);
         if (!placed && depth > 0) {
             return h;
         }
-        Object wObj = invokeZeroArg(layoutNode, "getWidth");
-        Object hObj = invokeZeroArg(layoutNode, "getHeight");
+        Object wObj = invokeQuiet(b.getWidth, layoutNode);
+        Object hObj = invokeQuiet(b.getHeight, layoutNode);
         if (wObj instanceof Integer) h = ViewInspector.mix(h, (Integer) wObj);
         if (hObj instanceof Integer) h = ViewInspector.mix(h, (Integer) hObj);
-        // Skip heavy Semantics string allocations during periodic polling
-        List<Object> children = getLayoutChildren(layoutNode);
-        h = ViewInspector.mix(h, children.size());
-        for (Object child : children) {
-            if (budget[0] <= 0) break;
-            h = hashLayoutNode(child, h, depth + 1, budget);
+        ChildSeq children = extractChildren(layoutNode, b);
+        h = ViewInspector.mix(h, children.size);
+        for (int i = 0; i < children.size && budget[0] > 0; i++) {
+            Object child = children.get(i);
+            if (child == null) continue;
+            ComposeBindings childB = (child.getClass() == layoutNode.getClass()) ? b : bindingsFor(child.getClass());
+            h = hashLayoutNode(child, childB, h, depth + 1, budget);
         }
         return h;
     }
@@ -361,28 +486,50 @@ public final class ComposeInspector {
         return null;
     }
 
-    private static List<Object> getLayoutChildren(Object layoutNode) {
-        List<Object> list = new ArrayList<>();
+    /** Reads LayoutNode children directly from MutableVector.content[] or List without ArrayList copies. */
+    static ChildSeq extractChildren(Object layoutNode, ComposeBindings b) {
+        ChildSeq seq = new ChildSeq();
         try {
-            Object raw = invokeFirstZeroArg(
-                    layoutNode,
-                    "getZSortedChildren",
-                    "getChildren$ui",
-                    "getChildren$ui_release",
-                    "getChildren");
-            if (raw == null) return list;
+            Object raw = invokeQuiet(b.getChildren, layoutNode);
+            if (raw == null) return seq;
 
+            if (raw instanceof List) {
+                List<?> l = (List<?>) raw;
+                seq.list = l;
+                seq.size = l.size();
+                return seq;
+            }
             if (raw instanceof Collection) {
-                list.addAll((Collection<?>) raw);
-            } else {
-                // androidx.compose.runtime.collection.MutableVector
-                Object asList = invokeZeroArg(raw, "asMutableList");
-                if (asList instanceof Collection) {
-                    list.addAll((Collection<?>) asList);
+                List<Object> copy = new ArrayList<>((Collection<?>) raw);
+                seq.list = copy;
+                seq.size = copy.size();
+                return seq;
+            }
+            // Direct read of androidx.compose.runtime.collection.MutableVector { Object[] content; int size; }
+            MutableVectorBindings mv = mvBindingsFor(raw.getClass());
+            if (mv.contentField != null && mv.sizeField != null) {
+                Object contentObj = mv.contentField.get(raw);
+                int sz = mv.sizeField.getInt(raw);
+                if (contentObj instanceof Object[] && sz > 0) {
+                    Object[] arr = (Object[]) contentObj;
+                    seq.array = arr;
+                    seq.size = Math.min(sz, arr.length);
+                    return seq;
                 }
+                return seq;
+            }
+            Object asList = invokeQuiet(mv.asMutableList, raw);
+            if (asList instanceof List) {
+                List<?> l = (List<?>) asList;
+                seq.list = l;
+                seq.size = l.size();
+            } else if (asList instanceof Collection) {
+                List<Object> copy = new ArrayList<>((Collection<?>) asList);
+                seq.list = copy;
+                seq.size = copy.size();
             }
         } catch (Throwable ignored) {}
-        return list;
+        return seq;
     }
 
     private static Method resolvePositionInRootMethod(ClassLoader cl) {
@@ -402,24 +549,29 @@ public final class ComposeInspector {
                 }
             }
         } catch (Throwable ignored) {}
+        if (POSITION_METHOD_CACHE.size() >= MAX_CL_CACHE) {
+            POSITION_METHOD_CACHE.clear();
+        }
         POSITION_METHOD_CACHE.put(cl, found != null ? found : MISSING);
         return found;
     }
 
-    private static int[] extractBounds(Object layoutNode, int hostLeft, int hostTop) {
+    private static int[] extractBounds(Object layoutNode, ComposeBindings b, int hostLeft, int hostTop) {
         int left = hostLeft;
         int top = hostTop;
         int width = 0;
         int height = 0;
         try {
-            Object wObj = invokeZeroArg(layoutNode, "getWidth");
-            Object hObj = invokeZeroArg(layoutNode, "getHeight");
+            Object wObj = invokeQuiet(b.getWidth, layoutNode);
+            Object hObj = invokeQuiet(b.getHeight, layoutNode);
             if (wObj instanceof Integer) width = (Integer) wObj;
             if (hObj instanceof Integer) height = (Integer) hObj;
 
-            Object coord = invokeZeroArg(layoutNode, "getCoordinates");
+            Object coord = invokeQuiet(b.getCoordinates, layoutNode);
             if (coord != null) {
-                Method posMethod = resolvePositionInRootMethod(coord.getClass().getClassLoader());
+                Method posMethod = b.positionInRoot != null
+                        ? b.positionInRoot
+                        : resolvePositionInRootMethod(coord.getClass().getClassLoader());
                 if (posMethod != null) {
                     Object offsetLong = posMethod.invoke(null, coord);
                     if (offsetLong instanceof Long) {
@@ -436,15 +588,15 @@ public final class ComposeInspector {
     }
 
     static SemanticsInfo extractSemanticsInfo(Object layoutNode) {
+        if (layoutNode == null) return new SemanticsInfo();
+        return extractSemanticsInfo(layoutNode, bindingsFor(layoutNode.getClass()));
+    }
+
+    static SemanticsInfo extractSemanticsInfo(Object layoutNode, ComposeBindings b) {
         SemanticsInfo info = new SemanticsInfo();
         try {
-            Object sem = invokeFirstZeroArg(
-                    layoutNode,
-                    "getSemanticsConfiguration",
-                    "getCollapsedSemantics$ui_release",
-                    "getCollapsedSemantics$ui");
-            if (sem == null) sem = readField(layoutNode, "_semanticsConfiguration");
-            if (sem == null) sem = readField(layoutNode, "_collapsedSemantics");
+            Object sem = invokeQuiet(b.getSemantics, layoutNode);
+            if (sem == null) sem = readQuiet(b.semanticsField, layoutNode);
             if (sem == null) return info;
 
             Iterable<?> entries = null;
@@ -558,11 +710,21 @@ public final class ComposeInspector {
         return ViewInspector.round2(fallback);
     }
 
+    private static Method findFirstMethod(Class<?> cls, String... names) {
+        for (String n : names) {
+            Method m = findMethod(cls, n);
+            if (m != null) return m;
+        }
+        return null;
+    }
+
     static Method findMethod(Class<?> cls, String methodName) {
-        String cacheKey = cls.getName() + "#" + methodName;
-        Object cached = METHOD_CACHE.get(cacheKey);
-        if (cached != null) {
-            return cached == MISSING ? null : (Method) cached;
+        ConcurrentHashMap<String, Object> perClass = METHOD_CACHE.get(cls);
+        if (perClass != null) {
+            Object cached = perClass.get(methodName);
+            if (cached != null) {
+                return cached == MISSING ? null : (Method) cached;
+            }
         }
         Class<?> c = cls;
         Method found = null;
@@ -578,8 +740,50 @@ public final class ComposeInspector {
                 break;
             }
         }
-        METHOD_CACHE.put(cacheKey, found != null ? found : MISSING);
+        if (perClass == null) {
+            if (METHOD_CACHE.size() >= MAX_CLASS_CACHE) {
+                METHOD_CACHE.clear();
+            }
+            ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> prev = METHOD_CACHE.putIfAbsent(cls, fresh);
+            perClass = prev != null ? prev : fresh;
+        }
+        perClass.put(methodName, found != null ? found : MISSING);
         return found;
+    }
+
+    static Field findField(Class<?> cls, String fieldName) {
+        ConcurrentHashMap<String, Object> perClass = FIELD_CACHE.get(cls);
+        if (perClass != null) {
+            Object cached = perClass.get(fieldName);
+            if (cached != null) {
+                return cached == MISSING ? null : (Field) cached;
+            }
+        }
+        Field f = null;
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Field df = c.getDeclaredField(fieldName);
+                df.setAccessible(true);
+                f = df;
+                break;
+            } catch (NoSuchFieldException ignored) {
+                c = c.getSuperclass();
+            } catch (Throwable ignored) {
+                break;
+            }
+        }
+        if (perClass == null) {
+            if (FIELD_CACHE.size() >= MAX_CLASS_CACHE) {
+                FIELD_CACHE.clear();
+            }
+            ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
+            ConcurrentHashMap<String, Object> prev = FIELD_CACHE.putIfAbsent(cls, fresh);
+            perClass = prev != null ? prev : fresh;
+        }
+        perClass.put(fieldName, f != null ? f : MISSING);
+        return f;
     }
 
     static Object invokeFirstZeroArg(Object target, String... methodNames) {
@@ -604,34 +808,16 @@ public final class ComposeInspector {
 
     static Object readField(Object target, String fieldName) {
         if (target == null) return null;
-        String cacheKey = target.getClass().getName() + "#" + fieldName;
-        Object cached = FIELD_CACHE.get(cacheKey);
-        Field f;
-        if (cached != null) {
-            if (cached == MISSING) return null;
-            f = (Field) cached;
-        } else {
-            f = null;
-            Class<?> c = target.getClass();
-            while (c != null) {
-                try {
-                    Field df = c.getDeclaredField(fieldName);
-                    df.setAccessible(true);
-                    f = df;
-                    break;
-                } catch (NoSuchFieldException ignored) {
-                    c = c.getSuperclass();
-                } catch (Throwable ignored) {
-                    break;
-                }
-            }
-            FIELD_CACHE.put(cacheKey, f != null ? f : MISSING);
-        }
+        Field f = findField(target.getClass(), fieldName);
         if (f == null) return null;
         try {
             return f.get(target);
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    static int methodCacheClassCount() {
+        return METHOD_CACHE.size();
     }
 }

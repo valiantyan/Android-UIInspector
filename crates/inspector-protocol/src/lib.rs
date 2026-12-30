@@ -14,6 +14,8 @@ use std::io::{self, Read, Write};
 pub const FRAME_JSON: u8 = 1;
 pub const FRAME_PNG: u8 = 2;
 pub const FRAME_JSON_ZLIB: u8 = 3;
+/// Wire protocol version negotiated via `Ping`/`Pong` handshake (`0` = legacy unversioned probe).
+pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const INITIAL_FRAME_CAP: usize = 64 * 1024;
 const COMPRESS_THRESHOLD: usize = 1024;
@@ -535,6 +537,10 @@ pub enum AgentRequest {
         key: String,
         value: PropertyValue,
     },
+    ResetProperty {
+        node_id: u64,
+        key: String,
+    },
     ResetNode {
         node_id: u64,
     },
@@ -556,7 +562,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "msg")]
 pub enum AgentMessage {
-    Pong,
+    Pong {
+        #[serde(default)]
+        protocol_version: u32,
+        #[serde(default)]
+        probe_hash: Option<String>,
+    },
     Snapshot {
         snapshot: Snapshot,
         has_screenshot_frame: bool,
@@ -1232,5 +1243,36 @@ mod tests {
         let r3 = &records[2];
         assert_eq!(r3.state, NetworkState::Failed);
         assert_eq!(r3.request_headers_stage, RequestHeadersStage::Application);
+    }
+
+    #[test]
+    fn pong_handshake_is_backward_compatible_and_reset_property_roundtrips() {
+        // Legacy probe omitting protocol_version & probe_hash must still deserialize cleanly
+        let legacy: AgentMessage = decode_json_payload(FRAME_JSON, br#"{"msg":"Pong"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            AgentMessage::Pong {
+                protocol_version: 0,
+                probe_hash: None,
+            }
+        );
+
+        let modern = AgentMessage::Pong {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("a1b2c3d4".into()),
+        };
+        let mut buf = Vec::new();
+        write_json_frame(&mut buf, &modern).unwrap();
+        let decoded: AgentMessage = read_json_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded, modern);
+
+        let reset_req = AgentRequest::ResetProperty {
+            node_id: 99,
+            key: "bg_color".into(),
+        };
+        let mut req_buf = Vec::new();
+        write_json_frame(&mut req_buf, &reset_req).unwrap();
+        let decoded_req: AgentRequest = read_json_frame(&mut Cursor::new(req_buf)).unwrap();
+        assert_eq!(decoded_req, reset_req);
     }
 }

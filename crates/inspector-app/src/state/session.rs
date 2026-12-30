@@ -599,7 +599,7 @@ impl InspectorApp {
                 this.busy_op = BusyOp::Idle;
                 match res {
                     Ok((proc, session, rx, prepared)) => {
-                        let mode = session.mode().clone();
+                        let session_ref = session.clone();
                         this.set_active_session(Some(session), cx);
                         this.install_session_event_rx(rx);
                         this.reset_network_state(cx);
@@ -616,10 +616,7 @@ impl InspectorApp {
                             this.selected_process_idx = Some(this.processes.len() - 1);
                         }
                         this.apply_prepared_snapshot(prepared, window, cx);
-                        this.status_text = match mode {
-                            ConnectionMode::AgentAttached => "已重新附着探针 · 实时同步恢复".into(),
-                            ConnectionMode::ReadOnlyFallback { reason } => reason,
-                        };
+                        this.apply_connected_status(&session_ref, true);
                     }
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "Session", format!("重新连接失败: {e}"));
@@ -699,7 +696,7 @@ impl InspectorApp {
                 this.busy_op = BusyOp::Idle;
                 match res {
                     Ok((session, rx, snap_res)) => {
-                        let mode = session.mode().clone();
+                        let session_ref = session.clone();
                         match snap_res {
                             Ok(prepared) => {
                                 this.set_active_session(Some(session), cx);
@@ -716,15 +713,7 @@ impl InspectorApp {
                                 if let Some(root) = this.current_project_root() {
                                     this.prewarm_source_index(root, cx);
                                 }
-                                this.status_text = match mode {
-                                    ConnectionMode::AgentAttached => {
-                                        "探针自动挂载成功 · 手机切页将自动刷新".into()
-                                    }
-                                    ConnectionMode::ReadOnlyFallback { reason } => {
-                                        this.push_adb_log(LogLevel::Warn, "Attach", reason.clone());
-                                        reason
-                                    }
-                                };
+                                this.apply_connected_status(&session_ref, false);
                             }
                             Err(e) => {
                                 // Drop session immediately so failed initial snapshot never leaves zombie sockets

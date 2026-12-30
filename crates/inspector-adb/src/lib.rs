@@ -23,4 +23,6 @@ pub use discovery::{
     list_processes, run_adb, set_custom_adb_path, watch_device_changes,
 };
 pub use logcat::{AdbLogEntry, LogLevel, LogcatWatcher, extract_stack_fqcn};
-pub use session::{ConnectionMode, InspectorSession, SessionEvent};
+pub use session::{
+    ConnectionMode, InspectorSession, ProbeHandshake, SessionEvent, check_probe_mismatch,
+};

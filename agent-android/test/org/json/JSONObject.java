@@ -52,6 +52,10 @@ public class JSONObject {
         return name == null ? null : entries.get(name);
     }
 
+    public String optString(String name) {
+        return optString(name, "");
+    }
+
     public String optString(String name, String fallback) {
         Object v = opt(name);
         if (v == null || v == NULL) {

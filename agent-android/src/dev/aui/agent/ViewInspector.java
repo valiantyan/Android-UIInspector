@@ -625,6 +625,9 @@ public final class ViewInspector {
         if (pairs.size() > 16) {
             pairs = new ArrayList<>(pairs.subList(0, 16));
         }
+        if (CUSTOM_PROP_CACHE.size() >= MAX_CLASS_META_CACHE) {
+            CUSTOM_PROP_CACHE.clear();
+        }
         CUSTOM_PROP_CACHE.put(rootCls, pairs);
         return pairs;
     }

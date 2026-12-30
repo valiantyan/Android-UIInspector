@@ -4,8 +4,8 @@ use crate::discovery::{DeviceInfo, ProcessInfo};
 use crate::fallback::capture_fallback_snapshot;
 use inspector_protocol::{
     AgentMessage, AgentRequest, FRAME_JSON, FRAME_JSON_ZLIB, FRAME_PNG, NetworkRecord,
-    PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload, read_frame,
-    read_json_frame, write_json_frame,
+    PROTOCOL_VERSION, PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload,
+    read_frame, read_json_frame, write_json_frame,
 };
 use std::io::{self, BufReader, BufWriter};
 use std::net::{Shutdown, TcpStream};
@@ -24,6 +24,32 @@ pub enum SessionEvent {
 pub enum ConnectionMode {
     AgentAttached,
     ReadOnlyFallback { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeHandshake {
+    pub protocol_version: u32,
+    pub probe_hash: Option<String>,
+}
+
+pub fn check_probe_mismatch(
+    handshake: &ProbeHandshake,
+    expected_proto: u32,
+    expected_dex_hash: &str,
+) -> Option<String> {
+    if handshake.protocol_version != expected_proto {
+        return Some(format!(
+            "探针协议版本不一致 (端侧 v{}, 桌面 v{expected_proto})，建议重启目标 App 以加载最新探针",
+            handshake.protocol_version
+        ));
+    }
+    if handshake.probe_hash.as_deref() != Some(expected_dex_hash) {
+        let remote = handshake.probe_hash.as_deref().unwrap_or("legacy");
+        return Some(format!(
+            "探针构建版本不一致 (端侧 {remote}, 桌面 {expected_dex_hash})，建议重启目标 App 以更新探针"
+        ));
+    }
+    None
 }
 
 enum ResponseItem {
@@ -63,7 +89,7 @@ impl AgentClient {
     fn attach(
         device: &DeviceInfo,
         proc: &ProcessInfo,
-    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, ProbeHandshake)> {
         let base_pkg = proc
             .package_name
             .split(':')
@@ -73,8 +99,9 @@ impl AgentClient {
         let socket_name = format!("aui_{}", proc.pid);
 
         // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~4ms
-        if let Ok(stream) = connect_and_ping_direct(&device.serial, &socket_name) {
-            return Self::from_connected_stream(stream);
+        if let Ok((stream, handshake)) = connect_and_ping_direct(&device.serial, &socket_name) {
+            let (client, rx) = Self::from_connected_stream(stream)?;
+            return Ok((client, rx, handshake));
         }
 
         // Probe target process bitness on 64-bit devices to pick the exact ABI first
@@ -116,7 +143,10 @@ impl AgentClient {
                         &socket_name,
                         Duration::from_millis(2400),
                     ) {
-                        Ok(stream) => return Self::from_connected_stream(stream),
+                        Ok((stream, handshake)) => {
+                            let (client, rx) = Self::from_connected_stream(stream)?;
+                            return Ok((client, rx, handshake));
+                        }
                         Err(e) => {
                             first_err.get_or_insert(e);
                         }
@@ -205,13 +235,17 @@ impl AgentClient {
         }
     }
 
-    fn wait_for_agent(serial: &str, socket_name: &str, timeout: Duration) -> io::Result<TcpStream> {
+    fn wait_for_agent(
+        serial: &str,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<(TcpStream, ProbeHandshake)> {
         let deadline = Instant::now() + timeout;
         let backoffs = [10u64, 15, 25, 40, 60, 80, 100];
         let mut attempt = 0usize;
         loop {
             match connect_and_ping_direct(serial, socket_name) {
-                Ok(s) => return Ok(s),
+                Ok(res) => return Ok(res),
                 Err(e) => {
                     if Instant::now() >= deadline {
                         return Err(e);
@@ -375,7 +409,7 @@ fn extract_abs_dir(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
+fn ping_stream(mut stream: TcpStream) -> io::Result<(TcpStream, ProbeHandshake)> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
@@ -383,10 +417,19 @@ fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
     // Skip any interleaved PageChanged / NetworkEvent notifications before Pong arrives
     for _ in 0..8 {
         match read_json_frame::<_, AgentMessage>(&mut stream)? {
-            AgentMessage::Pong => {
+            AgentMessage::Pong {
+                protocol_version,
+                probe_hash,
+            } => {
                 let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                return Ok(stream);
+                return Ok((
+                    stream,
+                    ProbeHandshake {
+                        protocol_version,
+                        probe_hash,
+                    },
+                ));
             }
             AgentMessage::PageChanged { .. } | AgentMessage::NetworkEvent { .. } => continue,
             other => {
@@ -401,7 +444,10 @@ fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
     ))
 }
 
-fn connect_and_ping_direct(serial: &str, socket_name: &str) -> io::Result<TcpStream> {
+fn connect_and_ping_direct(
+    serial: &str,
+    socket_name: &str,
+) -> io::Result<(TcpStream, ProbeHandshake)> {
     let stream = adb_client::device_stream(
         serial,
         &format!("localabstract:{socket_name}"),
@@ -421,6 +467,8 @@ enum SessionInner {
 
 pub struct InspectorSession {
     mode: ConnectionMode,
+    probe_handshake: Option<ProbeHandshake>,
+    probe_mismatch: Option<String>,
     inner: SessionInner,
 }
 
@@ -434,6 +482,8 @@ impl InspectorSession {
         (
             Self {
                 mode: ConnectionMode::ReadOnlyFallback { reason },
+                probe_handshake: None,
+                probe_mismatch: None,
                 inner: SessionInner::Fallback {
                     serial: device.serial.clone(),
                     package_name: proc.package_name.clone(),
@@ -462,10 +512,15 @@ impl InspectorSession {
         }
         if proc.debuggable {
             match AgentClient::attach(device, proc) {
-                Ok((client, rx)) => {
+                Ok((client, rx, handshake)) => {
+                    let expected_hash = short_hash(AGENT_DEX);
+                    let probe_mismatch =
+                        check_probe_mismatch(&handshake, PROTOCOL_VERSION, &expected_hash);
                     return Ok((
                         Self {
                             mode: ConnectionMode::AgentAttached,
+                            probe_handshake: Some(handshake),
+                            probe_mismatch,
                             inner: SessionInner::Agent(client),
                         },
                         rx,
@@ -490,6 +545,18 @@ impl InspectorSession {
 
     pub fn mode(&self) -> &ConnectionMode {
         &self.mode
+    }
+
+    pub fn probe_handshake(&self) -> Option<&ProbeHandshake> {
+        self.probe_handshake.as_ref()
+    }
+
+    pub fn probe_mismatch(&self) -> Option<&str> {
+        self.probe_mismatch.as_deref()
+    }
+
+    pub fn expected_probe_hash() -> String {
+        short_hash(AGENT_DEX)
     }
 
     pub fn fetch_snapshot(&self) -> io::Result<(Snapshot, Vec<u8>)> {
@@ -578,6 +645,23 @@ impl InspectorSession {
         }
     }
 
+    pub fn reset_property(&self, node_id: u64, key: &str) -> io::Result<usize> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let (msg, _) = client.request(&AgentRequest::ResetProperty {
+                    node_id,
+                    key: key.to_string(),
+                })?;
+                match msg {
+                    AgentMessage::ResetDone { restored_count, .. } => Ok(restored_count),
+                    AgentMessage::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+                }
+            }
+            SessionInner::Fallback { .. } => Ok(0),
+        }
+    }
+
     pub fn reset_node(&self, node_id: u64) -> io::Result<usize> {
         match &self.inner {
             SessionInner::Agent(client) => {
@@ -606,11 +690,22 @@ impl InspectorSession {
         }
     }
 
+    fn expect_control_ok(msg: AgentMessage) -> io::Result<()> {
+        match msg {
+            AgentMessage::ResetDone { ok: true, .. } => Ok(()),
+            AgentMessage::ResetDone { ok: false, .. } => {
+                Err(io::Error::other("Agent control command rejected"))
+            }
+            AgentMessage::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+        }
+    }
+
     pub fn set_auto_sync(&self, enabled: bool) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::SetAutoSync { enabled })?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::SetAutoSync { enabled })?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -619,8 +714,8 @@ impl InspectorSession {
     pub fn set_network_capture(&self, enabled: bool) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -643,8 +738,8 @@ impl InspectorSession {
     pub fn clear_network_history(&self) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::ClearNetworkHistory)?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::ClearNetworkHistory)?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -687,7 +782,14 @@ mod tests {
             assert_eq!(kind, FRAME_JSON);
             let req: AgentRequest = serde_json::from_slice(&payload).unwrap();
             assert!(matches!(req, AgentRequest::Ping));
-            write_json_frame(&mut sock, &AgentMessage::Pong).unwrap();
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("deadbeef".into()),
+                },
+            )
+            .unwrap();
 
             let (kind2, payload2) = read_frame(&mut sock).unwrap();
             assert_eq!(kind2, FRAME_JSON);
@@ -744,7 +846,9 @@ mod tests {
         });
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let stream = ping_stream(stream).unwrap();
+        let (stream, handshake) = ping_stream(stream).unwrap();
+        assert_eq!(handshake.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(handshake.probe_hash.as_deref(), Some("deadbeef"));
         let (client, event_rx) = AgentClient::from_connected_stream(stream).unwrap();
         let (msg, _) = client.request(&AgentRequest::ResetAll).unwrap();
         assert!(matches!(
@@ -765,6 +869,153 @@ mod tests {
             SessionEvent::NetworkEvent(rec) if rec.request_id == 99 && rec.delta_update
         ));
         drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn check_probe_mismatch_detects_version_and_hash_drift() {
+        let ok = ProbeHandshake {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("1234abcd".into()),
+        };
+        assert_eq!(
+            check_probe_mismatch(&ok, PROTOCOL_VERSION, "1234abcd"),
+            None
+        );
+
+        let legacy = ProbeHandshake {
+            protocol_version: 0,
+            probe_hash: None,
+        };
+        assert!(
+            check_probe_mismatch(&legacy, PROTOCOL_VERSION, "1234abcd")
+                .is_some_and(|m| m.contains("协议版本不一致"))
+        );
+
+        let stale_hash = ProbeHandshake {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("00001111".into()),
+        };
+        assert!(
+            check_probe_mismatch(&stale_hash, PROTOCOL_VERSION, "1234abcd")
+                .is_some_and(|m| m.contains("00001111") && m.contains("1234abcd"))
+        );
+    }
+
+    #[test]
+    fn control_commands_surface_agent_error_and_reset_property_roundtrips() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (_, p0) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p0).unwrap(),
+                AgentRequest::Ping
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("cafebabe".into()),
+                },
+            )
+            .unwrap();
+
+            // 1. ResetProperty -> ResetDone(1)
+            let (_, p1) = read_frame(&mut sock).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<AgentRequest>(&p1).unwrap(),
+                AgentRequest::ResetProperty {
+                    node_id: 77,
+                    key: "bg_color".into(),
+                }
+            );
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::ResetDone {
+                    ok: true,
+                    restored_count: 1,
+                },
+            )
+            .unwrap();
+
+            // 2. SetAutoSync -> Error
+            let (_, p2) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p2).unwrap(),
+                AgentRequest::SetAutoSync { enabled: false }
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "auto-sync denied".into(),
+                },
+            )
+            .unwrap();
+
+            // 3. SetNetworkCapture -> Error
+            let (_, p3) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p3).unwrap(),
+                AgentRequest::SetNetworkCapture { enabled: true }
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "capture failed".into(),
+                },
+            )
+            .unwrap();
+
+            // 4. ClearNetworkHistory -> Error
+            let (_, p4) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p4).unwrap(),
+                AgentRequest::ClearNetworkHistory
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "clear failed".into(),
+                },
+            )
+            .unwrap();
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (stream, handshake) = ping_stream(stream).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let session = InspectorSession {
+            mode: ConnectionMode::AgentAttached,
+            probe_handshake: Some(handshake),
+            probe_mismatch: None,
+            inner: SessionInner::Agent(client),
+        };
+        assert_eq!(session.reset_property(77, "bg_color").unwrap(), 1);
+        assert!(
+            session
+                .set_auto_sync(false)
+                .unwrap_err()
+                .to_string()
+                .contains("auto-sync denied")
+        );
+        assert!(
+            session
+                .set_network_capture(true)
+                .unwrap_err()
+                .to_string()
+                .contains("capture failed")
+        );
+        assert!(
+            session
+                .clear_network_history()
+                .unwrap_err()
+                .to_string()
+                .contains("clear failed")
+        );
+        drop(session);
         server.join().unwrap();
     }
 }

@@ -14,11 +14,30 @@
  */
 
 static int g_started = 0;
+static int g_start_takes_dex = 0;
 static jclass g_entry_cls = NULL;
 static jmethodID g_start_mid = NULL;
 static jvmtiEnv *g_jvmti = NULL;
 static int g_can_tag = 0;
 static jlong g_tag_seq = 1000;
+static volatile int g_init_lock = 0;
+static volatile int g_heap_lock = 0;
+
+static void spin_lock(volatile int *lock) {
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED) != 0) {
+#if defined(__aarch64__) || defined(__arm__)
+            __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__("pause" ::: "memory");
+#endif
+        }
+    }
+}
+
+static void spin_unlock(volatile int *lock) {
+    __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
+}
 
 static void zero_bytes(void *ptr, size_t len) {
     unsigned char *p = (unsigned char *)ptr;
@@ -39,17 +58,24 @@ static void init_jvmti(JavaVM *vm) {
     if (__atomic_load_n(&g_can_tag, __ATOMIC_ACQUIRE) && g_jvmti != NULL) {
         return;
     }
-    jvmtiEnv *jvmti = NULL;
-    if ((*vm)->GetEnv(vm, (void **)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || jvmti == NULL) {
+    spin_lock(&g_init_lock);
+    if (__atomic_load_n(&g_can_tag, __ATOMIC_ACQUIRE) && g_jvmti != NULL) {
+        spin_unlock(&g_init_lock);
         return;
     }
-    jvmtiCapabilities caps;
-    zero_bytes(&caps, sizeof(caps));
-    caps.can_tag_objects = 1;
-    if ((*jvmti)->AddCapabilities(jvmti, &caps) == JVMTI_ERROR_NONE) {
-        g_jvmti = jvmti;
-        __atomic_store_n(&g_can_tag, 1, __ATOMIC_RELEASE);
+    jvmtiEnv *jvmti = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&jvmti, JVMTI_VERSION_1_2) == JNI_OK && jvmti != NULL) {
+        jvmtiCapabilities caps;
+        zero_bytes(&caps, sizeof(caps));
+        caps.can_tag_objects = 1;
+        if ((*jvmti)->AddCapabilities(jvmti, &caps) == JVMTI_ERROR_NONE) {
+            g_jvmti = jvmti;
+            __atomic_store_n(&g_can_tag, 1, __ATOMIC_RELEASE);
+        } else {
+            (*jvmti)->DisposeEnvironment(jvmti);
+        }
     }
+    spin_unlock(&g_init_lock);
 }
 
 typedef struct {
@@ -133,6 +159,8 @@ static jobjectArray JNICALL native_find_instances_of_class(
         max_count = 128;
     }
 
+    spin_lock(&g_heap_lock);
+
     jlong tag = __atomic_fetch_add(&g_tag_seq, 1, __ATOMIC_RELAXED);
     TagCollectCtx ctx;
     ctx.tag = tag;
@@ -143,33 +171,37 @@ static jobjectArray JNICALL native_find_instances_of_class(
     zero_bytes(&cbs, sizeof(cbs));
     cbs.heap_iteration_callback = tag_instance_callback;
 
-    jvmtiError err = (*g_jvmti)->IterateThroughHeap(
+    jvmtiError iter_err = (*g_jvmti)->IterateThroughHeap(
         g_jvmti,
         JVMTI_HEAP_FILTER_TAGGED,
         target_cls,
         &cbs,
         &ctx
     );
-    if (err != JVMTI_ERROR_NONE || ctx.count == 0) {
+    if (ctx.count == 0) {
+        spin_unlock(&g_heap_lock);
         return NULL;
     }
 
     jint found = 0;
     jobject *objs = NULL;
-    err = (*g_jvmti)->GetObjectsWithTags(g_jvmti, 1, &tag, &found, &objs, NULL);
-    if (err != JVMTI_ERROR_NONE || objs == NULL || found <= 0) {
+    jvmtiError get_err = (*g_jvmti)->GetObjectsWithTags(g_jvmti, 1, &tag, &found, &objs, NULL);
+    if (get_err != JVMTI_ERROR_NONE || objs == NULL || found <= 0) {
         if (objs != NULL) {
             (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objs);
         }
+        spin_unlock(&g_heap_lock);
         return NULL;
     }
 
-    jclass obj_cls = (*env)->FindClass(env, "java/lang/Object");
     jobjectArray arr = NULL;
-    if (obj_cls != NULL && !check_and_clear_exception(env)) {
-        arr = (*env)->NewObjectArray(env, found, obj_cls, NULL);
-        if (check_and_clear_exception(env)) {
-            arr = NULL;
+    if (iter_err == JVMTI_ERROR_NONE) {
+        jclass obj_cls = (*env)->FindClass(env, "java/lang/Object");
+        if (obj_cls != NULL && !check_and_clear_exception(env)) {
+            arr = (*env)->NewObjectArray(env, found, obj_cls, NULL);
+            if (check_and_clear_exception(env)) {
+                arr = NULL;
+            }
         }
     }
 
@@ -183,6 +215,7 @@ static jobjectArray JNICALL native_find_instances_of_class(
     }
 
     (*g_jvmti)->Deallocate(g_jvmti, (unsigned char *)objs);
+    spin_unlock(&g_heap_lock);
     return arr;
 }
 
@@ -298,13 +331,29 @@ static int load_and_start(JavaVM *vm, const char *options) {
         goto detach;
     }
 
+    spin_lock(&g_init_lock);
+
     // Reuse cached AgentEntry class if Agent_OnAttach is triggered more than once in the same process
     if (__atomic_load_n(&g_started, __ATOMIC_ACQUIRE) && g_entry_cls != NULL && g_start_mid != NULL) {
+        jclass cached_cls = g_entry_cls;
+        jmethodID cached_mid = g_start_mid;
+        int takes_dex = g_start_takes_dex;
+        spin_unlock(&g_init_lock);
         jstring j_sock = (*env)->NewStringUTF(env, socket_name);
         if (j_sock != NULL && !check_and_clear_exception(env)) {
-            (*env)->CallStaticVoidMethod(env, g_entry_cls, g_start_mid, j_sock);
-            if (!check_and_clear_exception(env)) {
-                status = 0;
+            if (takes_dex) {
+                jstring j_dex = (*env)->NewStringUTF(env, dex_path);
+                if (j_dex != NULL && !check_and_clear_exception(env)) {
+                    (*env)->CallStaticVoidMethod(env, cached_cls, cached_mid, j_sock, j_dex);
+                    if (!check_and_clear_exception(env)) {
+                        status = 0;
+                    }
+                }
+            } else {
+                (*env)->CallStaticVoidMethod(env, cached_cls, cached_mid, j_sock);
+                if (!check_and_clear_exception(env)) {
+                    status = 0;
+                }
             }
         }
         goto pop_frame;
@@ -315,7 +364,7 @@ static int load_and_start(JavaVM *vm, const char *options) {
     jclass pcl_cls = (*env)->FindClass(env, "dalvik/system/PathClassLoader");
     if (pcl_cls == NULL) {
         check_and_clear_exception(env);
-        goto pop_frame;
+        goto unlock_and_pop;
     }
 
     jmethodID pcl_ctor = (*env)->GetMethodID(
@@ -323,58 +372,70 @@ static int load_and_start(JavaVM *vm, const char *options) {
         "(Ljava/lang/String;Ljava/lang/ClassLoader;)V");
     if (pcl_ctor == NULL) {
         check_and_clear_exception(env);
-        goto pop_frame;
+        goto unlock_and_pop;
     }
 
     jstring j_dex = (*env)->NewStringUTF(env, dex_path);
     if (j_dex == NULL || check_and_clear_exception(env)) {
-        goto pop_frame;
+        goto unlock_and_pop;
     }
     jobject loader = (*env)->NewObject(env, pcl_cls, pcl_ctor, j_dex, parent_cl);
     if (check_and_clear_exception(env) || loader == NULL) {
-        goto pop_frame;
+        goto unlock_and_pop;
     }
 
     jmethodID load_cls = (*env)->GetMethodID(
         env, pcl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
     if (load_cls == NULL) {
         check_and_clear_exception(env);
-        goto pop_frame;
+        goto unlock_and_pop;
     }
 
     register_native_bridge(env, loader, load_cls);
 
     jstring j_entry_name = (*env)->NewStringUTF(env, "dev.aui.agent.AgentEntry");
     if (j_entry_name == NULL || check_and_clear_exception(env)) {
-        goto pop_frame;
+        goto unlock_and_pop;
     }
     jclass entry_cls = (jclass)(*env)->CallObjectMethod(env, loader, load_cls, j_entry_name);
     if (check_and_clear_exception(env) || entry_cls == NULL) {
-        goto pop_frame;
+        goto unlock_and_pop;
     }
 
+    int takes_dex = 1;
     jmethodID start_mid = (*env)->GetStaticMethodID(
-        env, entry_cls, "start", "(Ljava/lang/String;)V");
-    if (start_mid == NULL) {
-        check_and_clear_exception(env);
-        goto pop_frame;
+        env, entry_cls, "start", "(Ljava/lang/String;Ljava/lang/String;)V");
+    if (check_and_clear_exception(env) || start_mid == NULL) {
+        takes_dex = 0;
+        start_mid = (*env)->GetStaticMethodID(
+            env, entry_cls, "start", "(Ljava/lang/String;)V");
+        if (check_and_clear_exception(env) || start_mid == NULL) {
+            goto unlock_and_pop;
+        }
     }
 
     jstring j_sock = (*env)->NewStringUTF(env, socket_name);
     if (j_sock == NULL || check_and_clear_exception(env)) {
-        goto pop_frame;
+        goto unlock_and_pop;
     }
-    (*env)->CallStaticVoidMethod(env, entry_cls, start_mid, j_sock);
+    if (takes_dex) {
+        (*env)->CallStaticVoidMethod(env, entry_cls, start_mid, j_sock, j_dex);
+    } else {
+        (*env)->CallStaticVoidMethod(env, entry_cls, start_mid, j_sock);
+    }
     if (!check_and_clear_exception(env)) {
         jclass global_cls = (jclass)(*env)->NewGlobalRef(env, entry_cls);
         if (global_cls != NULL && !check_and_clear_exception(env)) {
             g_entry_cls = global_cls;
             g_start_mid = start_mid;
+            g_start_takes_dex = takes_dex;
             __atomic_store_n(&g_started, 1, __ATOMIC_RELEASE);
         }
         status = 0;
     }
 
+unlock_and_pop:
+    spin_unlock(&g_init_lock);
 pop_frame:
     (*env)->PopLocalFrame(env, NULL);
 detach:

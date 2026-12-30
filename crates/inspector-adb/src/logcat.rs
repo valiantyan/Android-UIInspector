@@ -1,5 +1,5 @@
 use crate::adb_client;
-use crate::discovery::adb_binary;
+use crate::discovery::{adb_binary, configure_no_window};
 use std::io::{BufRead, BufReader};
 use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 const LOGCAT_CHANNEL_CAP: usize = 512;
-const LOGCAT_SHELL_CMD: &str = "logcat -v time -T 1 AndroidRuntime:E DEBUG:F libc:F AuiAgent:V AuiAgentLoader:V ActivityManager:W *:S";
+const LOGCAT_SHELL_CMD: &str = "logcat -v time -T 1 AndroidRuntime:E DEBUG:F libc:F AuiAgent:V AuiAgentNet:V AuiAgentLoader:V ActivityManager:W *:S";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLevel {
@@ -95,26 +95,28 @@ impl LogcatWatcher {
             );
         }
 
-        let child = Command::new(adb_binary())
-            .args([
-                "-s",
-                serial,
-                "logcat",
-                "-v",
-                "time",
-                "-T",
-                "1",
-                "AndroidRuntime:E",
-                "DEBUG:F",
-                "libc:F",
-                "AuiAgent:V",
-                "AuiAgentLoader:V",
-                "ActivityManager:W",
-                "*:S",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new(adb_binary());
+        cmd.args([
+            "-s",
+            serial,
+            "logcat",
+            "-v",
+            "time",
+            "-T",
+            "1",
+            "AndroidRuntime:E",
+            "DEBUG:F",
+            "libc:F",
+            "AuiAgent:V",
+            "AuiAgentNet:V",
+            "AuiAgentLoader:V",
+            "ActivityManager:W",
+            "*:S",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        configure_no_window(&mut cmd);
+        let child = cmd.spawn();
 
         let mut child = match child {
             Ok(c) => c,
@@ -263,6 +265,30 @@ mod tests {
         assert_eq!(
             extract_logcat_pid("12-22 11:04:27.559 E/AndroidRuntime(1234): boom"),
             Some(1234)
+        );
+    }
+
+    #[test]
+    fn logcat_filter_includes_aui_agent_net_and_classifies_v_time_lines() {
+        assert!(
+            LOGCAT_SHELL_CMD.contains("AuiAgentNet:V"),
+            "LOGCAT_SHELL_CMD must include AuiAgentNet:V"
+        );
+        assert_eq!(
+            classify_log_line(
+                "12-30 12:00:01.123 I/AuiAgentNet( 4321): Network hooks installed: urlConnection=true"
+            ),
+            LogLevel::Info
+        );
+        assert_eq!(
+            classify_log_line(
+                "12-30 12:00:01.456 W/AuiAgentNet( 4321): Failed to patch OkHttpClient"
+            ),
+            LogLevel::Warn
+        );
+        assert_eq!(
+            extract_logcat_pid("12-30 12:00:01.123 I/AuiAgentNet( 4321): Network hooks installed"),
+            Some(4321)
         );
     }
 }

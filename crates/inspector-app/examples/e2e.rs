@@ -10,7 +10,7 @@ use inspector_adb::{
     ConnectionMode, InspectorSession, ProcessInfo, SessionEvent, list_devices, list_processes,
     run_adb,
 };
-use inspector_protocol::{NodeKind, PropertyValue, Snapshot, UiNode};
+use inspector_protocol::{NodeKind, PROTOCOL_VERSION, PropertyValue, Snapshot, UiNode};
 use inspector_source::{SourceIndex, is_framework_class};
 use std::path::PathBuf;
 use std::thread;
@@ -21,6 +21,7 @@ struct Args {
     repo: Option<PathBuf>,
     tap_id: Option<String>,
     quick: bool,
+    reconnect_stress: usize,
 }
 
 impl Args {
@@ -34,6 +35,7 @@ impl Args {
             .ok()
             .filter(|s| !s.is_empty());
         let mut quick = false;
+        let mut reconnect_stress = 0usize;
 
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -42,6 +44,12 @@ impl Args {
                 "--repo" => repo = it.next().map(PathBuf::from),
                 "--tap-id" => tap_id = it.next(),
                 "--quick" => quick = true,
+                "--reconnect-stress" => {
+                    reconnect_stress = it
+                        .next()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(50);
+                }
                 other if !other.starts_with('-') && pkg.is_none() => pkg = Some(other.to_string()),
                 other if !other.starts_with('-') && repo.is_none() => {
                     repo = Some(PathBuf::from(other))
@@ -54,6 +62,7 @@ impl Args {
             repo,
             tap_id,
             quick,
+            reconnect_stress,
         }
     }
 }
@@ -91,7 +100,7 @@ fn main() {
         target.package_name, target.pid, target.user_id
     );
 
-    // 2. Zero-config JVMTI Attach + Probe Reuse
+    // 2. Zero-config JVMTI Attach + Probe Reuse + Single-Client Preemption + Pong Handshake
     let (session1, _rx1) = InspectorSession::connect_auto(&dev, &target).expect("connect #1");
     assert_eq!(
         *session1.mode(),
@@ -99,16 +108,57 @@ fn main() {
         "Expected AgentAttached, got {:?}",
         session1.mode()
     );
-    drop(session1);
-    thread::sleep(Duration::from_millis(120));
-
-    let (session, event_rx) = InspectorSession::connect_auto(&dev, &target).expect("connect #2");
+    let hs = session1
+        .probe_handshake()
+        .expect("Pong handshake missing on attached session")
+        .clone();
+    let expected_hash = InspectorSession::expected_probe_hash();
     assert_eq!(
-        *session.mode(),
+        hs.protocol_version, PROTOCOL_VERSION,
+        "Pong protocol_version mismatch"
+    );
+    assert_eq!(
+        hs.probe_hash.as_deref(),
+        Some(expected_hash.as_str()),
+        "Pong probe_hash mismatch"
+    );
+    assert_eq!(
+        session1.probe_mismatch(),
+        None,
+        "Fresh probe should have no mismatch warning"
+    );
+
+    // Measure direct localabstract reconnect while simultaneously verifying single-client preemption:
+    // connecting session_reuse must cleanly close superseded session1.
+    let t_reuse = Instant::now();
+    let (session_reuse, _rx_reuse) =
+        InspectorSession::connect_auto(&dev, &target).expect("perf reuse");
+    let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        *session_reuse.mode(),
         ConnectionMode::AgentAttached,
         "Reconnect probe reuse failed"
     );
-    println!("[3] JVMTI attach + probe reuse verified");
+    // Superseded session1 should fail once AgentEntry closes its socket
+    thread::sleep(Duration::from_millis(60));
+    assert!(
+        session1.fetch_snapshot_with_options(None, false).is_err(),
+        "Superseded client socket should be preemptively closed by AgentEntry"
+    );
+    drop(session1);
+    drop(session_reuse);
+    thread::sleep(Duration::from_millis(80));
+
+    let (session, event_rx) = InspectorSession::connect_auto(&dev, &target).expect("connect #3");
+    assert_eq!(
+        *session.mode(),
+        ConnectionMode::AgentAttached,
+        "Active session attach failed"
+    );
+    println!(
+        "[3] JVMTI attach + Pong handshake (v{}, hash={}) + single-client preemption verified",
+        hs.protocol_version, expected_hash
+    );
 
     // 3. Snapshot Skeleton, Screenshot Format (JPEG or PNG), On-Demand Props, and Hit-Test
     let t_disc = Instant::now();
@@ -121,10 +171,6 @@ fn main() {
         "Discovery SLO violated: {disc_ms:.1}ms >= 150.0ms"
     );
 
-    let t_reuse = Instant::now();
-    let (session_reuse, _) = InspectorSession::connect_auto(&dev, &target).expect("perf reuse");
-    let reuse_ms = t_reuse.elapsed().as_secs_f64() * 1000.0;
-    drop(session_reuse);
     println!("[Perf] Direct localabstract reconnect (zero adb forward): {reuse_ms:.1}ms");
     assert!(
         reuse_ms < 25.0,
@@ -343,6 +389,10 @@ fn main() {
         );
         println!("[7] Live mutation + single-node reset verified");
 
+        // 5b. Native Single-Property Reset (`ResetProperty`) preserving sibling edits
+        verify_single_property_reset(&session, mut_target.node_id);
+        println!("[7b] Native ResetProperty single-property restore verified");
+
         // 6. Optional CustomView Mutation
         if let Some(custom) = nodes
             .iter()
@@ -430,6 +480,83 @@ fn main() {
         }
     }
 
+    // 8b. Verify WindowCollector O(1) coordinate fast-path parity & AuiAgentNet logcat visibility
+    let agent_logcat = String::from_utf8_lossy(
+        &run_adb(&[
+            "-s",
+            &dev.serial,
+            "logcat",
+            "-d",
+            "-s",
+            "AuiAgent:V",
+            "AuiAgentNet:V",
+        ])
+        .unwrap_or_default(),
+    )
+    .to_string();
+    let fast_line = agent_logcat
+        .lines()
+        .rev()
+        .find(|l| l.contains("Snapshot fastPath="))
+        .expect("Expected 'Snapshot fastPath=' telemetry in AuiAgent logcat");
+    let (hits, total, mismatches) = parse_fast_path_log(fast_line)
+        .unwrap_or_else(|| panic!("Failed to parse fastPath log line: {fast_line}"));
+    let fast_pct = (hits * 100).checked_div(total).unwrap_or(0);
+    println!(
+        "[Perf] WindowCollector fastPath={hits}/{total} ({fast_pct}%), verifyMismatches={mismatches}"
+    );
+    assert!(
+        total > 0 && fast_pct >= 80,
+        "Expected fastPathHits/totalNodes >= 80%, got {hits}/{total} ({fast_pct}%)"
+    );
+    assert_eq!(
+        mismatches, 0,
+        "WindowCollector O(1) fastPath had {mismatches} coordinate mismatches vs getLocationOnScreen"
+    );
+    assert!(
+        agent_logcat.contains("AuiAgentNet"),
+        "Expected AuiAgentNet tag output in logcat"
+    );
+    println!("[8b] AuiAgentNet logcat tag visibility verified");
+
+    // 8c. Optional reconnect stability + meminfo / FD leak verification (`--reconnect-stress N`)
+    if args.reconnect_stress > 0 {
+        drop(session);
+        thread::sleep(Duration::from_millis(120));
+        let fd_before = sample_proc_fd_count(&dev.serial, &target.package_name, target.pid);
+        let pss_before = sample_proc_total_pss_kb(&dev.serial, target.pid);
+        for i in 0..args.reconnect_stress {
+            let (s, _rx) = InspectorSession::connect_auto(&dev, &target)
+                .unwrap_or_else(|e| panic!("reconnect #{i} failed: {e}"));
+            assert_eq!(*s.mode(), ConnectionMode::AgentAttached);
+            if i % 10 == 0 {
+                let (sn, _) = s.fetch_snapshot().expect("stress fetch_snapshot");
+                assert!(!sn.windows.is_empty());
+            }
+            drop(s);
+        }
+        thread::sleep(Duration::from_millis(250));
+        let fd_after = sample_proc_fd_count(&dev.serial, &target.package_name, target.pid);
+        let pss_after = sample_proc_total_pss_kb(&dev.serial, target.pid);
+        let fd_delta = fd_after as i64 - fd_before as i64;
+        let pss_delta_kb = pss_after as i64 - pss_before as i64;
+        println!(
+            "[Stress] {}x reconnects: fd {} -> {} (delta={:+}), pss {}KB -> {}KB (delta={:+}KB)",
+            args.reconnect_stress,
+            fd_before,
+            fd_after,
+            fd_delta,
+            pss_before,
+            pss_after,
+            pss_delta_kb
+        );
+        assert!(
+            fd_delta <= 15,
+            "FD leak detected across {} reconnects: {fd_before} -> {fd_after} (delta={fd_delta:+})",
+            args.reconnect_stress
+        );
+    }
+
     // 9. Target Process Survival Check
     let alive = list_processes(&dev.serial)
         .expect("re-check processes")
@@ -437,6 +564,117 @@ fn main() {
         .any(|p| p.pid == target.pid);
     assert!(alive, "Target process PID {} died during E2E!", target.pid);
     println!("=== E2E PASSED (target PID {} alive) ===", target.pid);
+}
+
+fn verify_single_property_reset(session: &InspectorSession, node_id: u64) {
+    let before = session
+        .fetch_node_properties(node_id)
+        .expect("props before single reset");
+    let orig_alpha = before
+        .iter()
+        .find(|p| p.key == "alpha")
+        .map(|p| p.value.clone())
+        .expect("alpha prop missing");
+    let orig_pad = before
+        .iter()
+        .find(|p| p.key == "padding_left")
+        .map(|p| p.value.clone())
+        .expect("padding_left prop missing");
+
+    session
+        .set_property(node_id, "alpha", PropertyValue::Float(0.35))
+        .expect("mutate alpha");
+    session
+        .set_property(node_id, "padding_left", PropertyValue::Int(28))
+        .expect("mutate padding_left");
+
+    // Reset ONLY alpha; padding_left must stay 28
+    assert_eq!(
+        session
+            .reset_property(node_id, "alpha")
+            .expect("reset_property alpha"),
+        1
+    );
+    let mid = session
+        .fetch_node_properties(node_id)
+        .expect("props after alpha reset");
+    assert_eq!(
+        mid.iter().find(|p| p.key == "alpha").map(|p| &p.value),
+        Some(&orig_alpha),
+        "alpha should be restored by ResetProperty"
+    );
+    assert_eq!(
+        mid.iter()
+            .find(|p| p.key == "padding_left")
+            .map(|p| &p.value),
+        Some(&PropertyValue::Int(28)),
+        "sibling padding_left should remain mutated after ResetProperty(alpha)"
+    );
+
+    // Reset padding_left as well
+    assert_eq!(
+        session
+            .reset_property(node_id, "padding_left")
+            .expect("reset_property padding_left"),
+        1
+    );
+    let after = session
+        .fetch_node_properties(node_id)
+        .expect("props after padding_left reset");
+    assert_eq!(
+        after
+            .iter()
+            .find(|p| p.key == "padding_left")
+            .map(|p| &p.value),
+        Some(&orig_pad),
+        "padding_left should be restored by ResetProperty"
+    );
+}
+
+fn parse_fast_path_log(line: &str) -> Option<(usize, usize, usize)> {
+    let after_fp = line.split("Snapshot fastPath=").nth(1)?;
+    let ratio = after_fp.split_whitespace().next()?;
+    let (h, t) = ratio.split_once('/')?;
+    let after_mm = line.split("verifyMismatches=").nth(1)?;
+    let mm_str = after_mm.split_whitespace().next()?;
+    Some((h.parse().ok()?, t.parse().ok()?, mm_str.parse().ok()?))
+}
+
+fn sample_proc_fd_count(serial: &str, pkg: &str, pid: u32) -> usize {
+    let base_pkg = pkg.split(':').next().unwrap_or(pkg);
+    let cmd = format!("run-as {base_pkg} ls /proc/{pid}/fd 2>/dev/null | wc -l");
+    let out = String::from_utf8_lossy(
+        &run_adb(&["-s", serial, "shell", &cmd]).expect("sample /proc/<pid>/fd"),
+    )
+    .trim()
+    .to_string();
+    out.parse::<usize>()
+        .unwrap_or_else(|e| panic!("failed to parse fd count from '{out}': {e}"))
+}
+
+fn sample_proc_total_pss_kb(serial: &str, pid: u32) -> usize {
+    let out = String::from_utf8_lossy(
+        &run_adb(&[
+            "-s",
+            serial,
+            "shell",
+            "dumpsys",
+            "meminfo",
+            &pid.to_string(),
+        ])
+        .expect("sample dumpsys meminfo"),
+    )
+    .to_string();
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("TOTAL PSS:")
+            && let Some(tok) = rest.split_whitespace().next()
+            && let Ok(kb) = tok.parse::<usize>()
+        {
+            return kb;
+        }
+    }
+    panic!("TOTAL PSS not found in dumpsys meminfo for PID {pid}");
 }
 
 fn verify_mutations_and_reset(

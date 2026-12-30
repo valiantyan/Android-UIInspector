@@ -20,8 +20,8 @@ use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
-    AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher,
-    ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
+    AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogLevel,
+    LogcatWatcher, ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
 };
 use inspector_protocol::{PropertyItem, PropertyValue, Snapshot, SnapshotIndex};
 use inspector_source::{SourceConfig, SourceIndex};
@@ -230,6 +230,36 @@ impl InspectorApp {
 
     pub fn connection_mode(&self) -> Option<&ConnectionMode> {
         self.session.as_deref().map(InspectorSession::mode)
+    }
+
+    pub fn probe_mismatch_warning(&self) -> Option<&str> {
+        self.session
+            .as_deref()
+            .and_then(InspectorSession::probe_mismatch)
+    }
+
+    pub(crate) fn apply_connected_status(&mut self, session: &InspectorSession, reconnected: bool) {
+        match session.mode() {
+            ConnectionMode::AgentAttached => {
+                if let Some(warn) = session.probe_mismatch() {
+                    self.push_adb_log(LogLevel::Warn, "Handshake", warn.to_string());
+                    self.set_status(StatusLevel::Warn, warn);
+                } else {
+                    let msg = if reconnected {
+                        "已重新附着探针 · 实时同步恢复"
+                    } else {
+                        "探针自动挂载成功 · 手机切页将自动刷新"
+                    };
+                    self.set_status(StatusLevel::Success, msg);
+                }
+            }
+            ConnectionMode::ReadOnlyFallback { reason } => {
+                if !reconnected {
+                    self.push_adb_log(LogLevel::Warn, "Attach", reason.clone());
+                }
+                self.set_status(StatusLevel::Warn, reason.clone());
+            }
+        }
     }
 
     pub fn set_status(&mut self, level: StatusLevel, msg: impl Into<String>) {

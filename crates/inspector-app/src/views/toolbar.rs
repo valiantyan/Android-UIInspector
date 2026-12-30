@@ -83,6 +83,12 @@ pub fn render(
 ) -> impl IntoElement {
     let p = app.palette();
     let mode_badge = match app.connection_mode() {
+        Some(ConnectionMode::AgentAttached) if app.probe_mismatch_warning().is_some() => (
+            "⚠ 探针版本不匹配",
+            p.amber_soft_bg,
+            p.amber_soft_border,
+            p.amber_text,
+        ),
         Some(ConnectionMode::AgentAttached) => (
             "● 探针已挂载",
             p.green_soft_bg,
