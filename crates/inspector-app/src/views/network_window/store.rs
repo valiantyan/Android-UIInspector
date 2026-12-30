@@ -1,4 +1,4 @@
-use super::export::ExportFilterContext;
+use super::export::NetworkExportFormat;
 use super::json_tree::{
     JsonTreeRow, ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
     MethodFilter, PLAIN_LINE_WRAP_CHARS, collect_expandable_json_paths, compute_list_sync_action,
@@ -103,6 +103,7 @@ pub(super) struct NetworkWindowStore {
     pub(super) toast_is_error: bool,
     pub(super) last_export_path: Option<PathBuf>,
     pub(super) show_export_menu: bool,
+    pub(super) export_format: NetworkExportFormat,
 }
 
 impl Default for NetworkWindowStore {
@@ -129,6 +130,7 @@ impl Default for NetworkWindowStore {
             toast_is_error: false,
             last_export_path: None,
             show_export_menu: false,
+            export_format: NetworkExportFormat::Json,
         }
     }
 }
@@ -186,16 +188,6 @@ impl NetworkWindowStore {
         self.method_filter != MethodFilter::All
             || (search_active && self.only_matches)
             || self.pinned_request_id.is_some()
-    }
-
-    pub(super) fn filter_context(&self) -> ExportFilterContext {
-        let query = self.search_text.trim();
-        ExportFilterContext {
-            method: self.method_filter.label().to_string(),
-            search: (!query.is_empty()).then(|| query.to_string()),
-            only_matches: self.only_matches,
-            pinned: self.pinned_request_id.is_some(),
-        }
     }
 
     pub(super) fn visible_filter_summary(&self) -> String {
