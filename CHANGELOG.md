@@ -2,6 +2,17 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.4.1
+
+### 明确区分应用层/网络层请求头阶段、修复派生 `OkHttpClient` 拦截器顺序与跨 ClassLoader 去重，并补齐 Shift Left 门禁（#79）
+- **区分 `Wire` 与 `Application` 请求头阶段**：
+  - 端侧 `OkHttpHook` 与 `NetworkCaptureManager` 新增 `request_headers_stage` 字段：仅当请求真实经过 `BridgeInterceptor` / `networkInterceptors`（`Completed` 的 `networkResponse().request()` 或建连后 `Failed` 的 `slot.wireRequest`）时标记为 `Wire`；对 `Pending`、建连/TLS 阶段失败（如 `SSLHandshakeException` 未触达 `networkInterceptors`）及纯缓存命中明确标记为 `Application`，并在增量合并 `merge_delta_record` 中准确保留或升级阶段。
+  - 桌面端网络请求卡片在展开 `Application` 阶段 cURL 时显式展示黄色提示条与「应用层头」数量标注，不再将未发出的内部占位头（如 `traceId` / `rawTraceId` / `businessTag`）误呈现为最终线缆发包头；同时修复展开卡片在 `Pending -> Completed` 转换时的同帧 `dirty_ids` 重测高度遗漏。
+- **修复 `OkHttpClient.newBuilder()` 派生客户端拦截器尾置与跨 `DexClassLoader` 去重**：
+  - 将 `OkHttpHook` 注入逻辑升级为 `ensureInterceptorAtTail`，按处理器类名识别并清理任意 ClassLoader 遗留的重复代理，同时在扫描及首次拦截派生客户端时自动将 `AuiInterceptorHandler` 与 `AuiNetworkObserverHandler` 重排至拦截器链队尾，避免派生客户端将业务 `networkInterceptors` 排在探针观测器之后导致抓不到最终线缆头。
+- **Shift Left 自动化门禁**：
+  - 在 `AgentPureSelfTest` 与 `./scripts/check.sh` 中新增 Host-JVM OkHttp 全链路反射仿真测试（覆盖正常完成、`newBuilder()` 派生客户端建连后失败、建连前 TLS 失败、缓存短路与跨 ClassLoader 重挂载去重）及 Java→Rust `NetworkHistory` 契约夹具校验，提交前与 CI 自动拦截同类回归。
+
 ## v3.4.0
 
 ### 网络请求导出精简为 5 项核心字段并支持 JSON / TXT / 原生 Excel (.xlsx)（#77）

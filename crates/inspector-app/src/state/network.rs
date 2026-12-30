@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use inspector_adb::ConnectionMode;
-use inspector_protocol::NetworkRecord;
+use inspector_protocol::{NetworkRecord, RequestHeadersStage};
 use std::sync::Arc;
 
 pub const MAX_NETWORK_RECORDS: usize = 500;
@@ -26,6 +26,9 @@ fn merge_delta_record(prev: &NetworkRecord, mut next: NetworkRecord) -> NetworkR
     if next.delta_update {
         if next.request_headers.is_empty() && !prev.request_headers.is_empty() {
             next.request_headers = prev.request_headers.clone();
+            if prev.request_headers_stage == RequestHeadersStage::Application {
+                next.request_headers_stage = RequestHeadersStage::Application;
+            }
         }
         if next.request_body.is_none() && prev.request_body.is_some() {
             next.request_body = prev.request_body.clone();
@@ -260,6 +263,7 @@ mod tests {
                 name: "X-Demo".into(),
                 value: "1".into(),
             }],
+            request_headers_stage: RequestHeadersStage::Wire,
             request_body: Some("{\"a\":1}".into()),
             request_body_bytes: 7,
             request_body_truncated: false,
@@ -350,6 +354,7 @@ mod tests {
                     value: "APP-API".into(),
                 },
             ],
+            request_headers_stage: RequestHeadersStage::Application,
             status_code: None,
             response_body: None,
             response_body_bytes: 0,
@@ -370,6 +375,7 @@ mod tests {
                     value: "e58992d624544ef68a1daedf0b539706".into(),
                 },
             ],
+            request_headers_stage: RequestHeadersStage::Wire,
             request_body: None,
             request_body_bytes: 0,
             request_content_type: None,
@@ -378,6 +384,7 @@ mod tests {
         };
         let merged = merge_delta_record(&pending, delta);
         assert!(!merged.delta_update);
+        assert_eq!(merged.request_headers_stage, RequestHeadersStage::Wire);
         let names: Vec<&str> = merged
             .request_headers
             .iter()
@@ -390,5 +397,55 @@ mod tests {
         );
         assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
         assert_eq!(merged.response_body.as_ref().map(String::len), Some(64));
+    }
+
+    #[test]
+    fn pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire() {
+        let pending = NetworkRecord {
+            state: NetworkState::Pending,
+            request_headers: vec![
+                HttpHeader {
+                    name: "traceId".into(),
+                    value: String::new(),
+                },
+                HttpHeader {
+                    name: "rawTraceId".into(),
+                    value: String::new(),
+                },
+                HttpHeader {
+                    name: "businessTag".into(),
+                    value: "APP-API".into(),
+                },
+            ],
+            request_headers_stage: RequestHeadersStage::Application,
+            status_code: None,
+            response_body: None,
+            response_body_bytes: 0,
+            ..make_record(9, 0)
+        };
+        let failed_delta = NetworkRecord {
+            state: NetworkState::Failed,
+            request_headers: vec![],
+            // Even if a delta omits request_headers_stage (defaulting to Wire) while inheriting
+            // Pending's Application headers, merge_delta_record must keep Application stage.
+            request_headers_stage: RequestHeadersStage::default(),
+            request_body: None,
+            request_body_bytes: 0,
+            request_content_type: None,
+            status_code: None,
+            status_message: None,
+            response_body: None,
+            response_body_bytes: 0,
+            error: Some("SSLHandshakeException: Trust anchor not found".into()),
+            delta_update: true,
+            ..make_record(9, 0)
+        };
+        let merged = merge_delta_record(&pending, failed_delta);
+        assert_eq!(merged.state, NetworkState::Failed);
+        assert_eq!(
+            merged.request_headers_stage,
+            RequestHeadersStage::Application
+        );
+        assert_eq!(merged.request_headers.len(), 3);
     }
 }

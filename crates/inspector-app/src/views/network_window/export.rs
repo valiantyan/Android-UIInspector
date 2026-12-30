@@ -870,6 +870,7 @@ mod tests {
                 name: "Authorization".into(),
                 value: "Bearer secret-token".into(),
             }],
+            request_headers_stage: Default::default(),
             request_body: Some(r#"{"k":"v"}"#.into()),
             request_body_bytes: 9,
             request_body_truncated: false,

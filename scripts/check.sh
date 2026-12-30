@@ -160,6 +160,7 @@ if [[ -z "$JAVAC" || ! -x "$JAVAC" || -z "$JAVA" || ! -x "$JAVA" || ! -f "$ANDRO
 fi
 AGENT_TEST_DIR="$ROOT_DIR/target/agent-test-classes"
 CONTRACT_JSON="$AGENT_TEST_DIR/snapshot_contract.json"
+NET_CONTRACT_JSON="$AGENT_TEST_DIR/network_contract.json"
 rm -rf "$AGENT_TEST_DIR"
 mkdir -p "$AGENT_TEST_DIR"
 TEST_JAVA_FILES=()
@@ -167,7 +168,7 @@ while IFS= read -r -d '' f; do
   TEST_JAVA_FILES+=("$f")
 done < <(find "$ROOT_DIR/agent-android/src" "$ROOT_DIR/agent-android/test" -name '*.java' -print0)
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$AGENT_TEST_DIR" "${TEST_JAVA_FILES[@]}"
-"$JAVA" -cp "$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON"
+"$JAVA" -cp "$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON"
 
 echo "==> Checking rustfmt"
 cargo fmt --all -- --check
@@ -175,7 +176,7 @@ cargo fmt --all -- --check
 echo "==> Checking clippy (-D warnings)"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> Running workspace unit tests (with Java->Rust contract fixture)"
-AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" cargo test --workspace
+echo "==> Running workspace unit tests (with Java->Rust contract fixtures)"
+AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" AUI_JAVA_NETWORK_CONTRACT_JSON="$NET_CONTRACT_JSON" cargo test --workspace
 
 echo "==> All checks passed"

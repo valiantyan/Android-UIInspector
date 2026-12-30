@@ -1,12 +1,19 @@
 package dev.aui.agent;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.zip.GZIPOutputStream;
 
@@ -391,12 +398,462 @@ public final class AgentPureSelfTest {
                 ComposeNodeNamer.truncatePreview("12345678901234567890123456789012345678901"), "40-char truncation");
     }
 
+    // ---- Host-JVM reflective OkHttp 3/4/5 simulation for Shift Left regression guard ----
+
+    @SuppressWarnings("unused")
+    public static final class FakeHeaders {
+        private final List<String[]> entries;
+
+        FakeHeaders(List<String[]> entries) {
+            this.entries = new ArrayList<>(entries);
+        }
+
+        public int size() {
+            return entries.size();
+        }
+
+        public String name(int i) {
+            return entries.get(i)[0];
+        }
+
+        public String value(int i) {
+            return entries.get(i)[1];
+        }
+
+        String get(String key) {
+            for (String[] kv : entries) {
+                if (kv[0].equalsIgnoreCase(key)) return kv[1];
+            }
+            return null;
+        }
+
+        FakeHeaders withHeader(String k, String v) {
+            List<String[]> next = new ArrayList<>();
+            for (String[] kv : entries) {
+                if (!kv[0].equalsIgnoreCase(k)) next.add(kv);
+            }
+            next.add(new String[]{k, v});
+            return new FakeHeaders(next);
+        }
+
+        FakeHeaders withoutHeader(String k) {
+            List<String[]> next = new ArrayList<>();
+            for (String[] kv : entries) {
+                if (!kv[0].equalsIgnoreCase(k)) next.add(kv);
+            }
+            return new FakeHeaders(next);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    public static final class FakeRequest {
+        private final String method;
+        private final String url;
+        private final FakeHeaders headers;
+
+        FakeRequest(String method, String url, FakeHeaders headers) {
+            this.method = method;
+            this.url = url;
+            this.headers = headers;
+        }
+
+        public String method() {
+            return method;
+        }
+
+        public String url() {
+            return url;
+        }
+
+        public FakeHeaders headers() {
+            return headers;
+        }
+
+        FakeRequest withHeaders(FakeHeaders next) {
+            return new FakeRequest(method, url, next);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    public static final class FakeResponse {
+        private final FakeRequest request;
+        private final FakeResponse networkResponse;
+        private final int code;
+        private final String message;
+
+        FakeResponse(FakeRequest request, FakeResponse networkResponse, int code, String message) {
+            this.request = request;
+            this.networkResponse = networkResponse;
+            this.code = code;
+            this.message = message;
+        }
+
+        public FakeRequest request() {
+            return request;
+        }
+
+        public FakeResponse networkResponse() {
+            return networkResponse;
+        }
+
+        public int code() {
+            return code;
+        }
+
+        public String message() {
+            return message;
+        }
+    }
+
+    public interface FakeInterceptor {
+        FakeResponse intercept(FakeChain chain) throws IOException;
+    }
+
+    public static final class FakeChain {
+        private final List<FakeInterceptor> list;
+        private final int index;
+        private final FakeRequest request;
+        private final FakeTerminal terminal;
+
+        FakeChain(List<FakeInterceptor> list, int index, FakeRequest request, FakeTerminal terminal) {
+            this.list = list;
+            this.index = index;
+            this.request = request;
+            this.terminal = terminal;
+        }
+
+        public FakeRequest request() {
+            return request;
+        }
+
+        public FakeResponse proceed(FakeRequest nextRequest) throws IOException {
+            if (index >= list.size()) {
+                return terminal.execute(nextRequest);
+            }
+            FakeInterceptor interceptor = list.get(index);
+            FakeChain next = new FakeChain(list, index + 1, nextRequest, terminal);
+            return interceptor.intercept(next);
+        }
+    }
+
+    @FunctionalInterface
+    private interface FakeTerminal {
+        FakeResponse execute(FakeRequest request) throws IOException;
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeOkHttpClient {
+        private List<FakeInterceptor> interceptors;
+        private List<FakeInterceptor> networkInterceptors;
+
+        FakeOkHttpClient(List<FakeInterceptor> interceptors, List<FakeInterceptor> networkInterceptors) {
+            this.interceptors = Collections.unmodifiableList(new ArrayList<>(interceptors));
+            this.networkInterceptors = Collections.unmodifiableList(new ArrayList<>(networkInterceptors));
+        }
+
+        List<FakeInterceptor> getInterceptors() {
+            return interceptors;
+        }
+
+        List<FakeInterceptor> getNetworkInterceptors() {
+            return networkInterceptors;
+        }
+
+        FakeOkHttpClient derive(List<FakeInterceptor> extraApp, List<FakeInterceptor> extraNet) {
+            List<FakeInterceptor> nextApp = new ArrayList<>(interceptors);
+            nextApp.addAll(extraApp);
+            List<FakeInterceptor> nextNet = new ArrayList<>(networkInterceptors);
+            nextNet.addAll(extraNet);
+            return new FakeOkHttpClient(nextApp, nextNet);
+        }
+    }
+
+    private static final class ChildFirstOkHttpHookLoader extends URLClassLoader {
+        ChildFirstOkHttpHookLoader(URL[] urls, ClassLoader parent) {
+            super(urls, parent);
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.equals("dev.aui.agent.OkHttpHook") || name.startsWith("dev.aui.agent.OkHttpHook$")) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded == null) {
+                    loaded = findClass(name);
+                }
+                if (resolve) resolveClass(loaded);
+                return loaded;
+            }
+            return super.loadClass(name, resolve);
+        }
+    }
+
+    private static String findHeaderValue(List<String[]> headers, String name) {
+        for (String[] kv : headers) {
+            if (kv[0].equalsIgnoreCase(name)) return kv[1];
+        }
+        return null;
+    }
+
+    private static FakeRequest runAppInterceptors(List<FakeInterceptor> interceptors, FakeRequest start) {
+        FakeRequest cur = start;
+        for (FakeInterceptor it : interceptors) {
+            if (java.lang.reflect.Proxy.isProxyClass(it.getClass())) {
+                continue;
+            }
+            try {
+                FakeRequest[] captured = new FakeRequest[1];
+                it.intercept(new FakeChain(Collections.emptyList(), 0, cur, req -> {
+                    captured[0] = req;
+                    return new FakeResponse(req, null, 200, "OK");
+                }));
+                if (captured[0] != null) cur = captured[0];
+            } catch (IOException e) {
+                throw new AssertionError("unexpected IOException in app interceptor", e);
+            }
+        }
+        return cur;
+    }
+
+    private static List<OkHttpHook.CapturedRequest> testOkHttpHookPipelineOrderingAndStages() throws Exception {
+        ClassLoader cl = AgentPureSelfTest.class.getClassLoader();
+        FakeInterceptor mdcExtractor = chain -> {
+            FakeRequest req = chain.request();
+            FakeHeaders h = req.headers()
+                    .withHeader("traceId", "")
+                    .withHeader("rawTraceId", "")
+                    .withHeader("businessTag", "APP-API")
+                    .withHeader("dev-uid", "u_test_1");
+            return chain.proceed(req.withHeaders(h));
+        };
+        FakeInterceptor bridgeInterceptor = chain -> {
+            FakeRequest req = chain.request();
+            FakeHeaders h = req.headers()
+                    .withHeader("Host", "qa-bff.vansound.com")
+                    .withHeader("Connection", "Keep-Alive")
+                    .withHeader("Accept-Encoding", "gzip")
+                    .withHeader("User-Agent", "okhttp/4.11.0");
+            return chain.proceed(req.withHeaders(h));
+        };
+        FakeInterceptor traceLogInterceptor = chain -> {
+            FakeRequest req = chain.request();
+            FakeHeaders h = req.headers()
+                    .withoutHeader("traceId")
+                    .withoutHeader("rawTraceId")
+                    .withoutHeader("businessTag")
+                    .withHeader("dev-trace-id", "e58992d624544ef68a1daedf0b539706");
+            return chain.proceed(req.withHeaders(h));
+        };
+
+        // 1. Normal Completed request -> Wire headers (no traceId/rawTraceId/businessTag; has Host + dev-trace-id)
+        FakeOkHttpClient directClient = new FakeOkHttpClient(
+                Collections.singletonList(mdcExtractor),
+                Collections.singletonList(traceLogInterceptor)
+        );
+        assertTrue(OkHttpHook.patchClient(directClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                "patchClient hooks direct OkHttpClient");
+        assertFalse(OkHttpHook.patchClient(directClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                "second patchClient on aligned client is no-op");
+        assertEq(2, directClient.getInterceptors().size(), "direct interceptors size");
+        assertEq(2, directClient.getNetworkInterceptors().size(), "direct networkInterceptors size");
+
+        FakeRequest initialReq = new FakeRequest(
+                "GET",
+                "https://qa-bff.vansound.com/api/messages/unread/stats",
+                new FakeHeaders(Collections.emptyList())
+        );
+        FakeRequest appReq = runAppInterceptors(directClient.getInterceptors(), initialReq);
+        List<String[]> appHeaders = OkHttpHook.extractHeaders(appReq.headers());
+        assertEq("", findHeaderValue(appHeaders, "traceId"), "pre-wire app headers contain empty traceId");
+        assertEq("", findHeaderValue(appHeaders, "rawTraceId"), "pre-wire app headers contain empty rawTraceId");
+        assertEq("APP-API", findHeaderValue(appHeaders, "businessTag"), "pre-wire app headers contain businessTag");
+
+        OkHttpHook.RequestSlot slot1 = new OkHttpHook.RequestSlot();
+        OkHttpHook.RequestSlot prev1 = OkHttpHook.pushWireRequestSlot(slot1);
+        FakeResponse completedResp;
+        try {
+            List<FakeInterceptor> netChain = new ArrayList<>();
+            netChain.add(bridgeInterceptor);
+            netChain.addAll(directClient.getNetworkInterceptors());
+            completedResp = new FakeChain(netChain, 0, appReq, wireReq -> {
+                FakeResponse netResp = new FakeResponse(wireReq, null, 200, "OK");
+                return new FakeResponse(appReq, netResp, 200, "OK");
+            }).proceed(appReq);
+        } finally {
+            OkHttpHook.popWireRequestSlot(prev1);
+        }
+        OkHttpHook.CapturedRequest completedWire = OkHttpHook.resolveCompletedRequest(
+                appReq, appReq.method(), appReq.url(), appHeaders, completedResp, slot1.wireRequest, null);
+        assertEq(OkHttpHook.HEADER_STAGE_WIRE, completedWire.headersStage, "completed stage must be Wire");
+        assertTrue(completedWire.headersUpdated, "completed headers must update over Pending");
+        assertEq("qa-bff.vansound.com", findHeaderValue(completedWire.headers, "Host"), "completed Host");
+        assertEq("e58992d624544ef68a1daedf0b539706",
+                findHeaderValue(completedWire.headers, "dev-trace-id"), "completed dev-trace-id");
+        assertEq(null, findHeaderValue(completedWire.headers, "traceId"), "completed must strip traceId");
+        assertEq(null, findHeaderValue(completedWire.headers, "rawTraceId"), "completed must strip rawTraceId");
+        assertEq(null, findHeaderValue(completedWire.headers, "businessTag"), "completed must strip businessTag");
+
+        // 2. Derived newBuilder() client: base rawClient hooked BEFORE app adds MdcExtractor & TraceLogInterceptor.
+        // Without tail repositioning, AuiNetworkObserverHandler sits BEFORE TraceLogInterceptor and captures stale traceId!
+        FakeOkHttpClient rawClient = new FakeOkHttpClient(Collections.emptyList(), Collections.emptyList());
+        assertTrue(OkHttpHook.patchClient(rawClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                "patchClient hooks base rawClient");
+        FakeOkHttpClient derivedClient = rawClient.derive(
+                Collections.singletonList(mdcExtractor),
+                Collections.singletonList(traceLogInterceptor)
+        );
+        // Reposition via patchClient AND verify ensureClientTailAligned on a second derived copy
+        FakeOkHttpClient derivedClient2 = rawClient.derive(
+                Collections.singletonList(mdcExtractor),
+                Collections.singletonList(traceLogInterceptor)
+        );
+        assertTrue(OkHttpHook.patchClient(derivedClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                "patchClient must reposition proxies to tail on derived client");
+        assertTrue(OkHttpHook.ensureClientTailAligned(derivedClient2, FakeInterceptor.class, cl),
+                "ensureClientTailAligned must reposition proxies to tail on first request");
+        assertFalse(OkHttpHook.ensureClientTailAligned(derivedClient2, FakeInterceptor.class, cl),
+                "ensureClientTailAligned becomes no-op once aligned");
+        assertEq(2, derivedClient.getInterceptors().size(), "derived interceptors preserved without duplicates");
+        assertEq(2, derivedClient.getNetworkInterceptors().size(), "derived networkInterceptors preserved without duplicates");
+        assertTrue(java.lang.reflect.Proxy.isProxyClass(derivedClient.getInterceptors().get(1).getClass()),
+                "AuiInterceptorHandler must be at tail of derived interceptors");
+        assertTrue(java.lang.reflect.Proxy.isProxyClass(derivedClient.getNetworkInterceptors().get(1).getClass()),
+                "AuiNetworkObserverHandler must be at tail of derived networkInterceptors");
+
+        // Post-connect failure (CallServerInterceptor throws SocketTimeoutException) on derivedClient:
+        // Must still capture post-TraceLogInterceptor wire headers (dev-trace-id, NO traceId/rawTraceId/businessTag).
+        OkHttpHook.RequestSlot slot2 = new OkHttpHook.RequestSlot();
+        OkHttpHook.RequestSlot prev2 = OkHttpHook.pushWireRequestSlot(slot2);
+        boolean sawPostConnectErr = false;
+        try {
+            List<FakeInterceptor> netChain = new ArrayList<>();
+            netChain.add(bridgeInterceptor);
+            netChain.addAll(derivedClient.getNetworkInterceptors());
+            new FakeChain(netChain, 0, appReq, wireReq -> {
+                throw new IOException("Read timed out");
+            }).proceed(appReq);
+        } catch (IOException expected) {
+            sawPostConnectErr = true;
+        } finally {
+            OkHttpHook.popWireRequestSlot(prev2);
+        }
+        assertTrue(sawPostConnectErr, "post-connect IOException thrown");
+        OkHttpHook.CapturedRequest failedPostConnect = OkHttpHook.resolveFailedRequest(
+                appReq.method(), appReq.url(), appHeaders, slot2.wireRequest);
+        assertEq(OkHttpHook.HEADER_STAGE_WIRE, failedPostConnect.headersStage,
+                "post-connect failure on derived client must report Wire stage");
+        assertTrue(failedPostConnect.headersUpdated, "post-connect failure must replace Pending headers");
+        assertEq("e58992d624544ef68a1daedf0b539706",
+                findHeaderValue(failedPostConnect.headers, "dev-trace-id"),
+                "post-connect failure on derived client must have dev-trace-id");
+        assertEq(null, findHeaderValue(failedPostConnect.headers, "traceId"),
+                "post-connect failure on derived client must not retain traceId");
+        assertEq(null, findHeaderValue(failedPostConnect.headers, "rawTraceId"),
+                "post-connect failure on derived client must not retain rawTraceId");
+        assertEq(null, findHeaderValue(failedPostConnect.headers, "businessTag"),
+                "post-connect failure on derived client must not retain businessTag");
+
+        // 3. Pre-connect failure (reproduces https://10.90.1.50:30402 SSLHandshakeException before networkInterceptors):
+        // networkInterceptors NEVER execute, so slot.wireRequest is null and stage MUST be Application (not Wire!).
+        FakeRequest preConnectReq = new FakeRequest(
+                "GET",
+                "https://10.90.1.50:30402/api/messages/unread/stats",
+                appReq.headers()
+        );
+        OkHttpHook.CapturedRequest failedPreConnect = OkHttpHook.resolveFailedRequest(
+                preConnectReq.method(), preConnectReq.url(), appHeaders, null);
+        assertEq(OkHttpHook.HEADER_STAGE_APPLICATION, failedPreConnect.headersStage,
+                "pre-connect failure must report Application stage, not Wire");
+        assertFalse(failedPreConnect.headersUpdated, "pre-connect failure has no updated wire headers");
+        assertEq("", findHeaderValue(failedPreConnect.headers, "traceId"), "pre-connect retains app headers honestly");
+
+        // 4. Cache-only completed response (networkResponse == null && observedWireReq == null) -> Application stage
+        FakeResponse cacheOnlyResp = new FakeResponse(appReq, null, 200, "OK");
+        OkHttpHook.CapturedRequest cacheOnly = OkHttpHook.resolveCompletedRequest(
+                appReq, appReq.method(), appReq.url(), appHeaders, cacheOnlyResp, null, null);
+        assertEq(OkHttpHook.HEADER_STAGE_APPLICATION, cacheOnly.headersStage,
+                "cache-only response without networkResponse must report Application stage");
+
+        // 5. Cross-ClassLoader duplicate injection guard (reproduces double DEX attach into same PID)
+        URL classesUrl = OkHttpHook.class.getProtectionDomain().getCodeSource().getLocation();
+        try (ChildFirstOkHttpHookLoader foreignCl = new ChildFirstOkHttpHookLoader(new URL[]{classesUrl}, cl)) {
+            Class<?> foreignHook = foreignCl.loadClass("dev.aui.agent.OkHttpHook");
+            assertTrue(foreignHook != OkHttpHook.class, "foreign OkHttpHook loaded in distinct ClassLoader");
+            Method foreignPatch = foreignHook.getDeclaredMethod(
+                    "patchClient", Object.class, Class.class, Class.class, ClassLoader.class);
+            foreignPatch.setAccessible(true);
+            FakeOkHttpClient dupClient = new FakeOkHttpClient(
+                    Collections.singletonList(mdcExtractor),
+                    Collections.singletonList(traceLogInterceptor)
+            );
+            assertTrue((Boolean) foreignPatch.invoke(null, dupClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                    "foreign OkHttpHook patches client first");
+            assertTrue(OkHttpHook.patchClient(dupClient, FakeOkHttpClient.class, FakeInterceptor.class, cl),
+                    "current OkHttpHook replaces foreign ClassLoader proxy");
+            assertEq(2, dupClient.getInterceptors().size(),
+                    "cross-ClassLoader re-attach must not duplicate AuiInterceptorHandler");
+            assertEq(2, dupClient.getNetworkInterceptors().size(),
+                    "cross-ClassLoader re-attach must not duplicate AuiNetworkObserverHandler");
+        }
+
+        return Arrays.asList(completedWire, failedPostConnect, failedPreConnect);
+    }
+
+    private static void writeNetworkContractFixture(
+            Path outPath,
+            List<OkHttpHook.CapturedRequest> samples
+    ) throws Exception {
+        WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(1024);
+        FastJsonWriter w = new FastJsonWriter(baos);
+        w.beginObject()
+                .key("msg").value("NetworkHistory")
+                .key("capturing").value(true)
+                .key("records").beginArray();
+        String[] states = new String[]{"Completed", "Failed", "Failed"};
+        Integer[] codes = new Integer[]{200, null, null};
+        String[] errors = new String[]{null, "Read timed out", "SSLHandshakeException: Trust anchor not found"};
+        for (int i = 0; i < samples.size(); i++) {
+            OkHttpHook.CapturedRequest cap = samples.get(i);
+            w.beginObject()
+                    .key("request_id").value(i + 1L)
+                    .key("started_at_ms").value(1700000000000L + i)
+                    .key("tz_offset_ms").value(28800000)
+                    .key("duration_ms").value(45L)
+                    .key("state").value(states[i])
+                    .key("stack").value("OkHttp")
+                    .key("method").value(cap.method)
+                    .key("url").value(cap.url)
+                    .key("request_headers").beginArray();
+            for (String[] kv : cap.headers) {
+                w.beginObject().key("name").value(kv[0]).key("value").value(kv[1]).endObject();
+            }
+            w.endArray()
+                    .key("request_headers_stage").value(cap.headersStage);
+            if (codes[i] != null) {
+                w.key("status_code").value(codes[i]);
+            }
+            if (errors[i] != null) {
+                w.key("error").value(errors[i]);
+            }
+            w.key("response_headers").beginArray().endArray()
+                    .endObject();
+        }
+        w.endArray().endObject();
+        if (outPath.getParent() != null) {
+            Files.createDirectories(outPath.getParent());
+        }
+        Files.write(outPath, Arrays.copyOf(baos.buffer(), baos.length()));
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testNetworkCapturePureHelpers();
         testComposeInspectorHelpers();
+        List<OkHttpHook.CapturedRequest> netSamples = testOkHttpHookPipelineOrderingAndStages();
         if (args.length > 0 && !args[0].isEmpty()) {
             writeSnapshotContractFixture(Path.of(args[0]));
+        }
+        if (args.length > 1 && !args[1].isEmpty()) {
+            writeNetworkContractFixture(Path.of(args[1]), netSamples);
         }
         System.out.println("AgentPureSelfTest passed (" + checks + " assertions)");
     }
