@@ -1,12 +1,17 @@
 use crate::state::InspectorApp;
 use crate::state::properties::is_pixel_dimension_key;
-use crate::views::theme::{GlassBtnKind, glass_segment_track, glass_subcard};
+use crate::views::glass_chrome::{glass_empty_state, glass_icon_btn, glass_segment_item};
+use crate::views::theme::{
+    GlassBtnKind, GlassRadius, GlassType, glass_segment_track, glass_subcard,
+};
 use crate::views::{action_btn, panel_frame, spacing_grid};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
+use gpui_component::Sizable as _;
 use gpui_component::input::Input;
+use gpui_component::scroll::ScrollableElement as _;
 use inspector_protocol::{PropertyGroup, PropertyItem, PropertyValue};
 use inspector_source::is_framework_class;
 
@@ -17,13 +22,11 @@ pub fn render(
 ) -> impl IntoElement {
     let p = app.palette();
     let Some(node) = app.selected_node() else {
-        return panel_frame(p).size_full().child(
-            div()
-                .p_3()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child("在左侧手机画面或控件树中选择任意控件，查看并热改其属性。"),
-        );
+        return panel_frame(p).size_full().child(glass_empty_state(
+            p,
+            "未选择控件",
+            "在左侧手机画面或控件树中选择任意控件，查看并热改其属性。",
+        ));
     };
 
     let density = app
@@ -437,6 +440,7 @@ pub fn render(
                 .text_xs()
                 .child(
                     div()
+                        .text_size(px(GlassType::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child(if read_only_snap {
@@ -451,26 +455,17 @@ pub fn render(
                         .items_center()
                         .gap_1p5()
                         .children((diff_count > 0).then(|| {
-                            div()
-                                .id("btn-toggle-diff")
-                                .role(Role::Button)
-                                .accessibility_id("btn-toggle-diff")
-                                .aria_label(format!("Diff ({diff_count})"))
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(p.amber_soft_bg)
-                                .border_1()
-                                .border_color(p.amber_soft_border)
-                                .text_color(p.amber_text)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .hover(move |s| s.bg(p.amber_soft_border))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            action_btn(
+                                p,
+                                "btn-toggle-diff",
+                                format!("Diff ({diff_count})"),
+                                GlassBtnKind::TintAmber,
+                                true,
+                                cx.listener(|this, _, _, cx| {
                                     this.show_diff_drawer = !this.show_diff_drawer;
                                     cx.notify();
-                                }))
-                                .child(format!("Diff ({diff_count})"))
+                                }),
+                            )
                         }))
                         .child(
                             div()
@@ -482,38 +477,81 @@ pub fn render(
                                 } else {
                                     "当前单位 px"
                                 })
-                                .px_2p5()
-                                .py_0p5()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .p_0p5()
                                 .rounded_full()
                                 .bg(p.segment_track_bg)
                                 .border_1()
                                 .border_color(p.border_hairline)
-                                .hover(move |s| s.border_color(p.border_accent))
+                                .hover(move |s| s.border_color(p.border_strong))
+                                .active(|s| s.opacity(0.84))
                                 .cursor_pointer()
-                                .text_color(p.accent_text)
-                                .font_weight(FontWeight::MEDIUM)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_dp_unit(window, cx);
                                 }))
-                                .child(if app.use_dp_unit {
-                                    "dp | px"
-                                } else {
-                                    "px | dp"
-                                }),
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(if app.use_dp_unit {
+                                            p.segment_active_bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(GlassType::CAPTION))
+                                        .font_weight(if app.use_dp_unit {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if app.use_dp_unit {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .child("dp"),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(if !app.use_dp_unit {
+                                            p.segment_active_bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_size(px(GlassType::CAPTION))
+                                        .font_weight(if !app.use_dp_unit {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if !app.use_dp_unit {
+                                            p.text_primary
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .child("px"),
+                                ),
                         ),
                 ),
         )
         .child(identity_card)
         .child(
             div()
-                .id("props-scroll")
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
+                .pr_2p5()
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .children(group_blocks),
+                .children(group_blocks)
+                .overflow_y_scrollbar()
+                .id("props-scroll"),
         )
 }
 
@@ -569,10 +607,11 @@ fn render_property_row(
     };
 
     let label_el = div()
+        .flex_1()
         .min_w_0()
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .children(is_prop_dirty.then(|| {
             div()
                 .w(px(6.0))
@@ -598,16 +637,8 @@ fn render_property_row(
         .children(dp_hint.map(|dp| div().flex_shrink_0().text_color(p.text_tertiary).child(dp)));
 
     if !item.editable {
-        let display_val = if is_pixel_dimension_key(&item.key) {
-            crate::state::properties::format_editor_value(
-                &item.key,
-                &item.value,
-                density,
-                app.use_dp_unit,
-            )
-        } else {
-            item.value.display_text()
-        };
+        let display_val =
+            format_readonly_property_value(&item.key, &item.value, density, app.use_dp_unit);
         return div()
             .flex()
             .flex_col()
@@ -674,44 +705,22 @@ fn render_property_row(
                     let active = cur.eq_ignore_ascii_case(val);
                     let val_owned = val.to_string();
                     let k = key_owned.clone();
-                    div()
-                        .id(SharedString::from(format!("lp-opt-{key_owned}-{val}")))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(if active {
-                            p.accent_soft_bg
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            p.accent_soft_border
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(move |s| s.text_color(p.text_primary))
-                        .cursor_pointer()
-                        .text_color(if active {
-                            p.accent_text
-                        } else {
-                            p.text_secondary
-                        })
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_property_edit(
-                                node_id,
-                                k.clone(),
-                                PropertyValue::String(val_owned.clone()),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(text)
+                    glass_segment_item(
+                        p,
+                        SharedString::from(format!("lp-opt-{key_owned}-{val}")),
+                        text,
+                        val,
+                        active,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_property_edit(
+                            node_id,
+                            k.clone(),
+                            PropertyValue::String(val_owned.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
                 })),
             );
     }
@@ -735,44 +744,22 @@ fn render_property_row(
                 glass_segment_track(p).children(options.into_iter().map(|(val, text)| {
                     let active = cur.eq_ignore_ascii_case(val);
                     let val_owned = val.to_string();
-                    div()
-                        .id(SharedString::from(format!("vis-opt-{val}")))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(if active {
-                            p.green_soft_bg
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if active {
-                            p.green_soft_border
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(move |s| s.text_color(p.text_primary))
-                        .cursor_pointer()
-                        .text_color(if active {
-                            p.green_text
-                        } else {
-                            p.text_secondary
-                        })
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_property_edit(
-                                node_id,
-                                "visibility".into(),
-                                PropertyValue::String(val_owned.clone()),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(text)
+                    glass_segment_item(
+                        p,
+                        SharedString::from(format!("vis-opt-{val}")),
+                        text,
+                        val,
+                        active,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_property_edit(
+                            node_id,
+                            "visibility".into(),
+                            PropertyValue::String(val_owned.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
                 })),
             );
     }
@@ -852,12 +839,12 @@ fn render_property_row(
         Some(entry) => {
             let cur_text = entry.input.read(cx).value().trim().to_string();
             let dirty = cur_text != entry.snapshot_text.trim();
-            let input_w = if is_numeric { px(110.0) } else { px(142.0) };
-            let mut wrap = div().w(input_w).rounded(px(9.0));
+            let input_w = if is_numeric { px(56.0) } else { px(112.0) };
+            let mut wrap = div().w(input_w).rounded(px(GlassRadius::MD));
             if is_invalid {
                 wrap = wrap.border_1().border_color(p.red);
             }
-            (dirty, Some(wrap.child(Input::new(&entry.input))))
+            (dirty, Some(wrap.child(Input::new(&entry.input).small())))
         }
         None => (false, None),
     };
@@ -872,7 +859,7 @@ fn render_property_row(
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1()
                 .text_xs()
                 .child(label_el)
                 .child(
@@ -883,106 +870,55 @@ fn render_property_row(
                         .gap_1()
                         .children(color_preview)
                         .children(is_numeric.then(|| {
-                            let dec_id = SharedString::from(format!("dec-{key}"));
-                            div()
-                                .id(dec_id.clone())
-                                .role(Role::Button)
-                                .accessibility_id(dec_id)
-                                .aria_label(format!("减少 {key}"))
-                                .w(px(22.0))
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(p.pill_bg())
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| {
-                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(p.text_primary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("dec-{key}")),
+                                "−",
+                                format!("减少 {key}"),
+                                GlassBtnKind::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_dec, -step, window, cx);
-                                }))
-                                .child("−")
+                                },
+                            ))
                         }))
                         .children(editor_widget)
                         .children(is_numeric.then(|| {
-                            let inc_id = SharedString::from(format!("inc-{key}"));
-                            div()
-                                .id(inc_id.clone())
-                                .role(Role::Button)
-                                .accessibility_id(inc_id)
-                                .aria_label(format!("增加 {key}"))
-                                .w(px(22.0))
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(p.pill_bg())
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| {
-                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(p.text_primary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("inc-{key}")),
+                                "+",
+                                format!("增加 {key}"),
+                                GlassBtnKind::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_inc, step, window, cx);
-                                }))
-                                .child("+")
+                                },
+                            ))
                         }))
-                        .child({
-                            let apply_id = SharedString::from(format!("apply-{key}"));
-                            div()
-                                .id(apply_id.clone())
-                                .role(Role::Button)
-                                .accessibility_id(apply_id)
-                                .aria_label(format!("应用 {key}"))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(if is_dirty {
-                                    gpui::Background::from(p.green_soft_bg)
+                        .child(
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("apply-{key}")),
+                                if is_dirty { "应用" } else { "↵" },
+                                format!("应用 {key}"),
+                                if is_dirty {
+                                    GlassBtnKind::TintGreen
                                 } else {
-                                    p.pill_bg()
-                                })
-                                .border_1()
-                                .border_color(if is_dirty {
-                                    p.green_soft_border
-                                } else {
-                                    p.border_hairline
-                                })
-                                .hover(move |s| {
-                                    s.bg(if is_dirty {
-                                        gpui::Background::from(p.green_soft_border)
-                                    } else {
-                                        p.pill_hover_bg()
-                                    })
-                                    .border_color(p.border_accent)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(if is_dirty {
-                                    p.green_text
-                                } else {
-                                    p.text_tertiary
-                                })
-                                .font_weight(if is_dirty {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    GlassBtnKind::Secondary
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.commit_property_editor(&key_apply, window, cx);
-                                }))
-                                .child(if is_dirty { "应用" } else { "↵" })
-                        }),
+                                },
+                            )),
+                        ),
                 ),
         )
         .children(is_color_prop.then(|| {
@@ -1004,6 +940,22 @@ fn render_property_row(
         }))
 }
 
+fn format_readonly_property_value(
+    key: &str,
+    value: &PropertyValue,
+    density: f32,
+    use_dp_unit: bool,
+) -> String {
+    if is_pixel_dimension_key(key) {
+        return crate::state::properties::format_editor_value(key, value, density, use_dp_unit);
+    }
+    let raw = value.display_text();
+    if key == "layout_gravity" && (raw.eq_ignore_ascii_case("0xffffffff") || raw.trim() == "-1") {
+        return "NONE (-1)".to_string();
+    }
+    raw
+}
+
 fn parse_rgba_u32(hex: &str) -> Option<u32> {
     let s = hex.trim().trim_start_matches('#');
     let ok = s.is_ascii() && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -1017,6 +969,46 @@ fn parse_rgba_u32(hex: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_gravity_unspecified_maps_to_none_minus_one() {
+        assert_eq!(
+            format_readonly_property_value(
+                "layout_gravity",
+                &PropertyValue::String("0xffffffff".into()),
+                3.0,
+                true,
+            ),
+            "NONE (-1)"
+        );
+        assert_eq!(
+            format_readonly_property_value(
+                "layout_gravity",
+                &PropertyValue::String("0xFFFFFFFF".into()),
+                3.0,
+                true,
+            ),
+            "NONE (-1)"
+        );
+        assert_eq!(
+            format_readonly_property_value(
+                "layout_gravity",
+                &PropertyValue::String("-1".into()),
+                3.0,
+                true,
+            ),
+            "NONE (-1)"
+        );
+        assert_eq!(
+            format_readonly_property_value(
+                "layout_gravity",
+                &PropertyValue::String("start|top".into()),
+                3.0,
+                true,
+            ),
+            "start|top"
+        );
+    }
 
     #[test]
     fn parse_rgba_u32_handles_valid_hex_and_rejects_non_ascii_without_panic() {

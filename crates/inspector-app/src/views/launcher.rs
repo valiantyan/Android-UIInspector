@@ -1,12 +1,14 @@
 use crate::state::{BusyOp, InspectorApp};
 use crate::views::action_btn;
 use crate::views::theme::{
-    GlassBtnKind, glass_hero_card, glass_subcard, theme_toggle_pill, unified_titlebar,
+    GlassBtnKind, GlassRadius, GlassType, glass_hero_card, glass_subcard, theme_toggle_pill,
+    unified_titlebar,
 };
 use gpui::{
     ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 
 pub fn render(
     app: &InspectorApp,
@@ -228,13 +230,23 @@ pub fn render(
                                 .child(release_toggle_label)
                         })
                         .child({
-                            let proc_count_text = format!("{} 个可调试应用", app.processes.len());
+                            let debug_count =
+                                app.processes.iter().filter(|proc_info| proc_info.debuggable).count();
+                            let release_shown = app.processes.len().saturating_sub(debug_count);
+                            let proc_count_text = if app.show_release_apps && release_shown > 0 {
+                                format!(
+                                    "{} 个应用（{debug_count} 可调试 · {release_shown} 只读）",
+                                    app.processes.len()
+                                )
+                            } else {
+                                format!("{} 个可调试应用", app.processes.len())
+                            };
                             div()
                                 .id("launcher-proc-count")
                                 .role(Role::Label)
                                 .accessibility_id("launcher-proc-count")
                                 .aria_label(proc_count_text.clone())
-                                .text_xs()
+                                .text_size(px(GlassType::CAPTION))
                                 .text_color(p.text_tertiary)
                                 .child(proc_count_text)
                         }),
@@ -290,20 +302,24 @@ pub fn render(
             } else {
                 div()
                     .max_h(px(220.0))
-                    .id("launcher-app-list")
-                    .overflow_y_scroll()
+                    .pr_2p5()
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .children(app.processes.iter().enumerate().map(|(idx, proc_info)| {
                         let active = app.selected_process_idx == Some(idx);
+                        let is_release = !proc_info.debuggable;
                         let pid_text = if proc_info.user_id > 0 {
                             format!("PID {} · u{}", proc_info.pid, proc_info.user_id)
                         } else {
                             format!("PID {}", proc_info.pid)
                         };
                         let proc_id = SharedString::from(format!("launcher-proc-{idx}"));
-                        let proc_aria = format!("{} ({pid_text})", proc_info.package_name);
+                        let proc_aria = if is_release {
+                            format!("{} ({pid_text}) · 只读", proc_info.package_name)
+                        } else {
+                            format!("{} ({pid_text})", proc_info.package_name)
+                        };
                         div()
                             .id(proc_id.clone())
                             .role(Role::Button)
@@ -312,7 +328,7 @@ pub fn render(
                             .aria_selected(active)
                             .px_3p5()
                             .py_2()
-                            .rounded(px(12.0))
+                            .rounded(px(GlassRadius::LG))
                             .bg(if active {
                                 p.row_selected_bg
                             } else {
@@ -332,6 +348,7 @@ pub fn render(
                                 })
                                 .border_color(p.border_accent)
                             })
+                            .active(|s| s.opacity(0.86))
                             .cursor_pointer()
                             .flex()
                             .items_center()
@@ -353,7 +370,7 @@ pub fn render(
                                         div()
                                             .text_xs()
                                             .text_color(if active {
-                                                p.green
+                                                if is_release { p.amber } else { p.green }
                                             } else {
                                                 p.text_tertiary
                                             })
@@ -362,7 +379,7 @@ pub fn render(
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_sm()
+                                            .text_size(px(GlassType::TITLE))
                                             .font_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -375,15 +392,42 @@ pub fn render(
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(p.segment_track_bg)
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .child(pid_text),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .children(is_release.then(|| {
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "launcher-proc-readonly-{idx}"
+                                            )))
+                                            .accessibility_id(SharedString::from(format!(
+                                                "launcher-proc-readonly-{idx}"
+                                            )))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(p.amber_soft_bg)
+                                            .border_1()
+                                            .border_color(p.amber_soft_border)
+                                            .text_size(px(GlassType::CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.amber_text)
+                                            .child("只读")
+                                    }))
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(p.segment_track_bg)
+                                            .text_size(px(GlassType::CAPTION))
+                                            .text_color(p.text_secondary)
+                                            .child(pid_text),
+                                    ),
                             )
                     }))
+                    .overflow_y_scrollbar()
+                    .id("launcher-app-list")
                     .into_any_element()
             }
         });
@@ -394,7 +438,7 @@ pub fn render(
         .as_ref()
         .map(|path| {
             if root_missing {
-                format!("⚠ 目录不存在：{}", path.display())
+                format!("目录不存在：{}", path.display())
             } else {
                 path.display().to_string()
             }
@@ -570,12 +614,16 @@ pub fn render(
         .text_color(if can_start {
             p.text_on_accent
         } else {
-            p.text_tertiary
+            p.text_disabled
         });
 
     let start_btn = if can_start {
         start_btn_base
-            .hover(move |s| s.bg(p.accent_hover_bg()))
+            .hover(move |s| {
+                s.bg(p.accent_hover_bg())
+                    .border_color(p.accent_hover_border)
+            })
+            .active(|s| s.opacity(0.84))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, window, cx| {
                 this.start_debugging(window, cx);
@@ -623,11 +671,9 @@ pub fn render(
         .child(unified_titlebar(p, "Android UI Inspector", titlebar_right))
         .child(
             div()
-                .id("launcher-scroll")
                 .flex_1()
                 .min_h(px(0.0))
                 .size_full()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -644,12 +690,12 @@ pub fn render(
                                 .border_color(p.divider)
                                 .child(
                                     div()
-                                        .text_xl()
+                                        .text_size(px(GlassType::HERO))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
                                         .child("Android UI Inspector"),
                                 )
-                                .child(div().text_xs().text_color(p.text_secondary).child(
+                                .child(div().text_size(px(GlassType::BODY)).text_color(p.text_secondary).child(
                                     "零配置 Android 8+ 页面层级检查、内存属性热重载与源码直跳",
                                 )),
                         )
@@ -657,6 +703,8 @@ pub fn render(
                         .child(app_section)
                         .child(source_section)
                         .child(start_btn),
-                ),
+                )
+                .overflow_y_scrollbar()
+                .id("launcher-scroll"),
         )
 }

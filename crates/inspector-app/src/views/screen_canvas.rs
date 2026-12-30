@@ -1,11 +1,12 @@
 use crate::state::{CanvasHoverState, InspectorApp};
-use crate::views::theme::{glass_chip, glass_segment_track};
+use crate::views::glass_chrome::{glass_empty_state, glass_segment_item};
+use crate::views::theme::{GlassRadius, GlassType, MONO_FONT, glass_chip, glass_segment_track};
 use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Anchor, BorderStyle, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, Role,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, outline, point, px,
-    rgb, rgba, size,
+    Anchor, BorderStyle, Bounds, BoxShadow, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render,
+    Role, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, outline,
+    point, px, size,
 };
 use inspector_protocol::Rect;
 use std::cell::Cell;
@@ -68,11 +69,27 @@ impl Render for CanvasHoverOverlay {
             _ => Vec::new(),
         };
 
+        let co = app_ref.palette().canvas_overlay;
         let screen_w = g.screen_w;
         let screen_h = g.screen_h;
         let disp_w = g.disp_w;
         let disp_h = g.disp_h;
         let scale = g.scale;
+
+        let hover_halo = vec![BoxShadow {
+            color: co.hover_halo.into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        }];
+        let ruler_halo = vec![BoxShadow {
+            color: co.ruler_halo.into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        }];
 
         div()
             .absolute()
@@ -94,10 +111,12 @@ impl Render for CanvasHoverOverlay {
                     .top(px(label_y))
                     .px_1()
                     .py_0p5()
-                    .rounded_sm()
-                    .bg(rgba(0x0284c7dd))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
+                    .rounded(px(GlassRadius::SM))
+                    .bg(co.hover_badge_bg)
+                    .border_1()
+                    .border_color(co.hover_halo)
+                    .text_color(co.hover_badge_fg)
+                    .text_size(px(GlassType::CAPTION))
                     .whitespace_nowrap();
                 badge = if align_right {
                     badge.right_0()
@@ -112,7 +131,8 @@ impl Render for CanvasHoverOverlay {
                         .w(px(w.max(2.0)))
                         .h(px(h.max(2.0)))
                         .border_1()
-                        .border_color(rgb(0x38bdf8))
+                        .border_color(co.hover_stroke)
+                        .shadow(hover_halo)
                         .child(badge.child(name)),
                 )
             }))
@@ -135,7 +155,8 @@ impl Render for CanvasHoverOverlay {
                     .top(px(ly))
                     .w(px(if is_horiz { len } else { 1.5 }))
                     .h(px(if is_horiz { 1.5 } else { len }))
-                    .bg(rgb(0xf43f5e))
+                    .bg(co.ruler_line)
+                    .shadow(ruler_halo.clone())
                     .child(
                         div()
                             .absolute()
@@ -150,10 +171,12 @@ impl Render for CanvasHoverOverlay {
                                 (len * 0.5 - 8.0).max(0.0)
                             }))
                             .px_1()
-                            .rounded_sm()
-                            .bg(rgb(0xe11d48))
-                            .text_color(rgb(0xffffff))
-                            .text_xs()
+                            .rounded(px(GlassRadius::SM))
+                            .bg(co.ruler_badge_bg)
+                            .border_1()
+                            .border_color(co.ruler_halo)
+                            .text_color(co.ruler_badge_fg)
+                            .text_size(px(GlassType::CAPTION))
                             .whitespace_nowrap()
                             .child(guide.label),
                     )
@@ -195,12 +218,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .selected_node()
         .map(|n| (n.bounds, n.simple_name.clone()));
 
+    let co = p.canvas_overlay;
     let bounds_overlay = app.show_all_bounds.then(|| {
         let rects = app.cached_visible_rects.clone();
+        let border = co.all_bounds_stroke;
         canvas(
             |_bounds, _window, _cx| {},
             move |stage_bounds, _, window, _cx| {
-                let border = rgba(0x38bdf855);
                 for &r in rects.iter() {
                     if let Some((x, y, w, h)) = clip_rect_to_stage(r, screen_w, screen_h, scale) {
                         let quad_bounds = Bounds {
@@ -528,10 +552,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .top(px(label_top))
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
-                .bg(rgb(0x16a34a))
-                .text_color(rgb(0xffffff))
-                .text_xs()
+                .rounded(px(GlassRadius::SM))
+                .bg(co.selected_badge_bg)
+                .border_1()
+                .border_color(co.selected_halo)
+                .text_color(co.selected_badge_fg)
+                .text_size(px(GlassType::CAPTION))
                 .whitespace_nowrap();
             label_el = if align_right {
                 label_el.right(px(2.0))
@@ -546,12 +572,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .w(px(w.max(2.0)))
                 .h(px(h.max(2.0)))
                 .border_2()
-                .border_color(rgb(0x22c55e));
+                .border_color(co.selected_stroke)
+                .shadow(vec![BoxShadow {
+                    color: co.selected_halo.into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(1.0),
+                    inset: false,
+                }]);
 
             let box_el = if coverage > 0.8 {
                 box_el
             } else {
-                box_el.bg(rgba(0x22c55e24))
+                box_el.bg(co.selected_fill)
             };
 
             let badge_size_text = if app.use_dp_unit {
@@ -608,7 +641,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .border_color(p.divider)
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(GlassType::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child("实时画面"),
@@ -626,36 +659,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .bg(p.amber_soft_bg)
                                 .border_1()
                                 .border_color(p.amber_soft_border)
-                                .font_family("Menlo")
-                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_size(px(GlassType::CAPTION))
                                 .text_color(p.amber_text)
                                 .child(hex_txt)
                         }))
                         .child(
-                            div()
-                                .id("btn-color-picker")
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(if app.color_picker_active {
-                                    p.amber_soft_bg
-                                } else {
-                                    p.subcard_bg
-                                })
-                                .border_1()
-                                .border_color(if app.color_picker_active {
-                                    p.amber_soft_border
-                                } else {
-                                    p.border_hairline
-                                })
-                                .text_color(if app.color_picker_active {
-                                    p.amber_text
-                                } else {
-                                    p.text_secondary
-                                })
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .cursor_pointer()
-                                .text_xs()
+                            glass_chip(p, "btn-color-picker", "取色", app.color_picker_active)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.color_picker_active = !this.color_picker_active;
                                     if !this.color_picker_active {
@@ -665,77 +675,40 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                         });
                                     }
                                     cx.notify();
-                                }))
-                                .child("取色"),
+                                })),
                         )
                         .child(
                             glass_segment_track(p)
                                 .child(
-                                    div()
-                                        .id("btn-zoom-out")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_color(p.text_secondary)
-                                        .hover(move |s| {
-                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
+                                    glass_segment_item(p, "btn-zoom-out", "−", "缩小", false)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let cur = this.canvas_zoom.unwrap_or(fit_scale);
                                             this.canvas_zoom = Some((cur * 0.8).max(0.2));
                                             cx.notify();
-                                        }))
-                                        .child("−"),
+                                        })),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-zoom-fit")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(if app.canvas_zoom.is_none() {
-                                            p.segment_active_bg
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if app.canvas_zoom.is_none() {
-                                            p.text_primary
-                                        } else {
-                                            p.text_secondary
-                                        })
-                                        .font_weight(if app.canvas_zoom.is_none() {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    glass_segment_item(
+                                        p,
+                                        "btn-zoom-fit",
+                                        "适应",
+                                        "适应窗口",
+                                        app.canvas_zoom.is_none(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.canvas_zoom = None;
                                             cx.notify();
-                                        }))
-                                        .child("适应"),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-zoom-in")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_color(p.text_secondary)
-                                        .hover(move |s| {
-                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
+                                    glass_segment_item(p, "btn-zoom-in", "+", "放大", false)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let cur = this.canvas_zoom.unwrap_or(fit_scale);
                                             this.canvas_zoom = Some((cur * 1.25).min(2.5));
                                             cx.notify();
-                                        }))
-                                        .child("+"),
+                                        })),
                                 ),
                         )
                         .child(
@@ -768,12 +741,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .child(if app.snapshot.is_some() {
                     framed_stage.into_any_element()
                 } else {
-                    div()
-                        .p_4()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child("等待连接设备并同步手机画面...")
-                        .into_any_element()
+                    glass_empty_state(
+                        p,
+                        "等待手机画面",
+                        "连接设备并同步后将显示实时截屏与控件框。",
+                    )
+                    .into_any_element()
                 }),
         )
 }

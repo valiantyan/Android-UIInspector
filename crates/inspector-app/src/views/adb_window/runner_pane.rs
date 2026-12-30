@@ -1,5 +1,8 @@
 use super::{AdbWindowView, AppContextSnapshot, BottomTab};
-use crate::views::theme::{GlassBtnKind, GlassPalette};
+use crate::views::glass_chrome::glass_empty_state;
+use crate::views::theme::{
+    GlassBtnKind, GlassPalette, GlassRadius, GlassType, MONO_FONT, glass_chip,
+};
 use crate::views::{action_btn, panel_frame};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
@@ -26,9 +29,10 @@ impl AdbWindowView {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_1p5()
             .child(self.render_raw_cli_card(snap, cx))
             .child(self.render_form_card(snap, cx))
             .child(self.render_console_card(snap, cx))
@@ -47,68 +51,51 @@ impl AdbWindowView {
         panel_frame(p)
             .h_auto()
             .flex_shrink_0()
-            .p_3()
+            .p_2()
             .flex()
-            .flex_col()
-            .gap_2()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child("原始 ADB 命令栏（支持任意 adb 子命令、参数与引号）"),
-                    )
-                    .child(action_btn(
-                        p,
-                        "btn-adb-fav-raw",
-                        "★ 收藏",
-                        GlassBtnKind::Secondary,
-                        has_raw,
-                        cx.listener(|this, _, _, cx| this.save_raw_as_favorite(cx)),
-                    )),
+                    .max_w(px(164.0))
+                    .truncate()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(GlassRadius::MD))
+                    .bg(p.subcard_bg)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .text_size(px(GlassType::BODY))
+                    .font_family(MONO_FONT)
+                    .text_color(p.text_secondary)
+                    .flex_shrink_0()
+                    .child(prefix),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(8.0))
-                            .bg(p.subcard_bg)
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(p.text_secondary)
-                            .flex_shrink_0()
-                            .child(prefix),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&self.raw_input).small().cleanable(true)),
-                    )
-                    .child(action_btn(
-                        p,
-                        "btn-adb-run-raw",
-                        "执行原始命令",
-                        GlassBtnKind::Primary,
-                        has_raw,
-                        cx.listener(|this, _, window, cx| {
-                            this.request_run_raw(None, true, None, window, cx);
-                        }),
-                    )),
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Input::new(&self.raw_input).small().cleanable(true)),
             )
+            .child(action_btn(
+                p,
+                "btn-adb-fav-raw",
+                "★ 收藏",
+                GlassBtnKind::Secondary,
+                has_raw,
+                cx.listener(|this, _, _, cx| this.save_raw_as_favorite(cx)),
+            ))
+            .child(action_btn(
+                p,
+                "btn-adb-run-raw",
+                "执行原始命令",
+                GlassBtnKind::Primary,
+                has_raw,
+                cx.listener(|this, _, window, cx| {
+                    this.request_run_raw(None, true, None, window, cx);
+                }),
+            ))
             .into_any_element()
     }
 
@@ -158,31 +145,18 @@ impl AdbWindowView {
                         .is_some_and(|v| v == "true" || v == "1");
                     let key = param.key.to_string();
                     flags_row.push(
-                        div()
-                            .id(SharedString::from(format!(
-                                "adb-flag-{}-{}",
-                                spec.id, param.key
-                            )))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(if on { p.accent_soft_bg } else { p.subcard_bg })
-                            .border_1()
-                            .border_color(if on {
-                                p.accent_soft_border
-                            } else {
-                                p.border_hairline
-                            })
-                            .text_xs()
-                            .text_color(if on { p.accent_text } else { p.text_secondary })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = if on { "" } else { "true" };
-                                this.param_values.insert(key.clone(), next.to_string());
-                                this.pending_danger = None;
-                                cx.notify();
-                            }))
-                            .child(format!("{} {}", if on { "☑" } else { "☐" }, param.label)),
+                        glass_chip(
+                            p,
+                            SharedString::from(format!("adb-flag-{}-{}", spec.id, param.key)),
+                            format!("{} {}", if on { "☑" } else { "☐" }, param.label),
+                            on,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = if on { "" } else { "true" };
+                            this.param_values.insert(key.clone(), next.to_string());
+                            this.pending_danger = None;
+                            cx.notify();
+                        })),
                     );
                 }
                 ParamKind::Choice { options, .. } => {
@@ -207,38 +181,22 @@ impl AdbWindowView {
                             .children(options.iter().enumerate().map(|(i, &opt)| {
                                 let active = current == opt;
                                 let key = key_base.clone();
-                                div()
-                                    .id(SharedString::from(format!(
+                                glass_chip(
+                                    p,
+                                    SharedString::from(format!(
                                         "adb-choice-{}-{}-{i}",
                                         spec.id, param.key
-                                    )))
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(if active {
-                                        p.accent_soft_bg
-                                    } else {
-                                        p.subcard_bg
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        p.accent_soft_border
-                                    } else {
-                                        p.border_hairline
-                                    })
-                                    .text_xs()
-                                    .text_color(if active {
-                                        p.accent_text
-                                    } else {
-                                        p.text_primary
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    )),
+                                    opt,
+                                    active,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.param_values.insert(key.clone(), opt.to_string());
                                         this.pending_danger = None;
                                         cx.notify();
-                                    }))
-                                    .child(opt)
+                                    },
+                                ))
                             }))
                             .into_any_element(),
                     );
@@ -305,76 +263,83 @@ impl AdbWindowView {
         panel_frame(p)
             .h_auto()
             .flex_shrink_0()
-            .p_3()
+            .overflow_hidden()
+            .p_2()
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_1p5()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_start()
+                    .items_center()
                     .justify_between()
                     .gap_2()
-                    .pb_2()
+                    .pb_1p5()
                     .border_b_1()
                     .border_color(p.divider)
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_0p5()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
-                                    .flex_wrap()
                                     .items_center()
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(GlassType::TITLE))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text_primary)
                                             .child(spec.title),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(p.subcard_bg)
                                             .border_1()
                                             .border_color(p.border_hairline)
-                                            .text_xs()
+                                            .text_size(px(GlassType::CAPTION))
                                             .text_color(p.text_secondary)
                                             .child(scope_badge),
                                     )
                                     .children(danger_pill.map(|(txt, bg, bd, fg)| {
                                         div()
+                                            .flex_shrink_0()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(bg)
                                             .border_1()
                                             .border_color(bd)
-                                            .text_xs()
+                                            .text_size(px(GlassType::CAPTION))
                                             .text_color(fg)
                                             .child(txt)
                                     })),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .truncate()
+                                    .text_size(px(GlassType::CAPTION))
                                     .text_color(p.text_secondary)
                                     .child(spec.summary),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .child(action_btn(
                                 p,
                                 "btn-adb-sync-raw",
@@ -401,19 +366,29 @@ impl AdbWindowView {
                             )),
                     ),
             )
-            .children(
-                (!flags_row.is_empty())
-                    .then(|| div().flex().flex_wrap().gap_1p5().children(flags_row)),
-            )
-            .children(
-                (!field_rows.is_empty())
-                    .then(|| div().flex().flex_col().gap_2().children(field_rows)),
-            )
+            .children((!flags_row.is_empty() || !field_rows.is_empty()).then(|| {
+                div()
+                    .max_h(px(80.0))
+                    .pr_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(
+                        (!flags_row.is_empty())
+                            .then(|| div().flex().flex_wrap().gap_1().children(flags_row)),
+                    )
+                    .children(
+                        (!field_rows.is_empty())
+                            .then(|| div().flex().flex_col().gap_1p5().children(field_rows)),
+                    )
+                    .overflow_y_scrollbar()
+                    .id("adb-form-params-scroll")
+            }))
             .child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.0))
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(GlassRadius::MD))
                     .bg(p.subcard_bg)
                     .border_1()
                     .border_color(p.border_hairline)
@@ -430,8 +405,8 @@ impl AdbWindowView {
                             .aria_label(preview_text.clone())
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_xs()
-                            .font_family("Menlo")
+                            .text_size(px(GlassType::BODY))
+                            .font_family(MONO_FONT)
                             .text_color(if built.is_ok() {
                                 p.text_primary
                             } else {
@@ -479,7 +454,7 @@ impl AdbWindowView {
                     .danger_reason
                     .clone()
                     .unwrap_or_else(|| "高危命令可能清除数据或中断连接".to_string());
-                let confirm_heading = format!("⚠ 高危命令二次确认：{}", pending.display_cmd);
+                let confirm_heading = format!("高危命令二次确认：{}", pending.display_cmd);
                 div()
                     .id("adb-danger-confirm-banner")
                     .role(Role::Alert)
@@ -487,7 +462,7 @@ impl AdbWindowView {
                     .aria_label(confirm_heading.clone())
                     .px_3()
                     .py_2()
-                    .rounded(px(10.0))
+                    .rounded(px(GlassRadius::MD))
                     .bg(p.red_soft_bg)
                     .border_1()
                     .border_color(p.red_soft_border)
@@ -540,16 +515,6 @@ impl AdbWindowView {
                             )),
                     )
             }))
-            .children(self.toast_text.as_ref().map(|msg| {
-                div()
-                    .text_xs()
-                    .text_color(if msg.starts_with('⚠') {
-                        p.amber_text
-                    } else {
-                        p.green_text
-                    })
-                    .child(msg.clone())
-            }))
             .into_any_element()
     }
 
@@ -580,8 +545,9 @@ impl AdbWindowView {
             .gap_2()
             .child(
                 div()
-                    .w(px(160.0))
+                    .w(px(110.0))
                     .flex_shrink_0()
+                    .truncate()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .child(label_text),
@@ -673,8 +639,8 @@ impl AdbWindowView {
                                         .flex()
                                         .items_center()
                                         .whitespace_nowrap()
-                                        .text_xs()
-                                        .font_family("Menlo")
+                                        .text_size(px(GlassType::BODY))
+                                        .font_family(MONO_FONT)
                                         .text_color(color)
                                         .child(line.text.clone())
                                         .into_any_element()
@@ -697,18 +663,17 @@ impl AdbWindowView {
             }
             BottomTab::History => {
                 if snap.history.is_empty() {
-                    div()
-                        .p_4()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child("本次会话暂无命令执行记录。")
-                        .into_any_element()
+                    glass_empty_state(
+                        p,
+                        "暂无命令执行记录",
+                        "执行任意内置或原始 ADB 命令后将自动记录，支持查看输出、回填与重跑。",
+                    )
+                    .into_any_element()
                 } else {
                     div()
-                        .id("adb-history-scroll")
                         .flex_1()
                         .min_h(px(0.0))
-                        .overflow_y_scroll()
+                        .pr_2p5()
                         .flex()
                         .flex_col()
                         .gap_1p5()
@@ -726,7 +691,7 @@ impl AdbWindowView {
                             div()
                                 .id(SharedString::from(format!("adb-hist-{i}")))
                                 .p_2()
-                                .rounded(px(9.0))
+                                .rounded(px(GlassRadius::MD))
                                 .bg(p.subcard_bg)
                                 .border_1()
                                 .border_color(p.border_hairline)
@@ -772,8 +737,8 @@ impl AdbWindowView {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_xs()
-                                                .font_family("Menlo")
+                                                .text_size(px(GlassType::BODY))
+                                                .font_family(MONO_FONT)
                                                 .text_color(p.text_secondary)
                                                 .child(h.display_cmd.clone()),
                                         ),
@@ -841,6 +806,8 @@ impl AdbWindowView {
                                         )),
                                 )
                         }))
+                        .overflow_y_scrollbar()
+                        .id("adb-history-scroll")
                         .into_any_element()
                 }
             }
@@ -850,22 +817,23 @@ impl AdbWindowView {
         let trunc_badge = self.output.is_truncated().then_some("已截断旧行");
 
         panel_frame(p)
+            .h_auto()
             .flex_1()
-            .min_h(px(180.0))
+            .min_h(px(96.0))
             .min_w(px(0.0))
             .overflow_hidden()
-            .p_3()
+            .p_2()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1p5()
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .pb_2()
+                    .gap_1p5()
+                    .pb_1p5()
                     .border_b_1()
                     .border_color(p.divider)
                     .child(

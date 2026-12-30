@@ -839,97 +839,85 @@ impl Render for InspectorApp {
                 self.show_log_panel
                     .then(|| views::log_panel::render_drawer(self, cx)),
             )
-            .child(
+            .child(views::glass_chrome::window_status_bar(
+                p,
+                {
+                    let status_color = status_color_for(self.status_level(), p);
+                    div()
+                        .id("status-bar-text")
+                        .role(Role::Status)
+                        .accessibility_id("status-bar-text")
+                        .aria_label(self.status_text().to_string())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(status_color)
+                        .child(self.status_text().to_string())
+                },
                 div()
-                    .h(px(32.0))
-                    .px_3p5()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .bg(p.status_bar_bg)
-                    .border_t_1()
-                    .border_color(p.divider)
-                    .text_xs()
-                    .text_color(p.text_secondary)
+                    .gap_3()
                     .child({
-                        let status_color = status_color_for(self.status_level(), p);
+                        let hint_text = if self.dirty_edits {
+                            "● 存在内存热修改"
+                        } else if self.screen == AppScreen::SetupGuide {
+                            if cfg!(target_os = "macos") {
+                                "⌘R 重新检测 ADB 环境"
+                            } else {
+                                "Ctrl+R 重新检测 ADB 环境"
+                            }
+                        } else if self.screen == AppScreen::Launcher {
+                            if cfg!(target_os = "macos") {
+                                "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
+                            } else {
+                                "Ctrl+R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
+                            }
+                        } else if cfg!(target_os = "macos") {
+                            "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
+                        } else {
+                            "Ctrl+R 刷新 · Ctrl+F 搜索 · ↑↓ 遍历"
+                        };
                         div()
-                            .id("status-bar-text")
+                            .id("status-dirty-indicator")
                             .role(Role::Status)
-                            .accessibility_id("status-bar-text")
-                            .aria_label(self.status_text().to_string())
-                            .min_w_0()
-                            .truncate()
-                            .text_color(status_color)
-                            .child(self.status_text().to_string())
+                            .accessibility_id("status-dirty-indicator")
+                            .aria_label(hint_text)
+                            .text_color(if self.dirty_edits {
+                                p.amber_text
+                            } else {
+                                p.text_tertiary
+                            })
+                            .child(hint_text)
                     })
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child({
-                                let hint_text = if self.dirty_edits {
-                                    "● 存在内存热修改"
-                                } else if self.screen == AppScreen::SetupGuide {
-                                    if cfg!(target_os = "macos") {
-                                        "⌘R 重新检测 ADB 环境"
-                                    } else {
-                                        "Ctrl+R 重新检测 ADB 环境"
-                                    }
-                                } else if self.screen == AppScreen::Launcher {
-                                    if cfg!(target_os = "macos") {
-                                        "⌘R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
-                                    } else {
-                                        "Ctrl+R 重新扫描 · ↑↓ 选择应用 · Enter 开始调试"
-                                    }
-                                } else if cfg!(target_os = "macos") {
-                                    "⌘R 刷新 · ⌘F 搜索 · ↑↓ 遍历"
-                                } else {
-                                    "Ctrl+R 刷新 · Ctrl+F 搜索 · ↑↓ 遍历"
-                                };
-                                div()
-                                    .id("status-dirty-indicator")
-                                    .role(Role::Status)
-                                    .accessibility_id("status-dirty-indicator")
-                                    .aria_label(hint_text)
-                                    .text_color(if self.dirty_edits {
-                                        p.amber_text
-                                    } else {
-                                        p.text_tertiary
-                                    })
-                                    .child(hint_text)
-                            })
-                            .child(
-                                div()
-                                    .id("btn-toggle-adb-logs")
-                                    .role(Role::Button)
-                                    .accessibility_id("btn-toggle-adb-logs")
-                                    .aria_label(log_btn_text.clone())
-                                    .aria_expanded(self.show_log_panel)
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(log_btn_bg)
-                                    .border_1()
-                                    .border_color(log_btn_border)
-                                    .hover(move |s| s.border_color(p.border_accent))
-                                    .text_color(log_btn_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_log_panel = !this.show_log_panel;
-                                        if this.show_log_panel {
-                                            this.unread_error_count = 0;
-                                            this.pending_log_scroll_bottom = true;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(log_btn_text),
-                            ),
+                            .id("btn-toggle-adb-logs")
+                            .role(Role::Button)
+                            .accessibility_id("btn-toggle-adb-logs")
+                            .aria_label(log_btn_text.clone())
+                            .aria_expanded(self.show_log_panel)
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(log_btn_bg)
+                            .border_1()
+                            .border_color(log_btn_border)
+                            .hover(move |s| s.border_color(p.border_strong))
+                            .active(|s| s.opacity(0.84))
+                            .text_color(log_btn_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_log_panel = !this.show_log_panel;
+                                if this.show_log_panel {
+                                    this.unread_error_count = 0;
+                                    this.pending_log_scroll_bottom = true;
+                                }
+                                cx.notify();
+                            }))
+                            .child(log_btn_text),
                     ),
-            )
+            ))
     }
 }
 

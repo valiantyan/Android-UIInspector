@@ -13,12 +13,19 @@ use self::store::{
 };
 use crate::state::InspectorApp;
 use crate::views::action_btn;
-use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode, macos_traffic_light_gutter};
+use crate::views::glass_chrome::{
+    TOAST_AUTO_DISMISS, ToastTone, glass_icon_btn, glass_segment_item, window_status_bar,
+    window_titlebar_frame,
+};
+use crate::views::theme::{
+    GlassBtnKind, GlassPalette, GlassThemeMode, GlassType, glass_chip, glass_segment_track,
+    theme_toggle_pill,
+};
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
-    WindowControlArea, div, list, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, list,
+    px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -64,6 +71,7 @@ impl ObservedAppState {
 
 struct AppSnapshot {
     p: GlassPalette,
+    glass_theme: GlassThemeMode,
     network_session_epoch: u64,
     is_read_only: bool,
     is_connected: bool,
@@ -153,18 +161,44 @@ impl NetworkWindowView {
             .retain(|id, _| self.store.expanded_curl_ids.contains(id));
     }
 
+    pub(super) fn schedule_toast_dismiss(&self, gen_id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_AUTO_DISMISS).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.store.dismiss_toast_if_current(gen_id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn show_toast(
+        &mut self,
+        msg: impl Into<String>,
+        tone: ToastTone,
+        cx: &mut Context<Self>,
+    ) {
+        let gen_id = self.store.set_toast(msg, tone);
+        cx.notify();
+        self.schedule_toast_dismiss(gen_id, cx);
+    }
+
     pub(super) fn toggle_pin(&mut self, request_id: u64, cx: &mut Context<Self>) {
         let snapshot = if self.store.pinned_request_id.is_none() {
             self.app.read(cx).network_records_snapshot()
         } else {
             Vec::new()
         };
-        self.store.toggle_pin(request_id, snapshot);
+        if let Some(gen_id) = self.store.toggle_pin(request_id, snapshot) {
+            self.schedule_toast_dismiss(gen_id, cx);
+        }
         cx.notify();
     }
 
     fn unpin(&mut self, cx: &mut Context<Self>) {
-        self.store.unpin();
+        let gen_id = self.store.unpin();
+        self.schedule_toast_dismiss(gen_id, cx);
         cx.notify();
     }
 
@@ -219,6 +253,7 @@ impl NetworkWindowView {
             .unwrap_or_else(|| "未连接进程".into());
         AppSnapshot {
             p,
+            glass_theme: app_ref.glass_theme,
             network_session_epoch: app_ref.network_session_epoch,
             is_read_only,
             is_connected: app_ref.session.is_some(),
@@ -306,6 +341,7 @@ impl NetworkWindowView {
         let capturing = snap.capturing;
         let app_for_pause = self.app.clone();
         let app_for_clear = self.app.clone();
+        let app_for_theme = self.app.clone();
         let has_records = snap.total_records > 0 || self.store.pinned_request_id.is_some();
         let export_control = render_export_control(
             p,
@@ -316,44 +352,35 @@ impl NetworkWindowView {
             cx,
         );
 
-        div()
-            .flex_shrink_0()
-            .w_full()
-            .min_h(px(44.0))
-            .pl(px(macos_traffic_light_gutter()))
-            .pr_3p5()
-            .py_1p5()
-            .bg(p.chrome_bar_bg)
-            .border_b_1()
-            .border_color(p.divider)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .window_control_area(WindowControlArea::Drag)
+        window_titlebar_frame(p)
+            .id("net-window-titlebar")
+            .accessibility_id("net-window-titlebar")
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .min_w_0()
                     .child(
                         div()
-                            .text_sm()
+                            .flex_shrink_0()
+                            .text_size(px(GlassType::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("网络请求"),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w(px(240.0))
                             .px_2p5()
                             .py_0p5()
                             .rounded_full()
                             .bg(p.accent_soft_bg)
                             .border_1()
                             .border_color(p.accent_soft_border)
-                            .text_xs()
+                            .text_size(px(GlassType::BODY))
                             .text_color(p.accent_text)
                             .truncate()
                             .child(snap.target_label.clone()),
@@ -364,13 +391,14 @@ impl NetworkWindowView {
                             .role(Role::Status)
                             .accessibility_id("net-capture-status")
                             .aria_label(state_label)
+                            .flex_shrink_0()
                             .px_2()
                             .py_0p5()
                             .rounded_full()
                             .bg(state_bg)
                             .border_1()
                             .border_color(state_border)
-                            .text_xs()
+                            .text_size(px(GlassType::CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(state_fg)
                             .child(state_label),
@@ -378,9 +406,10 @@ impl NetworkWindowView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(action_btn(
                         p,
                         "btn-net-pause",
@@ -418,7 +447,10 @@ impl NetworkWindowView {
                             });
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .child(theme_toggle_pill(snap.glass_theme, move |_, _, cx| {
+                        app_for_theme.update(cx, |app, cx| app.toggle_theme(cx));
+                    })),
             )
             .into_any_element()
     }
@@ -432,18 +464,6 @@ impl NetworkWindowView {
     ) -> AnyElement {
         let search_active = !self.store.search_text.trim().is_empty();
         let only_matches = self.store.only_matches;
-        let pill_base = |id: &'static str, aria: &'static str| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .accessibility_id(id)
-                .aria_label(aria)
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .border_1()
-                .text_xs()
-        };
         let search_controls = search_active.then(|| {
             let search_input_ref = self.search_input.clone();
             let has_matches = match_count > 0;
@@ -453,31 +473,20 @@ impl NetworkWindowView {
             };
             let nav_btn =
                 |id: &'static str, aria: &'static str, label: &'static str, step: usize| {
-                    pill_base(id, aria)
-                        .bg(if has_matches {
-                            p.pill_bg()
-                        } else {
-                            gpui::Background::from(p.pill_disabled_bg)
-                        })
-                        .border_color(p.border_hairline)
-                        .text_color(if has_matches {
-                            p.text_primary
-                        } else {
-                            p.text_tertiary
-                        })
-                        .when(has_matches, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if match_count > 0 {
-                                        this.store.active_match_cursor =
-                                            (this.store.active_match_cursor + step) % match_count;
-                                        this.store.pending_scroll_to_match = true;
-                                        cx.notify();
-                                    }
-                                }))
-                        })
-                        .child(label)
+                    let btn =
+                        glass_icon_btn(p, id, label, aria, GlassBtnKind::Secondary, has_matches);
+                    if has_matches {
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            if match_count > 0 {
+                                this.store.active_match_cursor =
+                                    (this.store.active_match_cursor + step) % match_count;
+                                this.store.pending_scroll_to_match = true;
+                                cx.notify();
+                            }
+                        }))
+                    } else {
+                        btn
+                    }
                 };
 
             div()
@@ -505,7 +514,7 @@ impl NetworkWindowView {
                         } else {
                             p.red_soft_border
                         })
-                        .text_xs()
+                        .text_size(px(GlassType::CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if has_matches {
                             p.amber_text
@@ -514,34 +523,17 @@ impl NetworkWindowView {
                         })
                         .child(counter_label),
                 )
-                .child(
-                    pill_base("btn-net-jump-match", "定位")
-                        .bg(if has_matches {
-                            p.accent_soft_bg
-                        } else {
-                            p.pill_disabled_bg
-                        })
-                        .border_color(if has_matches {
-                            p.accent_soft_border
-                        } else {
-                            p.border_hairline
-                        })
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if has_matches {
-                            p.accent_text
-                        } else {
-                            p.text_tertiary
-                        })
-                        .when(has_matches, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.pending_scroll_to_match = true;
-                                    cx.notify();
-                                }))
-                        })
-                        .child("定位"),
-                )
+                .child(action_btn(
+                    p,
+                    "btn-net-jump-match",
+                    "定位",
+                    GlassBtnKind::TintBlue,
+                    has_matches,
+                    cx.listener(|this, _, _, cx| {
+                        this.store.pending_scroll_to_match = true;
+                        cx.notify();
+                    }),
+                ))
                 .child(nav_btn(
                     "btn-net-prev-match",
                     "上一条匹配",
@@ -550,47 +542,28 @@ impl NetworkWindowView {
                 ))
                 .child(nav_btn("btn-net-next-match", "下一条匹配", "↓", 1))
                 .child(
-                    pill_base("btn-net-only-matches", "仅看匹配")
-                        .bg(if only_matches {
-                            p.accent_soft_bg
-                        } else {
-                            p.subcard_bg
-                        })
-                        .border_color(if only_matches {
-                            p.accent_soft_border
-                        } else {
-                            p.border_hairline
-                        })
-                        .hover(move |s| s.border_color(p.border_accent))
-                        .text_color(if only_matches {
-                            p.accent_text
-                        } else {
-                            p.text_secondary
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    glass_chip(p, "btn-net-only-matches", "仅看匹配", only_matches).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.store.only_matches = !this.store.only_matches;
                             this.store.pending_scroll_to_match = true;
                             cx.notify();
-                        }))
-                        .child("仅看匹配"),
+                        }),
+                    ),
                 )
-                .child(
-                    pill_base("btn-net-clear-search", "清除")
-                        .bg(p.pill_bg())
-                        .border_color(p.border_hairline)
-                        .hover(move |s| s.border_color(p.border_accent))
-                        .text_color(p.text_secondary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.store.search_text.clear();
-                            this.store.active_match_cursor = 0;
-                            this.store.pending_scroll_to_match = false;
-                            search_input_ref.update(cx, |inp, cx| inp.set_value("", window, cx));
-                            cx.notify();
-                        }))
-                        .child("清除"),
-                )
+                .child(action_btn(
+                    p,
+                    "btn-net-clear-search",
+                    "清除",
+                    GlassBtnKind::Secondary,
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        this.store.search_text.clear();
+                        this.store.active_match_cursor = 0;
+                        this.store.pending_scroll_to_match = false;
+                        search_input_ref.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        cx.notify();
+                    }),
+                ))
         });
 
         div()
@@ -615,50 +588,16 @@ impl NetworkWindowView {
             )
             .children(search_controls)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_0p5()
-                    .rounded_full()
-                    .bg(p.segment_track_bg)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .children(MethodFilter::ALL.into_iter().map(|mf| {
-                        let active = self.store.method_filter == mf;
-                        let id = SharedString::from(format!("net-filter-{}", mf.label()));
-                        div()
-                            .id(id.clone())
-                            .role(Role::Button)
-                            .accessibility_id(id)
-                            .aria_label(mf.label())
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .bg(if active {
-                                p.segment_active_bg
-                            } else {
-                                gpui::rgba(0x00000000)
-                            })
-                            .text_color(if active {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            })
-                            .hover(move |s| s.text_color(p.text_primary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.method_filter = mf;
-                                cx.notify();
-                            }))
-                            .child(mf.label())
-                    })),
+                glass_segment_track(p).children(MethodFilter::ALL.into_iter().map(|mf| {
+                    let active = self.store.method_filter == mf;
+                    let id = SharedString::from(format!("net-filter-{}", mf.label()));
+                    glass_segment_item(p, id, mf.label(), mf.label(), active).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.store.method_filter = mf;
+                            cx.notify();
+                        },
+                    ))
+                })),
             )
             .into_any_element()
     }
@@ -672,10 +611,10 @@ impl NetworkWindowView {
         self.store.pinned_request_id.map(|_| {
             let banner_msg = if hidden_new_count > 0 {
                 format!(
-                    "📌 视图已固定 · 后台新捕获 +{hidden_new_count} 条请求（当前位置静止不跳动）"
+                    "● 视图已固定 · 后台新捕获 +{hidden_new_count} 条请求（当前位置静止不跳动）"
                 )
             } else {
-                "📌 视图已固定 · 新请求将在后台暂存，不会导致当前查看位置闪烁或滚动".to_string()
+                "● 视图已固定 · 新请求将在后台暂存，不会导致当前查看位置闪烁或滚动".to_string()
             };
             div()
                 .id("net-pin-banner")
@@ -694,32 +633,21 @@ impl NetworkWindowView {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .text_xs()
+                .text_size(px(GlassType::BODY))
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.accent_text)
                         .child(banner_msg),
                 )
-                .child(
-                    div()
-                        .id("btn-net-unpin-banner")
-                        .role(Role::Button)
-                        .accessibility_id("btn-net-unpin-banner")
-                        .aria_label("取消固定并同步")
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(p.pill_bg())
-                        .border_1()
-                        .border_color(p.border_accent)
-                        .hover(move |s| s.bg(p.pill_hover_bg()))
-                        .text_color(p.text_primary)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.unpin(cx)))
-                        .child("取消固定并同步"),
-                )
+                .child(action_btn(
+                    p,
+                    "btn-net-unpin-banner",
+                    "取消固定并同步",
+                    GlassBtnKind::Secondary,
+                    true,
+                    cx.listener(|this, _, _, cx| this.unpin(cx)),
+                ))
                 .into_any_element()
         })
     }
@@ -733,10 +661,19 @@ impl NetworkWindowView {
         total_body_bytes: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let status_label = self.store.toast_text.clone().unwrap_or_else(|| {
-            "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「📌 固定」冻结防跳动"
-                .into()
-        });
+        let status_label = self
+            .store
+            .toast
+            .text()
+            .unwrap_or(
+                "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「固定」冻结防跳动",
+            )
+            .to_string();
+        let status_color = if self.store.toast.text().is_some() {
+            self.store.toast.tone().text_color(p)
+        } else {
+            p.text_secondary
+        };
         let reveal_btn = self
             .store
             .last_export_path
@@ -753,55 +690,36 @@ impl NetworkWindowView {
                 format_byte_size(total_body_bytes as u64)
             )
         };
-        div()
-            .flex_shrink_0()
-            .h(px(30.0))
-            .px_3p5()
-            .bg(p.status_bar_bg)
-            .border_t_1()
-            .border_color(p.divider)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .id("net-status-toast")
-                            .role(Role::Status)
-                            .accessibility_id("net-status-toast")
-                            .aria_label(status_label.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if self.store.toast_is_error {
-                                p.red_text
-                            } else if self.store.toast_text.is_some() {
-                                p.green_text
-                            } else {
-                                p.text_secondary
-                            })
-                            .child(status_label),
-                    )
-                    .children(reveal_btn),
-            )
-            .child(
-                div()
-                    .id("net-status-counter")
-                    .role(Role::Status)
-                    .accessibility_id("net-status-counter")
-                    .aria_label(counter_str.clone())
-                    .flex_shrink_0()
-                    .text_color(p.text_tertiary)
-                    .child(counter_str),
-            )
-            .into_any_element()
+        window_status_bar(
+            p,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .id("net-status-toast")
+                        .role(Role::Status)
+                        .accessibility_id("net-status-toast")
+                        .aria_label(status_label.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(status_color)
+                        .child(status_label),
+                )
+                .children(reveal_btn),
+            div()
+                .id("net-status-counter")
+                .role(Role::Status)
+                .accessibility_id("net-status-counter")
+                .aria_label(counter_str.clone())
+                .flex_shrink_0()
+                .text_color(p.text_tertiary)
+                .child(counter_str),
+        )
+        .into_any_element()
     }
 }
 
@@ -899,6 +817,7 @@ impl Render for NetworkWindowView {
             let open_resp_rc = Rc::new(open_resp_map);
             let open_handles_rc = Rc::new(open_resp_handles);
             let expanded_header_ids = self.store.expanded_header_ids.clone();
+            let search_query_rc = Rc::new(self.store.search_text.clone());
             let view_entity = cx.entity();
 
             div()
@@ -922,6 +841,7 @@ impl Render for NetworkWindowView {
                             match_count,
                             active_row_idx,
                             pinned_request_id,
+                            search_query: search_query_rc.as_str(),
                             curl_preview: open_curl_rc.get(&req_id),
                             curl_handle: open_curl_handles_rc.get(&req_id).cloned(),
                             cached_resp: open_resp_rc.get(&req_id),

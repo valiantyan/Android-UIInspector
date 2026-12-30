@@ -1,12 +1,14 @@
 use crate::state::InspectorApp;
 use crate::views::action_btn;
 use crate::views::theme::{
-    GlassBtnKind, GlassPalette, glass_hero_card, glass_subcard, theme_toggle_pill, unified_titlebar,
+    GlassBtnKind, GlassPalette, GlassType, MONO_FONT, glass_hero_card, glass_subcard,
+    theme_toggle_pill, unified_titlebar,
 };
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::AdbHealthReport;
 
 const PLATFORM_TOOLS_URL: &str = "https://developer.android.com/tools/releases/platform-tools";
@@ -125,11 +127,9 @@ pub fn render(
         .child(unified_titlebar(p, "Android UI Inspector · 环境体检", titlebar_right))
         .child(
             div()
-                .id("setup-guide-scroll")
                 .flex_1()
                 .min_h(px(0.0))
                 .size_full()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -157,7 +157,7 @@ pub fn render(
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_xl()
+                                                        .text_size(px(GlassType::HERO))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(p.text_primary)
                                                         .child("ADB 环境检查与配置说明"),
@@ -239,8 +239,8 @@ pub fn render(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_family("Menlo")
+                                                        .text_size(px(GlassType::BODY))
+                                                        .font_family(MONO_FONT)
                                                         .text_color(p.accent_text)
                                                         .child(BREW_INSTALL_CMD),
                                                 ),
@@ -397,7 +397,8 @@ pub fn render(
                                                     this.adb_gate_blocked,
                                                 );
                                             }),
-                                        ),
+                                        )
+                                        .w_full(),
                                     ),
                                 )
                                 .children(is_ready.then(|| {
@@ -413,7 +414,9 @@ pub fn render(
                                     )
                                 })),
                         ),
-                ),
+                )
+                .overflow_y_scrollbar()
+                .id("setup-guide-scroll"),
         )
 }
 

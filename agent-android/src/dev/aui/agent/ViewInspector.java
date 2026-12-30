@@ -296,6 +296,7 @@ public final class ViewInspector {
     }
 
     static String formatGravity(int g) {
+        if (g == -1) return "NONE (-1)";
         if (g == Gravity.NO_GRAVITY) return "NO_GRAVITY";
         StringBuilder sb = new StringBuilder();
         int h = g & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;

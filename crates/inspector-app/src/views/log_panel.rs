@@ -1,10 +1,12 @@
 use crate::state::{InspectorApp, LogFilter};
 use crate::views::action_btn;
-use crate::views::theme::{GlassBtnKind, glass_segment_track};
+use crate::views::glass_chrome::glass_segment_item;
+use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType, MONO_FONT, glass_segment_track};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
+    SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::{AdbLogEntry, LogLevel};
 use std::sync::Arc;
 
@@ -62,7 +64,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             .h(px(LOG_ROW_HEIGHT))
                             .w_full()
                             .px_2()
-                            .rounded(px(4.0))
+                            .rounded(px(GlassRadius::SM))
                             .hover(move |s| s.bg(p.row_hover_bg))
                             .cursor_pointer()
                             .flex()
@@ -70,8 +72,8 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             .gap_2()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_xs()
-                            .font_family("Menlo")
+                            .text_size(px(GlassType::BODY))
+                            .font_family(MONO_FONT)
                             .on_click(move |_, window, cx| {
                                 let copy = line_copy.clone();
                                 let fqcn = jump_hint.clone();
@@ -112,37 +114,17 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
             },
         )
         .track_scroll(&app.log_uniform_scroll)
-        .flex_1()
-        .min_h(px(0.0));
+        .size_full()
+        .pr_3();
 
     let filter_chip = |id: &'static str, label: &'static str, active: bool, target: LogFilter| {
-        div()
-            .id(id)
-            .px_2p5()
-            .py_0p5()
-            .rounded_full()
-            .bg(if active {
-                p.segment_active_bg
-            } else {
-                rgba(0x00000000)
-            })
-            .text_color(if active {
-                p.text_primary
-            } else {
-                p.text_secondary
-            })
-            .font_weight(if active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+        glass_segment_item(p, id, label, label, active).on_click(cx.listener(
+            move |this, _, _, cx| {
                 this.log_filter = target;
                 this.pending_log_scroll_bottom = true;
                 cx.notify();
-            }))
-            .child(label)
+            },
+        ))
     };
 
     let has_logs = !app.adb_logs.is_empty();
@@ -164,7 +146,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_xs()
+                .text_size(px(GlassType::BODY))
                 .child(
                     div()
                         .flex()
@@ -181,6 +163,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                                 .role(Role::Heading)
                                 .accessibility_id("adb-log-drawer-header")
                                 .aria_label(header_text.clone())
+                                .text_size(px(GlassType::TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .child(header_text)
@@ -265,11 +248,13 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
         )
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
                 .p_1p5()
-                .flex()
-                .flex_col()
-                .child(log_list),
+                .child(log_list)
+                .vertical_scrollbar(&app.log_uniform_scroll),
         )
 }

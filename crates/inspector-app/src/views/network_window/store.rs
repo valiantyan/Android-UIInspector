@@ -5,6 +5,7 @@ use super::json_tree::{
     find_widest_json_row, flatten_json_tree, matches_network_url_tokens, parse_response_json,
     split_plain_display_lines,
 };
+use crate::views::glass_chrome::{ToastState, ToastTone};
 use inspector_protocol::{CurlDisplayLine, NetworkRecord};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
@@ -317,8 +318,7 @@ pub(super) struct NetworkWindowStore {
     dirty_list_ids: HashSet<u64>,
     pub(super) resp_cache: HashMap<u64, CachedResponseEntry>,
     pub(super) curl_cache: HashMap<u64, CachedCurlEntry>,
-    pub(super) toast_text: Option<String>,
-    pub(super) toast_is_error: bool,
+    pub(super) toast: ToastState,
     pub(super) last_export_path: Option<PathBuf>,
     pub(super) show_export_menu: bool,
     pub(super) export_format: NetworkExportFormat,
@@ -344,8 +344,7 @@ impl Default for NetworkWindowStore {
             dirty_list_ids: HashSet::new(),
             resp_cache: HashMap::new(),
             curl_cache: HashMap::new(),
-            toast_text: None,
-            toast_is_error: false,
+            toast: ToastState::default(),
             last_export_path: None,
             show_export_menu: false,
             export_format: NetworkExportFormat::Json,
@@ -383,22 +382,23 @@ impl NetworkWindowStore {
         self.pending_scroll_to_match = false;
         self.show_export_menu = false;
         if clear_toast {
-            self.toast_text = None;
-            self.toast_is_error = false;
+            self.toast.clear();
             self.last_export_path = None;
         }
     }
 
-    pub(super) fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
-        self.toast_text = Some(text.into());
-        self.toast_is_error = is_error;
+    pub(super) fn set_toast(&mut self, text: impl Into<String>, tone: ToastTone) -> u64 {
         self.last_export_path = None;
+        self.toast.show(text, tone)
     }
 
-    pub(super) fn set_export_success_toast(&mut self, text: String, path: PathBuf) {
-        self.toast_text = Some(text);
-        self.toast_is_error = false;
+    pub(super) fn set_export_success_toast(&mut self, text: String, path: PathBuf) -> u64 {
         self.last_export_path = Some(path);
+        self.toast.show(text, ToastTone::Success)
+    }
+
+    pub(super) fn dismiss_toast_if_current(&mut self, gen_id: u64) -> bool {
+        self.toast.dismiss_if_current(gen_id)
     }
 
     pub(super) fn is_view_filtered_or_pinned(&self) -> bool {
@@ -699,22 +699,29 @@ impl NetworkWindowStore {
         self.bump_json_expand_gen(request_id);
     }
 
-    pub(super) fn toggle_pin(&mut self, request_id: u64, snapshot: Vec<Arc<NetworkRecord>>) {
+    /// Pins or unpins `request_id`. Pinning suppresses a redundant bottom toast because the top
+    /// pin banner already communicates pinned status; unpinning returns a toast generation ID so
+    /// the caller can auto-dismiss the confirmation after 3 seconds.
+    pub(super) fn toggle_pin(
+        &mut self,
+        request_id: u64,
+        snapshot: Vec<Arc<NetworkRecord>>,
+    ) -> Option<u64> {
         if self.pinned_request_id == Some(request_id) {
-            self.unpin();
-            return;
+            return Some(self.unpin());
         }
         if self.pinned_request_id.is_none() {
             self.frozen_records = snapshot;
         }
         self.pinned_request_id = Some(request_id);
-        self.set_toast("📌 已固定当前视图，新请求不会引起列表闪烁滚动", false);
+        self.toast.clear();
+        None
     }
 
-    pub(super) fn unpin(&mut self) {
+    pub(super) fn unpin(&mut self) -> u64 {
         self.pinned_request_id = None;
         self.frozen_records.clear();
-        self.set_toast("已取消固定，列表已恢复实时同步", false);
+        self.set_toast("已取消固定，列表已恢复实时同步", ToastTone::Info)
     }
 
     pub(super) fn take_dirty_list_ids(&mut self) -> HashSet<u64> {
@@ -1152,6 +1159,9 @@ mod tests {
             vec![2, 1]
         );
 
+        // Pinning suppresses duplicate bottom toast (top pin banner already indicates pinned state)
+        assert!(store.toast.text().is_none());
+
         // Export success toast & reset cleanup
         store.show_export_menu = true;
         store.set_export_success_toast("ok".into(), PathBuf::from("/tmp/out.json"));
@@ -1159,7 +1169,7 @@ mod tests {
         store.reset_all(true);
         assert!(!store.show_export_menu);
         assert!(store.last_export_path.is_none());
-        assert!(store.toast_text.is_none());
+        assert!(store.toast.text().is_none());
     }
 
     #[test]

@@ -1887,6 +1887,7 @@ public final class AgentPureSelfTest {
         assertEq("FIXED", ViewInspector.layoutModeEnum(320), "FIXED 320");
 
         // 4. Gravity formatting
+        assertEq("NONE (-1)", ViewInspector.formatGravity(-1), "UNSPECIFIED_GRAVITY 0xffffffff");
         assertEq("NO_GRAVITY", ViewInspector.formatGravity(Gravity.NO_GRAVITY), "NO_GRAVITY");
         assertEq("start|top", ViewInspector.formatGravity(Gravity.START | Gravity.TOP), "start|top");
         assertEq("end|bottom", ViewInspector.formatGravity(Gravity.END | Gravity.BOTTOM), "end|bottom");

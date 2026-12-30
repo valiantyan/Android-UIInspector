@@ -1,11 +1,13 @@
 use crate::state::InspectorApp;
 use crate::state::properties::{format_diff_as_compose, format_diff_as_xml};
 use crate::views::action_btn;
-use crate::views::theme::GlassBtnKind;
+use crate::views::glass_chrome::glass_empty_state;
+use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 
 pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
@@ -32,13 +34,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .id(SharedString::from(format!("diff-row-{i}")))
                 .px_2p5()
                 .py_1()
-                .rounded(px(8.0))
+                .rounded(px(GlassRadius::MD))
                 .hover(move |s| s.bg(p.row_hover_bg))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .text_xs()
+                .text_size(px(GlassType::BODY))
                 .child(
                     div()
                         .min_w_0()
@@ -63,25 +65,17 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .child(div().flex_shrink_0().text_color(p.green_text).child(cur_s)),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("diff-reset-{i}")))
-                        .role(Role::Button)
-                        .accessibility_id(SharedString::from(format!("diff-reset-{i}")))
-                        .aria_label(format!("还原 {}", rec.key))
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(p.amber_soft_bg)
-                        .border_1()
-                        .border_color(p.amber_soft_border)
-                        .hover(move |s| s.bg(p.amber_soft_border))
-                        .cursor_pointer()
-                        .text_color(p.amber_text)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    action_btn(
+                        p,
+                        SharedString::from(format!("diff-reset-{i}")),
+                        "还原",
+                        GlassBtnKind::TintAmber,
+                        true,
+                        cx.listener(move |this, _, window, cx| {
                             this.reset_single_property(nid, key_owned.clone(), window, cx);
-                        }))
-                        .child("还原"),
+                        }),
+                    )
+                    .aria_label(format!("还原 {}", rec.key)),
                 )
         })
         .collect();
@@ -103,13 +97,14 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_xs()
+                .text_size(px(GlassType::BODY))
                 .child(
                     div()
                         .id("diff-drawer-header")
                         .role(Role::Heading)
                         .accessibility_id("diff-drawer-header")
                         .aria_label(format!("热改 Diff 清单 ({total})"))
+                        .text_size(px(GlassType::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.amber_text)
                         .child(format!("热改 Diff 清单 ({total})")),
@@ -160,29 +155,33 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         )
         .child(
             div()
-                .id("diff-drawer-scroll")
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
                 .p_2()
+                .pr_3()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .children(if rows.is_empty() {
                     vec![
-                        div()
-                            .id("diff-empty")
-                            .role(Role::Status)
-                            .accessibility_id("diff-empty")
-                            .aria_label("暂无热改记录")
-                            .px_2p5()
-                            .py_1()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child("暂无热改记录（修改任意属性后将在此汇总）"),
+                        glass_empty_state(
+                            p,
+                            "暂无热改记录",
+                            "修改任意属性后将在此汇总，支持单项还原与 XML / Compose 片段导出。",
+                        )
+                        .id("diff-empty")
+                        .role(Role::Status)
+                        .accessibility_id("diff-empty")
+                        .aria_label("暂无热改记录")
+                        .p_3()
+                        .into_any_element(),
                     ]
                 } else {
-                    rows
-                }),
+                    rows.into_iter()
+                        .map(IntoElement::into_any_element)
+                        .collect()
+                })
+                .overflow_y_scrollbar()
+                .id("diff-drawer-scroll"),
         )
 }
