@@ -1,0 +1,17 @@
+[e2e-project] step=streaming-export-alloc-release mode=command ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo test --release -p inspector-app --test streaming_export_alloc -- --nocapture
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `release` profile [optimized] target(s) in 0.92s
+     Running tests/streaming_export_alloc.rs (target/release/build/inspector-app/8f0e4a0e332bcdbf/out/streaming_export_alloc-8f0e4a0e332bcdbf)
+
+running 1 test
+[WP-03 CountingAlloc] TXT 16x2MB peak extra alloc = 65636 bytes (64.1 KiB)
+[WP-03 CountingAlloc] Excel 16x2MB peak extra alloc = 919557 bytes (898.0 KiB / 0.88 MiB)
+[WP-03 CountingAlloc] JSON 16x2MB peak extra alloc = 65636 bytes (64.1 KiB / 0.06 MiB)
+test streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+
+[e2e-project] exit_code=0

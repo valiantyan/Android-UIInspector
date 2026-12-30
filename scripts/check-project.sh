@@ -184,6 +184,11 @@ cargo fmt --all -- --check
 echo "==> Checking clippy (-D warnings)"
 cargo clippy --workspace --all-targets -- -D warnings
 
+if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+  echo "==> Checking precompiled Metal shaders build (--no-default-features)"
+  cargo check -p inspector-app --no-default-features
+fi
+
 echo "==> Running workspace unit tests (with Java->Rust contract fixtures)"
 AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" AUI_JAVA_NETWORK_CONTRACT_JSON="$NET_CONTRACT_JSON" cargo test --workspace
 

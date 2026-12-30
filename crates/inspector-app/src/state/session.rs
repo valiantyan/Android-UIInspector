@@ -195,6 +195,7 @@ impl InspectorApp {
         self.processes = filtered;
         if self.processes.is_empty() {
             self.selected_process_idx = None;
+            self.refresh_source_root_validity(false, cx);
         } else {
             let next_idx = prev_pkg
                 .as_deref()
@@ -344,6 +345,7 @@ impl InspectorApp {
         self.tree_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.reset_network_state(cx);
+        self.refresh_source_root_validity(false, cx);
     }
 
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -525,6 +527,7 @@ impl InspectorApp {
             return;
         }
         self.selected_process_idx = Some(idx);
+        self.refresh_source_root_validity(false, cx);
         cx.notify();
     }
 
@@ -888,6 +891,7 @@ impl InspectorApp {
         }
         self.snapshot = Some(snap);
         self.snapshot_index = Some(idx);
+        self.refresh_source_root_validity(false, cx);
         self.cached_visible_rects = visible_rects;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
         self.rebuild_property_editors(window, cx);

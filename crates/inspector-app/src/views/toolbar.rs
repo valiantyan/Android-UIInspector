@@ -485,7 +485,8 @@ pub fn render(
         ));
 
     let current_root = app.current_project_root();
-    let root_missing = current_root.as_ref().is_some_and(|path| !path.is_dir());
+    let has_source = app.has_valid_source_root();
+    let root_missing = app.is_source_root_missing();
     let root_btn_label = current_root
         .as_ref()
         .and_then(|path| path.file_name())
@@ -549,7 +550,6 @@ pub fn render(
                             let kind = badge.kind;
                             let badge_id = SharedString::from(format!("page-badge-{idx}"));
                             let badge_aria = format!("{} {}", badge.kind, badge.short_name);
-                            let has_source = app.has_valid_source_root();
                             let base = div()
                                 .id(badge_id.clone())
                                 .role(Role::Button)
@@ -619,6 +619,9 @@ pub fn render(
                             let next = !was_open;
                             this.close_popovers();
                             this.show_source_menu = next;
+                            if next {
+                                this.refresh_source_root_validity(true, cx);
+                            }
                             cx.notify();
                         }
                     }),
@@ -626,6 +629,9 @@ pub fn render(
                         let next = !this.show_source_menu;
                         this.close_popovers();
                         this.show_source_menu = next;
+                        if next {
+                            this.refresh_source_root_validity(true, cx);
+                        }
                         cx.notify();
                     }),
                 ))

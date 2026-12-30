@@ -18,7 +18,16 @@ DMG_NAME="Android-UI-Inspector-${VERSION}-macos-arm64.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 
 ./scripts/build-agent.sh
-cargo build --release -p inspector-app
+CARGO_RELEASE_FLAGS=(--release -p inspector-app)
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+    CARGO_RELEASE_FLAGS+=(--no-default-features)
+    echo "==> Metal compiler found; precompiling shaders.metallib for release DMG"
+  else
+    echo "warn: xcrun -sdk macosx metal not found; release DMG will fall back to runtime-shaders" >&2
+  fi
+fi
+cargo build "${CARGO_RELEASE_FLAGS[@]}"
 
 rm -rf "$DIST_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$STAGE_DIR"

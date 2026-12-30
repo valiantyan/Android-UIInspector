@@ -216,6 +216,8 @@ pub struct InspectorApp {
     pub tree_filter_text: String,
 
     pub source_config: SourceConfig,
+    pub(crate) source_root_cache: source::SourceRootValidityCache,
+    pub(crate) source_root_validate_gen: u64,
     pub(crate) source_index: Option<Arc<SourceIndex>>,
     pub(crate) source_index_building_root: Option<PathBuf>,
     pub(crate) config_path: Option<PathBuf>,
@@ -698,7 +700,7 @@ impl InspectorApp {
             show_process_switcher: false,
             show_source_menu: false,
             show_ide_menu: false,
-            installed_ides: inspector_source::detect_installed_ides(),
+            installed_ides: Vec::new(),
             busy_op: BusyOp::Idle,
             pending_refresh: None,
             scan_gen: 0,
@@ -713,6 +715,8 @@ impl InspectorApp {
             _tree_search_sub: tree_search_sub,
             tree_filter_text: String::new(),
             source_config,
+            source_root_cache: source::SourceRootValidityCache::default(),
+            source_root_validate_gen: 0,
             source_index: None,
             source_index_building_root: None,
             config_path,
@@ -722,6 +726,8 @@ impl InspectorApp {
         };
 
         app.root_focus_handle.focus(window, cx);
+        app.refresh_installed_ides_async(cx);
+        app.refresh_source_root_validity(false, cx);
         app.run_adb_health_check(window, cx, true);
         app.start_event_pump(window, cx);
         app

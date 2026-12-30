@@ -4,7 +4,8 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 pub use network::{
-    CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size,
+    CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage,
+    format_byte_size, try_pretty_json_preview, try_pretty_json_streaming,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

@@ -188,14 +188,10 @@ impl SourceConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut cfg: Self = fs::read_to_string(path)
+        fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if cfg.ide_path.is_none() {
-            cfg.ide_path = crate::ide::detect_default_ide();
-        }
-        cfg
+            .unwrap_or_default()
     }
 
     /// Writes config atomically via a unique sibling temp file + rename serialized by a process

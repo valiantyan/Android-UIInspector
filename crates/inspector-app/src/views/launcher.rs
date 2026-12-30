@@ -387,7 +387,7 @@ pub fn render(
         });
 
     let current_root = app.current_project_root();
-    let root_missing = current_root.as_ref().is_some_and(|path| !path.is_dir());
+    let root_missing = app.is_source_root_missing();
     let root_text = current_root
         .as_ref()
         .map(|path| {
