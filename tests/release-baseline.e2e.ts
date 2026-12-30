@@ -1,168 +1,40 @@
-import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { describe, test as base } from '@e2e-dev/desktop';
 import { expect } from 'e2e';
 import {
+  type DeviceGroundTruth,
+  deviceButtonBySerial,
+  processButtonByPkg,
+  readPid,
+  readTargetPssKb,
+  resolveDeviceGroundTruth,
+  sampleHostMemory,
+} from './e2e-helpers.ts';
+import {
   cleanupIsolatedE2eConfig,
+  cleanupIsolatedE2eExportDir,
   resetIsolatedE2eConfig,
+  resetIsolatedE2eExportDir,
   snapshotHostConfig,
 } from './isolated-config.ts';
-
-interface BaselineTarget {
-  readonly serial: string;
-  readonly model: string;
-  readonly apiLevel: string;
-  readonly pkg: string;
-  readonly pid: number;
-  readonly screenWidth: number;
-  readonly screenHeight: number;
-}
-
-interface HostMemorySample {
-  readonly pid: number;
-  readonly footprintMb: number;
-  readonly rssMb: number;
-}
-
-function runAdb(args: readonly string[]): string {
-  return execFileSync('adb', args, { encoding: 'utf8', timeout: 15_000 }).trim();
-}
-
-function readPid(serial: string, pkg: string): number | null {
-  try {
-    const out = runAdb(['-s', serial, 'shell', 'pidof', pkg]);
-    const pid = Number.parseInt(out.split(/\s+/)[0] ?? '', 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-function readTargetPssKb(serial: string, pkg: string): number {
-  const out = runAdb(['-s', serial, 'shell', 'dumpsys', 'meminfo', pkg]);
-  const match = out.match(/TOTAL\s+(\d+)/);
-  if (!match) {
-    throw new Error('Unable to parse TOTAL PSS from dumpsys meminfo');
-  }
-  return Number.parseInt(match[1]!, 10);
-}
-
-function parseDisplaySize(serial: string): { width: number; height: number } {
-  const out = runAdb(['-s', serial, 'shell', 'wm', 'size']);
-  const match =
-    out.match(/Override size:\s*(\d+)x(\d+)/) ?? out.match(/Physical size:\s*(\d+)x(\d+)/);
-  if (!match) {
-    throw new Error(`Unable to parse display size from wm size: ${out}`);
-  }
-  return {
-    width: Number.parseInt(match[1]!, 10),
-    height: Number.parseInt(match[2]!, 10),
-  };
-}
-
-function resolveBaselineTarget(): BaselineTarget {
-  const devicesOut = runAdb(['devices', '-l']);
-  const onlineLine = devicesOut
-    .split('\n')
-    .slice(1)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && /\sdevice(\s|$)/.test(line));
-  if (!onlineLine) {
-    throw new Error('No online ADB device connected');
-  }
-  const serial = onlineLine.split(/\s+/)[0]!;
-  const model = runAdb(['-s', serial, 'shell', 'getprop', 'ro.product.model']).replace(/_/g, ' ');
-  const apiLevel = runAdb(['-s', serial, 'shell', 'getprop', 'ro.build.version.sdk']);
-  const pkg = process.env.AUI_E2E_PKG?.trim() || 'com.example.inspectordemo';
-  const { width, height } = parseDisplaySize(serial);
-
-  let pid = readPid(serial, pkg);
-  if (pid === null) {
-    runAdb([
-      '-s',
-      serial,
-      'shell',
-      'monkey',
-      '-p',
-      pkg,
-      '-c',
-      'android.intent.category.LAUNCHER',
-      '1',
-    ]);
-    pid = readPid(serial, pkg);
-  }
-  if (pid === null) {
-    throw new Error(`Target debuggable app is not running on ${serial}`);
-  }
-
-  return { serial, model, apiLevel, pkg, pid, screenWidth: width, screenHeight: height };
-}
-
-function sampleHostMemory(): HostMemorySample {
-  const pidRaw = execFileSync(
-    'pgrep',
-    ['-n', '-f', 'target/e2e/AndroidUIInspector.app/Contents/MacOS/inspector-app'],
-    { encoding: 'utf8', timeout: 5_000 },
-  ).trim();
-  const pid = Number.parseInt(pidRaw, 10);
-  if (!Number.isFinite(pid) || pid <= 0) {
-    throw new Error(`Unable to locate running inspector-app PID: ${pidRaw}`);
-  }
-
-  const rssKbRaw = execFileSync('ps', ['-o', 'rss=', '-p', String(pid)], {
-    encoding: 'utf8',
-    timeout: 5_000,
-  }).trim();
-  const rssKb = Number.parseInt(rssKbRaw, 10);
-  if (!Number.isFinite(rssKb) || rssKb <= 0) {
-    throw new Error(`Unable to read RSS for PID ${pid}: ${rssKbRaw}`);
-  }
-
-  const fpOut = execFileSync('footprint', ['-p', String(pid)], {
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
-  const fpMatch = fpOut.match(/Footprint:\s*([\d.]+)\s*(B|KB|MB|GB)/i);
-  if (!fpMatch) {
-    throw new Error(`Unable to parse footprint output for PID ${pid}`);
-  }
-  const value = Number.parseFloat(fpMatch[1]!);
-  const unit = fpMatch[2]!.toUpperCase();
-  const footprintMb =
-    unit === 'GB'
-      ? value * 1024
-      : unit === 'MB'
-        ? value
-        : unit === 'KB'
-          ? value / 1024
-          : value / (1024 * 1024);
-
-  return {
-    pid,
-    footprintMb: Number(footprintMb.toFixed(1)),
-    rssMb: Number((rssKb / 1024).toFixed(1)),
-  };
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
 
 function percentile(sorted: readonly number[], p: number): number {
   const idx = Math.min(sorted.length - 1, Math.floor((sorted.length * p) / 100));
   return sorted[idx]!;
 }
 
-const test = base.extend<{ target: BaselineTarget }>({
+const test = base.extend<{ target: DeviceGroundTruth }>({
   target: async ({}, use) => {
     const hostBefore = snapshotHostConfig();
     resetIsolatedE2eConfig();
+    resetIsolatedE2eExportDir();
     try {
-      const target = resolveBaselineTarget();
+      const target = resolveDeviceGroundTruth();
       expect(target.pid).toBeGreaterThan(0);
       await use(target);
     } finally {
       cleanupIsolatedE2eConfig();
+      cleanupIsolatedE2eExportDir();
       const hostAfter = snapshotHostConfig();
       expect(hostAfter).toEqual(hostBefore);
     }
@@ -183,11 +55,10 @@ describe('Release real-device baseline benchmark', { platforms: ['macos'] }, () 
     await app.open();
     const win1 = await desktop.window({ title: 'Android UI Inspector' });
     expect(await win1.title()).toBe('Android UI Inspector');
-    await expect(screen.getByTestId('launcher-dev-0')).toContainText(target.serial, {
-      timeout: 15_000,
-    });
-    const procRegex = new RegExp(escapeRegExp(target.pkg));
-    const procBtn1 = screen.getByRole('button', procRegex).first();
+    const devBtn1 = deviceButtonBySerial(screen, target.serial);
+    await expect(devBtn1).toBeVisible({ timeout: 15_000 });
+    await devBtn1.tap();
+    const procBtn1 = processButtonByPkg(screen, target.pkg);
     await expect(procBtn1).toBeVisible({ timeout: 15_000 });
     const coldOpenMs = Date.now() - tCold0;
     const launcherMem = sampleHostMemory();
@@ -197,15 +68,15 @@ describe('Release real-device baseline benchmark', { platforms: ['macos'] }, () 
     await app.open();
     const win2 = await desktop.window({ title: 'Android UI Inspector' });
     expect(await win2.title()).toBe('Android UI Inspector');
-    await expect(screen.getByTestId('launcher-dev-0')).toContainText(target.serial, {
-      timeout: 15_000,
-    });
-    const procBtn2 = screen.getByRole('button', procRegex).first();
+    const devBtn2 = deviceButtonBySerial(screen, target.serial);
+    await expect(devBtn2).toBeVisible({ timeout: 15_000 });
+    await devBtn2.tap();
+    const procBtn2 = processButtonByPkg(screen, target.pkg);
     await expect(procBtn2).toBeVisible({ timeout: 15_000 });
     const warmOpenMs = Date.now() - tWarm0;
     await procBtn2.tap();
 
-    // 3. Workspace switch (attach or reuse probe + first snapshot rendered)
+    // 3. Workspace switch
     const startBtn = screen.getByTestId('launcher-start-btn');
     await expect(startBtn).toContainText('开始调试', { timeout: 15_000 });
     const tWs0 = Date.now();
@@ -245,7 +116,7 @@ describe('Release real-device baseline benchmark', { platforms: ['macos'] }, () 
     const p95Ms = percentile(sorted, 95);
     const maxMs = sorted[sorted.length - 1]!;
 
-    // Privacy-safe structured baseline log (never prints package name)
+    // Privacy-safe structured baseline log
     const appBin = 'target/e2e/AndroidUIInspector.app/Contents/MacOS/inspector-app';
     const relBin = 'target/release/inspector-app';
     const appSize = existsSync(appBin) ? statSync(appBin).size : 0;

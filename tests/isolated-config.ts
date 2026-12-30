@@ -18,6 +18,14 @@ export function resolveIsolatedE2eConfigPath(): string {
   return path.join(tmpdir(), 'android-ui-inspector-e2e', 'config.json');
 }
 
+export function resolveIsolatedE2eExportDir(): string {
+  const fromEnv = process.env.AUI_EXPORT_DIR?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return path.join(tmpdir(), 'android-ui-inspector-e2e', 'exports');
+}
+
 export function hostDefaultConfigPath(): string {
   return path.join(
     homedir(),
@@ -48,4 +56,16 @@ export function resetIsolatedE2eConfig(): string {
 export function cleanupIsolatedE2eConfig(): void {
   const configPath = resolveIsolatedE2eConfigPath();
   rmSync(configPath, { force: true });
+}
+
+export function resetIsolatedE2eExportDir(): string {
+  const exportDir = resolveIsolatedE2eExportDir();
+  rmSync(exportDir, { recursive: true, force: true });
+  mkdirSync(exportDir, { recursive: true });
+  return exportDir;
+}
+
+export function cleanupIsolatedE2eExportDir(): void {
+  const exportDir = resolveIsolatedE2eExportDir();
+  rmSync(exportDir, { recursive: true, force: true });
 }

@@ -189,11 +189,17 @@ pub fn render(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
+                        .child({
+                            let release_toggle_label = if app.show_release_apps {
+                                "已含 Release (只读)"
+                            } else {
+                                "显示 Release (只读)"
+                            };
                             div()
                                 .id("launcher-toggle-release")
                                 .role(Role::Button)
                                 .accessibility_id("launcher-toggle-release")
+                                .aria_label(release_toggle_label)
                                 .px_2p5()
                                 .py_0p5()
                                 .rounded_full()
@@ -219,12 +225,8 @@ pub fn render(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_show_release_apps(cx);
                                 }))
-                                .child(if app.show_release_apps {
-                                    "已含 Release (只读)"
-                                } else {
-                                    "显示 Release (只读)"
-                                }),
-                        )
+                                .child(release_toggle_label)
+                        })
                         .child({
                             let proc_count_text = format!("{} 个可调试应用", app.processes.len());
                             div()

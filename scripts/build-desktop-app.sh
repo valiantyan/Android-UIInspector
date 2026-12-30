@@ -20,9 +20,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -f "assets/agent/aui_agent.dex" || ! -f "assets/agent/libaui_loader_arm64-v8a.so" ]]; then
-  ./scripts/build-agent.sh
-fi
+./scripts/build-agent.sh --if-needed
 
 if [[ "$PROFILE" == "release" && "$(uname -s)" == "Darwin" ]]; then
   if xcrun -sdk macosx --find metal >/dev/null 2>&1; then

@@ -17,8 +17,11 @@ APP_DIR="$DIST_DIR/$APP_NAME"
 DMG_NAME="Android-UI-Inspector-${VERSION}-macos-arm64.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 
-./scripts/build-agent.sh
+./scripts/build-agent.sh --if-needed
 CARGO_RELEASE_FLAGS=(--release -p inspector-app)
+if [[ "${CI:-}" == "true" ]]; then
+  CARGO_RELEASE_FLAGS+=(--locked)
+fi
 if [[ "$(uname -s)" == "Darwin" ]]; then
   if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
     CARGO_RELEASE_FLAGS+=(--no-default-features)
@@ -34,6 +37,12 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$STAGE_DIR"
 
 cp "$ROOT_DIR/target/release/inspector-app" "$APP_DIR/Contents/MacOS/inspector-app"
 chmod +x "$APP_DIR/Contents/MacOS/inspector-app"
+
+ARCHS="$(lipo -archs "$APP_DIR/Contents/MacOS/inspector-app")"
+if [[ " ${ARCHS} " != *" arm64 "* ]]; then
+  echo "error: expected arm64 Mach-O slice, got '${ARCHS}'" >&2
+  exit 1
+fi
 
 if [[ -f "$ROOT_DIR/assets/icon/AppIcon.icns" ]]; then
   cp "$ROOT_DIR/assets/icon/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
@@ -60,6 +69,7 @@ rm -rf "$STAGE_DIR"
 (
   cd "$DIST_DIR"
   shasum -a 256 "$DMG_NAME" > SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
 )
 
 echo "Built release DMG: $DMG_PATH"

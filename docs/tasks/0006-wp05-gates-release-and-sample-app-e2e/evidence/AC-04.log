@@ -1,0 +1,68 @@
+[e2e-project] step=sample-app-and-probe-e2e mode=command ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; ./scripts/build-sample-app.sh --if-needed --install; adb shell am start -W -n com.example.inspectordemo/com.example.inspectordemo.MainActivity; cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo --tap-id btn_open_dialog --perf-slo; if cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo --quick --tap-id nonexistent_wp05_id; then echo '"'"'ERROR: expected missing tap-id to fail'"'"' >&2; exit 1; fi; echo '"'"'NEG_TAP_ID_FAILED_AS_EXPECTED'"'"''
+[build-sample-app] up-to-date (4fe8d26fb93b); skipping rebuild
+==> Installing sample-app debug & release APKs via adb (default device)
+Serving...
+All files should be loaded. Notifying the device.
+Performing Incremental Install
+Success
+Install command complete in 278 ms
+Serving...
+All files should be loaded. Notifying the device.
+Performing Incremental Install
+Success
+Install command complete in 263 ms
+Starting: Intent { cmp=com.example.inspectordemo/.MainActivity }
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+Status: ok
+LaunchState: UNKNOWN (0)
+Activity: com.example.inspectordemo/.MainActivity
+TotalTime: 0
+WaitTime: 192
+Complete
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.80s
+     Running `target/debug/examples/e2e --pkg com.example.inspectordemo --tap-id btn_open_dialog --perf-slo`
+=== Android UI Inspector E2E ===
+[1] Device: sdk gphone64 arm64 · emulator-5554 (arm64-v8a · API 37)
+[2] Target: com.example.inspectordemo (PID 4802, user 0)
+[3] JVMTI attach + Pong handshake (v1, hash=e7ba519f) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 34.4ms
+[Perf] Direct localabstract reconnect (zero adb forward): 3.3ms
+[4] Skeleton Snapshot OK in 25.3ms: 1 windows, 42 nodes, screen 1280x2856 @3x, shot=131KB
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 2.8ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=2.9ms, p95=3.4ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=9.0ms, p95=10.8ms
+[5] Hit-test verified at (282, 180)
+[6] Read-only guard verified
+[6b] Network RPC OK in 0.8ms: capturing=true, buffered_records=0, with_text_body=0
+[7] Live mutation + single-node reset verified
+[7b] Native ResetProperty single-property restore verified
+[8] CustomView mutation + reset verified (MetricCardView)
+[9] Received PageChanged push after tapping 'btn_open_dialog': ui_hierarchy_changed
+[Perf] WindowCollector fastPath=41/42 (97%), verifyMismatches=0
+[8b] AuiAgentNet logcat tag visibility verified
+=== E2E PASSED (target PID 4802 alive) ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running `target/debug/examples/e2e --pkg com.example.inspectordemo --quick --tap-id nonexistent_wp05_id`
+=== Android UI Inspector E2E ===
+[1] Device: sdk gphone64 arm64 · emulator-5554 (arm64-v8a · API 37)
+[2] Target: com.example.inspectordemo (PID 4802, user 0)
+[3] JVMTI attach + Pong handshake (v1, hash=e7ba519f) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 21.6ms
+[Perf] Direct localabstract reconnect (zero adb forward): 3.5ms
+[4] Skeleton Snapshot OK in 14.0ms: 1 windows, 42 nodes, screen 1280x2856 @3x, shot=131KB
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 1.2ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=1.4ms, p95=2.0ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=9.3ms, p95=18.2ms
+[5] Hit-test verified at (282, 180)
+[6] Read-only guard verified
+[6b] Network RPC OK in 0.9ms: capturing=true, buffered_records=0, with_text_body=0
+error: --tap-id 'nonexistent_wp05_id' not found among 40 visible on-screen nodes
+NEG_TAP_ID_FAILED_AS_EXPECTED
+
+[e2e-project] exit_code=0

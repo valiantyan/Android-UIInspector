@@ -1,136 +1,34 @@
-import { execFileSync } from 'node:child_process';
 import { describe, test as base } from '@e2e-dev/desktop';
 import { expect } from 'e2e';
 import {
+  DEFAULT_SAMPLE_PKG,
+  type DeviceGroundTruth,
+  connectWorkspace,
+  deviceButtonBySerial,
+  ensureAppRunning,
+  openReadyLauncher,
+  readClipboard,
+  readPid,
+  resolveDeviceGroundTruth,
+  runAdb,
+  triggerAppNetworkTraffic,
+} from './e2e-helpers.ts';
+import {
   cleanupIsolatedE2eConfig,
+  cleanupIsolatedE2eExportDir,
   resetIsolatedE2eConfig,
+  resetIsolatedE2eExportDir,
   snapshotHostConfig,
 } from './isolated-config.ts';
 
-const DEFAULT_PUBLIC_PKG = 'com.google.samples.apps.nowinandroid.demo.debug';
-
-interface EmulatorTruth {
-  readonly serial: string;
-  readonly pkg: string;
-  readonly pid: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-function runAdb(args: readonly string[]): string {
-  return execFileSync('adb', args, { encoding: 'utf8', timeout: 15_000 }).trim();
-}
-
-function readClipboard(): string {
-  return execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 5_000 });
-}
-
-function readPid(serial: string, pkg: string): number | null {
-  try {
-    const out = runAdb(['-s', serial, 'shell', 'pidof', pkg]);
-    const pid = Number.parseInt(out.split(/\s+/)[0] ?? '', 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function isAppForeground(serial: string, pkg: string): boolean {
-  try {
-    const out = runAdb(['-s', serial, 'shell', 'dumpsys', 'window', 'displays']);
-    return out
-      .split('\n')
-      .some((line) => line.includes('mCurrentFocus=') && line.includes(`${pkg}/`));
-  } catch {
-    return false;
-  }
-}
-
-function resolveLauncherActivity(serial: string, pkg: string): string | null {
-  try {
-    const out = runAdb(['-s', serial, 'shell', 'cmd', 'package', 'resolve-activity', '--brief', pkg]);
-    const component = out
-      .split('\n')
-      .map((line) => line.trim())
-      .find((line) => line.startsWith(`${pkg}/`));
-    return component ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function ensureAppRunning(serial: string, pkg: string): number {
-  let pid = readPid(serial, pkg);
-  if (pid !== null && isAppForeground(serial, pkg)) {
-    return pid;
-  }
-  const component = resolveLauncherActivity(serial, pkg);
-  if (component) {
-    runAdb(['-s', serial, 'shell', 'am', 'start', '-W', '-n', component]);
-  } else {
-    runAdb([
-      '-s',
-      serial,
-      'shell',
-      'monkey',
-      '-p',
-      pkg,
-      '-c',
-      'android.intent.category.LAUNCHER',
-      '1',
-    ]);
-  }
-  const deadline = Date.now() + 15_000;
-  while (Date.now() < deadline) {
-    pid = readPid(serial, pkg);
-    if (pid !== null && isAppForeground(serial, pkg)) {
-      return pid;
-    }
-  }
-  throw new Error(`Target public app ${pkg} failed to launch/foreground on ${serial}`);
-}
-
-function parseDisplaySize(serial: string): { width: number; height: number } {
-  const out = runAdb(['-s', serial, 'shell', 'wm', 'size']);
-  const m =
-    out.match(/Override size:\s*(\d+)x(\d+)/) ?? out.match(/Physical size:\s*(\d+)x(\d+)/);
-  if (!m) {
-    throw new Error(`Unable to parse wm size on ${serial}: ${out}`);
-  }
-  return {
-    width: Number.parseInt(m[1]!, 10),
-    height: Number.parseInt(m[2]!, 10),
-  };
-}
-
-function resolveEmulatorTruth(): EmulatorTruth {
-  const devicesOut = runAdb(['devices', '-l']);
-  const onlineLine = devicesOut
-    .split('\n')
-    .slice(1)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && /\sdevice(\s|$)/.test(line));
-  if (!onlineLine) {
-    throw new Error(`No online ADB device connected:\n${devicesOut}`);
-  }
-  const serial = onlineLine.split(/\s+/)[0]!;
-  const pkg = process.env.AUI_E2E_PKG?.trim() || DEFAULT_PUBLIC_PKG;
-  const pid = ensureAppRunning(serial, pkg);
-  const { width, height } = parseDisplaySize(serial);
-  return { serial, pkg, pid, width, height };
-}
-
-const test = base.extend<{ truth: EmulatorTruth }>({
+const test = base.extend<{ truth: DeviceGroundTruth }>({
   truth: async ({}, use) => {
     const hostBefore = snapshotHostConfig();
     resetIsolatedE2eConfig();
-    let truth: EmulatorTruth | null = null;
+    resetIsolatedE2eExportDir();
+    let truth: DeviceGroundTruth | null = null;
     try {
-      truth = resolveEmulatorTruth();
+      truth = resolveDeviceGroundTruth();
       expect(truth.serial.length).toBeGreaterThan(0);
       expect(truth.pid).toBeGreaterThan(0);
       await use(truth);
@@ -139,42 +37,12 @@ const test = base.extend<{ truth: EmulatorTruth }>({
         ensureAppRunning(truth.serial, truth.pkg);
       }
       cleanupIsolatedE2eConfig();
+      cleanupIsolatedE2eExportDir();
       const hostAfter = snapshotHostConfig();
       expect(hostAfter).toEqual(hostBefore);
     }
   },
 });
-
-async function connectPublicAppWorkspace(
-  app: { open: () => Promise<void> },
-  desktop: { window: (w: { title: string }) => Promise<{ title: () => Promise<string> }> },
-  screen: {
-    getByTestId: (id: string) => any;
-    getByRole: (role: string, name?: string | RegExp) => any;
-  },
-  truth: EmulatorTruth,
-): Promise<void> {
-  await app.open();
-  const mainWin = await desktop.window({ title: 'Android UI Inspector' });
-  expect(await mainWin.title()).toBe('Android UI Inspector');
-
-  await expect(screen.getByTestId('launcher-dev-0')).toContainText(truth.serial, {
-    timeout: 15_000,
-  });
-  const procBtn = screen
-    .getByRole('button', new RegExp(escapeRegExp(truth.pkg)))
-    .first();
-  await expect(procBtn).toBeVisible({ timeout: 15_000 });
-  await procBtn.tap();
-  await expect(screen.getByTestId('launcher-start-btn')).toContainText('开始调试', {
-    timeout: 15_000,
-  });
-  await screen.getByTestId('launcher-start-btn').tap();
-  await expect(screen.getByTestId('workspace-mode-badge')).toContainText('探针已挂载', {
-    timeout: 20_000,
-  });
-  await expect(screen.getByTestId('phone-screen-stage')).toBeVisible({ timeout: 10_000 });
-}
 
 describe('WP-02 desktop bug, concurrency, and resilience regressions', { platforms: ['macos'] }, () => {
   test('closing ADB window during device refresh never deadlocks main window scanning state', async ({
@@ -184,15 +52,8 @@ describe('WP-02 desktop bug, concurrency, and resilience regressions', { platfor
     truth,
   }) => {
     // Arrange
-    await app.open();
+    await openReadyLauncher(app, desktop, screen, truth);
     const mainWin = await desktop.window({ title: 'Android UI Inspector' });
-    expect(await mainWin.title()).toBe('Android UI Inspector');
-    await expect(screen.getByTestId('launcher-dev-0')).toContainText(truth.serial, {
-      timeout: 15_000,
-    });
-    await expect(screen.getByTestId('launcher-start-btn')).toContainText('开始调试', {
-      timeout: 15_000,
-    });
 
     // Act: repeat triggering device rescan from ADB child window and immediately closing it
     for (let round = 0; round < 2; round++) {
@@ -214,7 +75,7 @@ describe('WP-02 desktop bug, concurrency, and resilience regressions', { platfor
       await expect(screen.getByTestId('launcher-start-btn')).toContainText('开始调试', {
         timeout: 15_000,
       });
-      await expect(screen.getByTestId('launcher-dev-0')).toContainText(truth.serial, {
+      await expect(deviceButtonBySerial(screen, truth.serial)).toBeVisible({
         timeout: 10_000,
       });
     }
@@ -226,18 +87,22 @@ describe('WP-02 desktop bug, concurrency, and resilience regressions', { platfor
     screen,
     truth,
   }) => {
-    // Arrange: pause auto-sync so restoring layout width does not immediately trigger a follow-up
-    // PageChanged refresh that overwrites the transient status-bar confirmation text.
-    await connectPublicAppWorkspace(app, desktop, screen, truth);
+    // Arrange
+    await connectWorkspace(app, desktop, screen, truth);
     const autoSyncBtn = screen.getByTestId('btn-auto-sync');
     if (((await autoSyncBtn.textContent()) ?? '').includes('开')) {
       await autoSyncBtn.tap();
       await expect(autoSyncBtn).toContainText('自动同步: 关', { timeout: 10_000 });
     }
 
-    // Ensure an editable View node with `inc-width` is selected
     const incWidth = screen.getByTestId('inc-width');
-    if (!(await incWidth.isVisible())) {
+    if (truth.pkg === DEFAULT_SAMPLE_PKG) {
+      const searchBox = screen.getByRole('textbox', '搜索 ID / 类名 / 文案 (⌘F)');
+      await searchBox.fill('tv_app_title');
+      await expect(screen.getByTestId('tree-match-count')).toContainText('1 项', { timeout: 10_000 });
+      await screen.getByRole('treeitem', /tv_app_title/).first().tap();
+      await screen.getByTestId('btn-clear-tree-search').tap();
+    } else if (!(await incWidth.isVisible())) {
       const searchBox = screen.getByRole('textbox', '搜索 ID / 类名 / 文案 (⌘F)');
       await searchBox.fill('ComposeView');
       await expect(screen.getByTestId('tree-match-count')).toContainText('项', { timeout: 10_000 });
@@ -283,8 +148,8 @@ describe('WP-02 desktop bug, concurrency, and resilience regressions', { platfor
     screen,
     truth,
   }) => {
-    // Arrange: attach to public app and open Network window with >= 1 real captured request
-    await connectPublicAppWorkspace(app, desktop, screen, truth);
+    // Arrange
+    await connectWorkspace(app, desktop, screen, truth);
     const netWin = await desktop.waitForWindow(
       () => screen.getByTestId('btn-open-network-window').tap(),
       { timeout: 15_000 },
@@ -305,21 +170,7 @@ describe('WP-02 desktop bug, concurrency, and resilience regressions', { platfor
           capturedBeforeCrash = m ? Number.parseInt(m[2]!, 10) : 0;
           if (capturedBeforeCrash < 1 && interactions < 3) {
             interactions += 1;
-            const cx = Math.round(truth.width * 0.5);
-            const y1 = Math.round(truth.height * 0.75);
-            const y2 = Math.round(truth.height * 0.25);
-            runAdb([
-              '-s',
-              truth.serial,
-              'shell',
-              'input',
-              'swipe',
-              String(cx),
-              String(y1),
-              String(cx),
-              String(y2),
-              '250',
-            ]);
+            triggerAppNetworkTraffic(truth.serial, truth.pkg, truth.screenWidth, truth.screenHeight);
           }
           return capturedBeforeCrash;
         },

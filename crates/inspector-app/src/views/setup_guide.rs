@@ -167,6 +167,7 @@ pub fn render(
                                                         .id("setup-health-badge")
                                                         .role(Role::Status)
                                                         .accessibility_id("setup-health-badge")
+                                                        .aria_label(badge_text)
                                                         .px_2p5()
                                                         .py_0p5()
                                                         .rounded_full()

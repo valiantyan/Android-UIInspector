@@ -2,6 +2,7 @@ package com.example.inspectordemo;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
@@ -17,9 +18,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
     private int presetIndex = 0;
+    private final AtomicInteger batchCounter = new AtomicInteger(0);
     private static final String[] PRESETS = {
         "Apply Grid Preset",
         "Compact 4dp Active",
@@ -28,6 +31,8 @@ public class MainActivity extends Activity {
 
     private volatile ServerSocket demoServer;
     private volatile int demoPort = -1;
+    private AlertDialog activeDialog;
+    private TextView badgeLive;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -36,6 +41,7 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(Color.parseColor("#0B1220"));
         setContentView(R.layout.activity_main);
 
+        badgeLive = findViewById(R.id.badge_live);
         startDemoServerAndSeedTraffic();
 
         MetricCardView componentsCard = findViewById(R.id.metric_components);
@@ -54,22 +60,62 @@ public class MainActivity extends Activity {
             }
         });
 
+        View fireNetBtn = findViewById(R.id.btn_fire_network);
+        fireNetBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                fireDemoNetworkBatch(PRESETS[presetIndex]);
+            }
+        });
+
         View dialogBtn = findViewById(R.id.btn_open_dialog);
         dialogBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                new AlertDialog.Builder(MainActivity.this)
-                    .setTitle("Multi-Window Preview")
-                    .setMessage("This dialog demonstrates multi-window Z-order inspection.")
-                    .setPositiveButton("Close", null)
-                    .show();
+                showPreviewDialog();
             }
         });
+
+        handleTriggerIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleTriggerIntent(intent);
+    }
+
+    private void handleTriggerIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        if (intent.getBooleanExtra("fire_network", false)) {
+            fireDemoNetworkBatch(PRESETS[presetIndex]);
+        }
+        if (intent.getBooleanExtra("open_dialog", false)) {
+            showPreviewDialog();
+        }
+    }
+
+    private void showPreviewDialog() {
+        if (activeDialog != null && activeDialog.isShowing()) {
+            activeDialog.dismiss();
+        }
+        activeDialog = new AlertDialog.Builder(MainActivity.this)
+            .setTitle("Multi-Window Preview")
+            .setMessage("This dialog demonstrates multi-window Z-order inspection.")
+            .setPositiveButton("Close", null)
+            .show();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (activeDialog != null && activeDialog.isShowing()) {
+            activeDialog.dismiss();
+        }
+        activeDialog = null;
         ServerSocket srv = demoServer;
         demoServer = null;
         if (srv != null) {
@@ -131,8 +177,12 @@ public class MainActivity extends Activity {
                 }
             }
 
+            String statusLine = "HTTP/1.1 200 OK\r\n";
             String jsonBody;
-            if (requestLine.contains("/presets/apply")) {
+            if (requestLine.contains("/diagnostics/error")) {
+                statusLine = "HTTP/1.1 500 Internal Server Error\r\n";
+                jsonBody = "{\"code\":\"5000\",\"error\":\"simulated diagnostics failure\",\"retryable\":true}";
+            } else if (requestLine.contains("/presets/apply")) {
                 jsonBody = "{\"code\":\"0000\",\"message\":\"ok\",\"data\":{\"applied\":true,\"gridStepDp\":4,\"tokensUpdated\":24,\"theme\":\"dark-liquid-glass\",\"snapshotId\":\"snap_2026_14\"}}";
             } else if (requestLine.contains("/workspace/tokens")) {
                 jsonBody = "{\"code\":\"0000\",\"message\":\"ok\",\"data\":{\"workspace\":\"Aurora Studio\",\"sprint\":\"#14\",\"coveragePercent\":98,\"spacing\":{\"xs\":4,\"sm\":8,\"md\":16,\"lg\":24,\"xl\":32},\"typography\":{\"titleSp\":24,\"headingSp\":20,\"bodySp\":13,\"badgeSp\":11},\"components\":[{\"id\":\"hero_card\",\"type\":\"LinearLayout\",\"elevationDp\":6,\"status\":\"aligned\"},{\"id\":\"metric_components\",\"type\":\"MetricCardView\",\"count\":24,\"status\":\"aligned\"},{\"id\":\"metric_coverage\",\"type\":\"MetricCardView\",\"coverage\":\"98%\",\"status\":\"aligned\"}]}}";
@@ -142,7 +192,7 @@ public class MainActivity extends Activity {
 
             byte[] payload = jsonBody.getBytes(StandardCharsets.UTF_8);
             String respHeaders =
-                "HTTP/1.1 200 OK\r\n"
+                statusLine
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "X-Demo-Service: aurora-studio\r\n"
                 + "X-Trace-Id: demo-trace-0014\r\n"
@@ -157,24 +207,46 @@ public class MainActivity extends Activity {
     }
 
     private void fireDemoNetworkBatch(final String presetLabel) {
-        final int port = demoPort;
-        if (port <= 0) {
-            return;
-        }
         Thread clientThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                sendDemoRequest("GET", "http://127.0.0.1:" + port + "/api/v2/health/status", null);
+                int port = demoPort;
+                for (int i = 0; i < 40 && port <= 0; i++) {
+                    try {
+                        Thread.sleep(25);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    port = demoPort;
+                }
+                if (port <= 0) {
+                    return;
+                }
+                final int seq = batchCounter.incrementAndGet();
+                sendDemoRequest("GET", "http://127.0.0.1:" + port + "/api/v2/health/status?seq=" + seq, null);
                 sendDemoRequest(
                     "POST",
                     "http://127.0.0.1:" + port + "/api/v2/presets/apply",
-                    "{\"preset\":\"" + presetLabel + "\",\"gridStepDp\":4,\"livePreview\":true}"
+                    "{\"preset\":\"" + presetLabel + "\",\"gridStepDp\":4,\"livePreview\":true,\"seq\":" + seq + "}"
                 );
                 sendDemoRequest(
                     "GET",
-                    "http://127.0.0.1:" + port + "/api/v2/workspace/tokens?theme=dark&sprint=14",
+                    "http://127.0.0.1:" + port + "/api/v2/workspace/tokens?theme=dark&sprint=14&seq=" + seq,
                     null
                 );
+                sendDemoRequest(
+                    "GET",
+                    "http://127.0.0.1:" + port + "/api/v2/diagnostics/error?seq=" + seq,
+                    null
+                );
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (badgeLive != null) {
+                            badgeLive.setText("● LIVE · #" + seq);
+                        }
+                    }
+                });
             }
         }, "DemoHttpClient");
         clientThread.setDaemon(true);

@@ -9,6 +9,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use inspector_protocol::{NetworkRecord, NetworkState};
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -541,6 +542,37 @@ pub(super) fn render_reveal_export_btn(
         .into_any_element()
 }
 
+fn parse_export_dir_override<I, S>(args: I, env_val: Option<&OsStr>) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let arg_ref = arg.as_ref();
+        if arg_ref == OsStr::new("--export-dir") {
+            if let Some(next) = iter.next()
+                && !next.as_ref().is_empty()
+            {
+                return Some(PathBuf::from(next.as_ref()));
+            }
+            continue;
+        }
+        if let Some(s) = arg_ref.to_str()
+            && let Some(val) = s.strip_prefix("--export-dir=")
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    env_val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_direct_export_dir() -> Option<PathBuf> {
+    let env_val = std::env::var_os("AUI_EXPORT_DIR");
+    parse_export_dir_override(std::env::args_os().skip(1), env_val.as_deref())
+}
+
 impl NetworkWindowView {
     pub(super) fn start_export(&mut self, mode: NetworkExportMode, cx: &mut Context<Self>) {
         self.store.show_export_menu = false;
@@ -576,10 +608,49 @@ impl NetworkWindowView {
             exported_at_ms,
             tz_offset_ms,
         );
+        let direct_dir = resolve_direct_export_dir();
         let default_dir = default_export_dir();
         let req = ExportRequest { format, records };
 
         cx.notify();
+        if let Some(target_dir) = direct_dir {
+            cx.spawn(async move |this, cx| {
+                let mut path = target_dir.join(&suggested);
+                if path.extension().is_none() {
+                    path.set_extension(format.extension());
+                }
+                let write_path = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(parent) = write_path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("创建导出目录失败: {e}"))?;
+                        }
+                        write_export_file(&write_path, &req)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(count) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            this.store.set_export_success_toast(
+                                format!("✓ 已导出 {count} 条请求至 {name}"),
+                                path,
+                            );
+                        }
+                        Err(err) => this.store.set_toast(format!("导出失败: {err}"), true),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut path))) = rx.await else {
@@ -842,13 +913,13 @@ mod tests {
 
         assert_eq!(
             suggested_export_filename(
-                Some("com.vanso.music/wsdebug"),
+                Some("com.example.inspectordemo/demo"),
                 NetworkExportMode::Failed,
                 NetworkExportFormat::Excel,
                 1_700_000_000_123,
                 28_800_000
             ),
-            "network-com.vanso.music_wsdebug-failed-20231115-061320.xlsx"
+            "network-com.example.inspectordemo_demo-failed-20231115-061320.xlsx"
         );
         assert_eq!(
             suggested_export_filename(
@@ -918,5 +989,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_dir_override_prefers_cli_flag_then_env_and_ignores_empty() {
+        let cli_args = [
+            OsStr::new("--foo"),
+            OsStr::new("--export-dir"),
+            OsStr::new("/tmp/aui-cli-export"),
+        ];
+        assert_eq!(
+            parse_export_dir_override(cli_args, Some(OsStr::new("/tmp/aui-env-export"))),
+            Some(PathBuf::from("/tmp/aui-cli-export"))
+        );
+
+        let eq_args = [OsStr::new("--export-dir=/tmp/aui-eq-export")];
+        assert_eq!(
+            parse_export_dir_override(eq_args, None),
+            Some(PathBuf::from("/tmp/aui-eq-export"))
+        );
+
+        assert_eq!(
+            parse_export_dir_override(
+                [OsStr::new("--export-dir=")],
+                Some(OsStr::new("/tmp/aui-env-export"))
+            ),
+            Some(PathBuf::from("/tmp/aui-env-export"))
+        );
+
+        assert_eq!(
+            parse_export_dir_override(
+                [OsStr::new("--export-dir"), OsStr::new("")],
+                Some(OsStr::new(""))
+            ),
+            None
+        );
     }
 }

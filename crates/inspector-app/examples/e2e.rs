@@ -1,9 +1,9 @@
 //! Parameterized real-device E2E verification suite for Android UI Inspector.
 //!
 //! Usage:
-//!   cargo run -p inspector-app --example e2e -- [--pkg <package>] [--repo <android_repo>] [--tap-id <res_id>] [--quick]
+//!   cargo run -p inspector-app --example e2e -- [--serial <serial>] [--pkg <package>] [--repo <android_repo>] [--tap-id <res_id>] [--quick] [--perf-slo] [--reconnect-stress <N>]
 //!
-//! Environment fallbacks: `AUI_E2E_PKG`, `AUI_E2E_REPO`, `AUI_E2E_TAP_ID`.
+//! Environment fallbacks: `ANDROID_SERIAL`, `AUI_E2E_PKG`, `AUI_E2E_REPO`, `AUI_E2E_TAP_ID`.
 //! Never mutates the user's host `config.json`.
 
 use inspector_adb::{
@@ -16,16 +16,23 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const DEFAULT_SAMPLE_PKG: &str = "com.example.inspectordemo";
+
 struct Args {
+    serial: Option<String>,
     pkg: Option<String>,
     repo: Option<PathBuf>,
     tap_id: Option<String>,
     quick: bool,
+    perf_slo: bool,
     reconnect_stress: usize,
 }
 
 impl Args {
     fn parse() -> Self {
+        let mut serial = std::env::var("ANDROID_SERIAL")
+            .ok()
+            .filter(|s| !s.is_empty());
         let mut pkg = std::env::var("AUI_E2E_PKG").ok().filter(|s| !s.is_empty());
         let mut repo = std::env::var("AUI_E2E_REPO")
             .ok()
@@ -35,33 +42,50 @@ impl Args {
             .ok()
             .filter(|s| !s.is_empty());
         let mut quick = false;
+        let mut perf_slo = false;
         let mut reconnect_stress = 0usize;
 
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--pkg" => pkg = it.next(),
-                "--repo" => repo = it.next().map(PathBuf::from),
-                "--tap-id" => tap_id = it.next(),
+                "--serial" => {
+                    serial = Some(it.next().expect("--serial requires a value"));
+                }
+                "--pkg" => {
+                    pkg = Some(it.next().expect("--pkg requires a value"));
+                }
+                "--repo" => {
+                    repo = Some(PathBuf::from(it.next().expect("--repo requires a value")));
+                }
+                "--tap-id" => {
+                    tap_id = Some(it.next().expect("--tap-id requires a value"));
+                }
                 "--quick" => quick = true,
+                "--perf-slo" => perf_slo = true,
                 "--reconnect-stress" => {
                     reconnect_stress = it
                         .next()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(50);
+                        .expect("--reconnect-stress requires a count")
+                        .parse::<usize>()
+                        .expect("--reconnect-stress count must be a positive integer");
                 }
                 other if !other.starts_with('-') && pkg.is_none() => pkg = Some(other.to_string()),
                 other if !other.starts_with('-') && repo.is_none() => {
                     repo = Some(PathBuf::from(other))
                 }
-                _ => {}
+                unknown => {
+                    eprintln!("error: unknown argument '{unknown}'");
+                    std::process::exit(2);
+                }
             }
         }
         Self {
+            serial,
             pkg,
             repo,
             tap_id,
             quick,
+            perf_slo,
             reconnect_stress,
         }
     }
@@ -73,11 +97,18 @@ fn main() {
 
     // 1. Device & Debug Process Discovery
     let devices = list_devices().expect("list_devices failed");
-    let dev = devices
-        .iter()
-        .find(|d| d.is_online())
-        .expect("No online ADB device connected")
-        .clone();
+    let dev = match &args.serial {
+        Some(serial) => devices
+            .iter()
+            .find(|d| d.is_online() && d.serial == *serial)
+            .unwrap_or_else(|| panic!("Requested online ADB device '{serial}' not found"))
+            .clone(),
+        None => devices
+            .iter()
+            .find(|d| d.is_online())
+            .expect("No online ADB device connected")
+            .clone(),
+    };
     println!("[1] Device: {}", dev.display_label());
 
     let procs = list_processes(&dev.serial).expect("list_processes failed");
@@ -93,7 +124,11 @@ fn main() {
             .find(|p| p.package_name == *pkg)
             .unwrap_or_else(|| panic!("Debuggable process '{pkg}' not running"))
             .clone(),
-        None => debug_procs[0].clone(),
+        None => debug_procs
+            .iter()
+            .find(|p| p.package_name == DEFAULT_SAMPLE_PKG)
+            .cloned()
+            .unwrap_or_else(|| debug_procs[0].clone()),
     };
     println!(
         "[2] Target: {} (PID {}, user {})",
@@ -166,16 +201,20 @@ fn main() {
     let _ = list_processes(&dev.serial).expect("perf list_processes");
     let disc_ms = t_disc.elapsed().as_secs_f64() * 1000.0;
     println!("[Perf] Discovery (devices + processes + track-jdwp): {disc_ms:.1}ms");
-    assert!(
-        disc_ms < 150.0,
-        "Discovery SLO violated: {disc_ms:.1}ms >= 150.0ms"
-    );
+    if args.perf_slo {
+        assert!(
+            disc_ms < 150.0,
+            "Discovery SLO violated: {disc_ms:.1}ms >= 150.0ms"
+        );
+    }
 
     println!("[Perf] Direct localabstract reconnect (zero adb forward): {reuse_ms:.1}ms");
-    assert!(
-        reuse_ms < 25.0,
-        "Reconnect SLO violated: {reuse_ms:.1}ms >= 25.0ms"
-    );
+    if args.perf_slo {
+        assert!(
+            reuse_ms < 25.0,
+            "Reconnect SLO violated: {reuse_ms:.1}ms >= 25.0ms"
+        );
+    }
 
     let t_snap = Instant::now();
     let (snap, shot) = session.fetch_snapshot().expect("fetch_snapshot");
@@ -266,10 +305,12 @@ fn main() {
         "[Perf] On-demand GetNodeProperties: {props_ms:.1}ms ({} props)",
         sample_props.len()
     );
-    assert!(
-        props_ms < 25.0,
-        "GetNodeProperties SLO violated: {props_ms:.1}ms >= 25.0ms"
-    );
+    if args.perf_slo {
+        assert!(
+            props_ms < 25.0,
+            "GetNodeProperties SLO violated: {props_ms:.1}ms >= 25.0ms"
+        );
+    }
 
     // 20 consecutive skeleton snapshots WITHOUT screenshot (tree walk + FastJson + zlib)
     let mut tree_times = Vec::with_capacity(20);
@@ -285,10 +326,12 @@ fn main() {
     let tree_p50 = tree_times[tree_times.len() / 2];
     let tree_p95 = tree_times[(tree_times.len() * 95 / 100).min(tree_times.len() - 1)];
     println!("[Perf] 20x GetSnapshot (NO screenshot): p50={tree_p50:.1}ms, p95={tree_p95:.1}ms");
-    assert!(
-        tree_p50 < 25.0,
-        "GetSnapshot (no shot) p50 SLO violated: {tree_p50:.1}ms >= 25.0ms"
-    );
+    if args.perf_slo {
+        assert!(
+            tree_p50 < 25.0,
+            "GetSnapshot (no shot) p50 SLO violated: {tree_p50:.1}ms >= 25.0ms"
+        );
+    }
 
     // 20 consecutive skeleton snapshots WITH pipelined PixelCopy+JPEG
     let mut snap_times = Vec::with_capacity(20);
@@ -302,10 +345,12 @@ fn main() {
     let p50 = snap_times[snap_times.len() / 2];
     let p95 = snap_times[(snap_times.len() * 95 / 100).min(snap_times.len() - 1)];
     println!("[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50={p50:.1}ms, p95={p95:.1}ms");
-    assert!(
-        p50 < 50.0 && p95 < 80.0,
-        "GetSnapshot (with shot) SLO violated: p50={p50:.1}ms (limit 50), p95={p95:.1}ms (limit 80)"
-    );
+    if args.perf_slo {
+        assert!(
+            p50 < 50.0 && p95 < 80.0,
+            "GetSnapshot (with shot) SLO violated: p50={p50:.1}ms (limit 50), p95={p95:.1}ms (limit 80)"
+        );
+    }
 
     let pick_target = nodes
         .iter()
@@ -409,43 +454,6 @@ fn main() {
             );
         }
 
-        // 7. Optional Live Page Transition via `--tap-id`
-        if let Some(tap_id) = &args.tap_id
-            && let Some(btn) = nodes.iter().find(|n| {
-                n.res_id_name.as_deref() == Some(tap_id.as_str()) && is_on_screen(n, &snap)
-            })
-        {
-            while event_rx.try_recv().is_ok() {}
-            let tx = (btn.bounds.left + btn.bounds.right) / 2;
-            let ty = (btn.bounds.top + btn.bounds.bottom) / 2;
-            run_adb(&[
-                "-s",
-                &dev.serial,
-                "shell",
-                "input",
-                "tap",
-                &tx.to_string(),
-                &ty.to_string(),
-            ])
-            .expect("adb input tap");
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut got_event = false;
-            while Instant::now() < deadline {
-                if let Ok(SessionEvent::PageChanged { reason }) =
-                    event_rx.recv_timeout(Duration::from_millis(200))
-                {
-                    println!("[9] Received PageChanged push: {reason}");
-                    got_event = true;
-                    break;
-                }
-            }
-            assert!(
-                got_event,
-                "Expected PageChanged event after tapping {tap_id}"
-            );
-            let _ = run_adb(&["-s", &dev.serial, "shell", "input", "keyevent", "4"]);
-        }
-
         // 8. Optional Local Source Index Resolution
         if let Some(repo) = &args.repo {
             assert!(
@@ -478,6 +486,50 @@ fn main() {
                 repo.display()
             );
         }
+    }
+
+    // 7. Strict Live Page Transition via `--tap-id` (always enforced when explicitly requested)
+    if let Some(tap_id) = &args.tap_id {
+        let btn = nodes
+            .iter()
+            .find(|n| n.res_id_name.as_deref() == Some(tap_id.as_str()) && is_on_screen(n, &snap))
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "error: --tap-id '{tap_id}' not found among {} visible on-screen nodes",
+                    nodes.iter().filter(|n| is_on_screen(n, &snap)).count()
+                );
+                std::process::exit(1);
+            });
+        while event_rx.try_recv().is_ok() {}
+        let tx = (btn.bounds.left + btn.bounds.right) / 2;
+        let ty = (btn.bounds.top + btn.bounds.bottom) / 2;
+        run_adb(&[
+            "-s",
+            &dev.serial,
+            "shell",
+            "input",
+            "tap",
+            &tx.to_string(),
+            &ty.to_string(),
+        ])
+        .expect("adb input tap");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut got_event = false;
+        while Instant::now() < deadline {
+            if let Ok(SessionEvent::PageChanged { reason }) =
+                event_rx.recv_timeout(Duration::from_millis(200))
+            {
+                println!("[9] Received PageChanged push after tapping '{tap_id}': {reason}");
+                got_event = true;
+                break;
+            }
+        }
+        assert!(
+            got_event,
+            "Expected PageChanged event after tapping '{tap_id}'"
+        );
+        thread::sleep(Duration::from_millis(200));
+        let _ = run_adb(&["-s", &dev.serial, "shell", "input", "keyevent", "4"]);
     }
 
     // 8b. Verify WindowCollector O(1) coordinate fast-path parity & AuiAgentNet logcat visibility

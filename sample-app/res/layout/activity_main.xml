@@ -126,10 +126,27 @@
                     android:textStyle="bold" />
 
                 <TextView
+                    android:id="@+id/btn_fire_network"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginLeft="8dp"
+                    android:background="@drawable/bg_card"
+                    android:clickable="true"
+                    android:gravity="center"
+                    android:paddingLeft="12dp"
+                    android:paddingTop="12dp"
+                    android:paddingRight="12dp"
+                    android:paddingBottom="12dp"
+                    android:text="Send API"
+                    android:textColor="#38BDF8"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
                     android:id="@+id/btn_open_dialog"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginLeft="10dp"
+                    android:layout_marginLeft="8dp"
                     android:background="@drawable/bg_card"
                     android:clickable="true"
                     android:gravity="center"
@@ -301,5 +318,13 @@
                 android:textColor="#94A3B8"
                 android:textSize="13sp" />
         </LinearLayout>
+
+        <!-- Hidden marker node so E2E can deterministically verify "仅可见" tree filtering -->
+        <TextView
+            android:id="@+id/hidden_debug_marker"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Hidden Diagnostic Marker"
+            android:visibility="gone" />
     </LinearLayout>
 </ScrollView>

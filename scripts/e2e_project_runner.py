@@ -21,7 +21,21 @@ import task_contract
 VALID_MODES = {"desktop", "probe", "command"}
 STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 PROBE_PASS_RE = re.compile(r"=== E2E PASSED \(target PID \d+ alive\) ===")
-FORBIDDEN_DESKTOP_ARGS = {"--pass-with-no-tests", "--output"}
+FORBIDDEN_DESKTOP_ARGS = {
+    "--pass-with-no-tests",
+    "--output",
+    "-o",
+    "--grep",
+    "--grep-invert",
+    "--only",
+}
+FORBIDDEN_DESKTOP_PREFIXES = (
+    "--output=",
+    "-o=",
+    "--grep=",
+    "--grep-invert=",
+    "--only=",
+)
 DEFAULT_TIMEOUTS = {
     "desktop": 600.0,
     "probe": 600.0,
@@ -293,12 +307,25 @@ def load_e2e_plan(
                 errors.append(args_err)
                 continue
             bad_flag = next(
-                (a for a in args if a in FORBIDDEN_DESKTOP_ARGS or a.startswith("--output=")),
+                (
+                    a
+                    for a in args
+                    if a in FORBIDDEN_DESKTOP_ARGS
+                    or any(a.startswith(pref) for pref in FORBIDDEN_DESKTOP_PREFIXES)
+                ),
                 None,
             )
             if bad_flag is not None:
-                errors.append(f"{step_id}.args 禁止包含 '{bad_flag}'（输出目录与空跑校验由执行器托管）")
+                errors.append(f"{step_id}.args 禁止包含 '{bad_flag}'（输出目录、过滤与空跑校验由执行器托管）")
                 continue
+            if len(step_acs) > 1:
+                uncovered_desktop_pats = [ac for ac in step_acs if ac not in pass_patterns]
+                if uncovered_desktop_pats:
+                    errors.append(
+                        f"{step_id} (mode=desktop, 多 AC) 必须提供覆盖全部 ac_ids 的 pass_patterns"
+                        f"（缺失: {', '.join(uncovered_desktop_pats)}）"
+                    )
+                    continue
         elif mode == "probe":
             args, args_err = _validate_str_list(entry.get("args"), f"{step_id}.args", allow_empty=True)
             if args_err:
@@ -376,6 +403,41 @@ def _run_subprocess(
         return 127, "", f"启动命令失败: {exc}"
 
 
+def _find_disallowed_skip(run: dict) -> Optional[str]:
+    """Inspect report.json results/serialGroups for .only / focus / grep skips."""
+    skip_nodes: List[dict] = []
+
+    def _collect(item: object) -> None:
+        if not isinstance(item, dict):
+            return
+        skip_obj = item.get("skip")
+        if isinstance(skip_obj, dict):
+            skip_nodes.append(skip_obj)
+        for nested_key in ("attempts", "members"):
+            nested = item.get(nested_key)
+            if isinstance(nested, list):
+                for child in nested:
+                    _collect(child)
+
+    for top_key in ("results", "serialGroups"):
+        entries = run.get(top_key)
+        if isinstance(entries, list):
+            for entry in entries:
+                _collect(entry)
+
+    for skip in skip_nodes:
+        cause = str(skip.get("cause") or "").strip().lower()
+        reason = str(skip.get("reason") or "").strip()
+        reason_lower = reason.lower()
+        if cause == "only":
+            return 'skip.cause == "only"'
+        if cause == "filtered" and any(
+            marker in reason_lower for marker in (".only", "not focused", "--grep")
+        ):
+            return f'skip.cause == "filtered" ({reason})'
+    return None
+
+
 def _verify_desktop_report(report_path: Path) -> Tuple[bool, str]:
     if not report_path.is_file():
         return False, f"缺少 e2e 结构化报告 {report_path.name}，无法核验真实执行用例数"
@@ -404,6 +466,9 @@ def _verify_desktop_report(report_path: Path) -> Tuple[bool, str]:
         f"passed={counts['passed']} failed={counts['failed']} "
         f"flaky={counts['flaky']} skipped={counts['skipped']} interrupted={counts['interrupted']}"
     )
+    disallowed_skip = _find_disallowed_skip(run)
+    if disallowed_skip is not None:
+        return False, f"e2e 检测到聚焦/过滤跳过 ({disallowed_skip})，禁止使用 .only 或 --grep ({detail})"
     if status != "passed" or exit_code != 0:
         return False, f"e2e 运行状态非 passed ({detail})"
     if counts["executed"] < 1:
@@ -434,6 +499,22 @@ def _resolve_probe_cmd() -> List[str]:
     if override:
         return shlex.split(override)
     return ["cargo", "run", "-p", "inspector-app", "--example", "e2e", "--"]
+
+
+def _ensure_agent_probe_built(repo_root: Path, base_env: Dict[str, str]) -> Tuple[bool, str]:
+    if base_env.get("AUI_E2E_SKIP_AGENT_BUILD", "").strip() == "1":
+        return True, "AUI_E2E_SKIP_AGENT_BUILD=1，跳过探针增量校验"
+    override = base_env.get("AUI_E2E_AGENT_BUILD_CMD", "").strip()
+    argv = (
+        shlex.split(override)
+        if override
+        else [str(repo_root / "scripts" / "build-agent.sh"), "--if-needed"]
+    )
+    rc, output, err = _run_subprocess(argv, cwd=repo_root, env=base_env, timeout_sec=300.0)
+    if rc == 0 and err is None:
+        return True, f"探针增量构建校验通过 ({_format_cmd(argv)})"
+    tail = "\n".join(output.splitlines()[-20:]) if output else (err or "")
+    return False, f"探针增量构建失败 (exit={rc}): {tail}".strip()
 
 
 def _ensure_desktop_app_built(repo_root: Path, base_env: Dict[str, str]) -> Tuple[bool, str]:
@@ -474,6 +555,9 @@ def execute_plan(task_dir: Path, repo_root: Path) -> int:
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     base_env = dict(os.environ)
+    agent_build_checked = False
+    agent_build_ok = True
+    agent_build_msg = ""
     desktop_build_checked = False
     desktop_build_ok = True
     desktop_build_msg = ""
@@ -495,46 +579,64 @@ def execute_plan(task_dir: Path, repo_root: Path) -> int:
         rc = 0
         output = ""
 
+        if step.mode in ("desktop", "probe") and not agent_build_checked:
+            agent_build_checked = True
+            agent_build_ok, agent_build_msg = _ensure_agent_probe_built(repo_root, base_env)
+
         if step.mode == "desktop":
-            if not desktop_build_checked:
-                desktop_build_checked = True
-                desktop_build_ok, desktop_build_msg = _ensure_desktop_app_built(repo_root, base_env)
-            if not desktop_build_ok:
+            if not agent_build_ok:
                 rc = 1
-                step_fail_reason = desktop_build_msg
+                step_fail_reason = agent_build_msg
             else:
-                e2e_tmp_root = repo_root / ".e2e"
-                e2e_tmp_root.mkdir(parents=True, exist_ok=True)
-                report_dir_ctx = tempfile.TemporaryDirectory(
-                    prefix=f"run-{step.step_id}-",
-                    dir=e2e_tmp_root,
-                )
-                argv = _resolve_desktop_cmd(repo_root)
-                if step.test:
-                    argv.append(step.test)
+                if not desktop_build_checked:
+                    desktop_build_checked = True
+                    desktop_build_ok, desktop_build_msg = _ensure_desktop_app_built(repo_root, base_env)
+                if not desktop_build_ok:
+                    rc = 1
+                    step_fail_reason = desktop_build_msg
+                else:
+                    e2e_tmp_root = repo_root / ".e2e"
+                    e2e_tmp_root.mkdir(parents=True, exist_ok=True)
+                    report_dir_ctx = tempfile.TemporaryDirectory(
+                        prefix=f"run-{step.step_id}-",
+                        dir=e2e_tmp_root,
+                    )
+                    argv = _resolve_desktop_cmd(repo_root)
+                    if step.test:
+                        argv.append(step.test)
+                    argv.extend(step.args)
+                    out_dir_abs = str(Path(report_dir_ctx.name).resolve())
+                    argv.extend(["--output", out_dir_abs])
+                    rc, output, exec_err = _run_subprocess(
+                        argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec
+                    )
+                    if exec_err:
+                        step_fail_reason = exec_err
+                    elif rc != 0:
+                        step_fail_reason = f"desktop E2E 退出码非 0 (exit={rc})"
+                    else:
+                        ok_rep, rep_detail = _verify_desktop_report(
+                            Path(report_dir_ctx.name) / "report.json"
+                        )
+                        extra_footer = f"[e2e-project] report.json: {rep_detail}"
+                        if not ok_rep:
+                            step_fail_reason = rep_detail
+        elif step.mode == "probe":
+            if not agent_build_ok:
+                rc = 1
+                step_fail_reason = agent_build_msg
+            else:
+                argv = _resolve_probe_cmd()
                 argv.extend(step.args)
-                out_dir_abs = str(Path(report_dir_ctx.name).resolve())
-                argv.extend(["--output", out_dir_abs])
-                rc, output, exec_err = _run_subprocess(argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec)
+                rc, output, exec_err = _run_subprocess(
+                    argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec
+                )
                 if exec_err:
                     step_fail_reason = exec_err
                 elif rc != 0:
-                    step_fail_reason = f"desktop E2E 退出码非 0 (exit={rc})"
-                else:
-                    ok_rep, rep_detail = _verify_desktop_report(Path(report_dir_ctx.name) / "report.json")
-                    extra_footer = f"[e2e-project] report.json: {rep_detail}"
-                    if not ok_rep:
-                        step_fail_reason = rep_detail
-        elif step.mode == "probe":
-            argv = _resolve_probe_cmd()
-            argv.extend(step.args)
-            rc, output, exec_err = _run_subprocess(argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec)
-            if exec_err:
-                step_fail_reason = exec_err
-            elif rc != 0:
-                step_fail_reason = f"probe E2E 退出码非 0 (exit={rc})"
-            elif not PROBE_PASS_RE.search(output):
-                step_fail_reason = "probe E2E 日志缺少通过标记 '=== E2E PASSED (target PID ... alive) ==='"
+                    step_fail_reason = f"probe E2E 退出码非 0 (exit={rc})"
+                elif not PROBE_PASS_RE.search(output):
+                    step_fail_reason = "probe E2E 日志缺少通过标记 '=== E2E PASSED (target PID ... alive) ==='"
         else:
             argv = list(step.argv)
             rc, output, exec_err = _run_subprocess(argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec)
@@ -545,6 +647,12 @@ def execute_plan(task_dir: Path, repo_root: Path) -> int:
 
         if report_dir_ctx is not None:
             report_dir_ctx.cleanup()
+
+        # Detect 0-test runner signatures strictly on raw command output BEFORE appending [e2e-project] metadata.
+        log_path.write_text(output, encoding="utf-8")
+        zero_reason = task_contract.detect_zero_test_log(log_path)
+        if step_fail_reason is None and zero_reason is not None:
+            step_fail_reason = f"证据日志命中 0 用例空跑特征 ({zero_reason})"
 
         header_lines = [
             f"[e2e-project] step={step.step_id} mode={step.mode} ac_ids={','.join(step.ac_ids)}",
@@ -563,10 +671,6 @@ def execute_plan(task_dir: Path, repo_root: Path) -> int:
 
         full_log = "\n".join(header_lines) + (output if output.endswith("\n") or not output else output + "\n") + "\n".join(footer_lines) + "\n"
         log_path.write_text(full_log, encoding="utf-8")
-
-        zero_reason = task_contract.detect_zero_test_log(log_path)
-        if step_fail_reason is None and zero_reason is not None:
-            step_fail_reason = f"证据日志命中 0 用例空跑特征 ({zero_reason})"
 
         for ac_id in step.ac_ids:
             ac_fail = step_fail_reason
