@@ -1,8 +1,131 @@
-# e2e 测试执行规范
+# 本地 E2E 证据契约与测试执行规范
+
+本文件融合两部分规范：
+- **第一部分（AgentScaffold 证据契约与 `e2e-project.sh` 调度）**：规定本地执行 `./scripts/e2e.sh <task-dir>`、`e2e-plan.json` 映射、`evidence/` 证据格式与 `05-e2e-report.md` 防伪校验；CI 不在云端启动真机重跑 E2E，而是逐字节核验报告与证据哈希。
+- **第二部分（Android-UIInspector 用例编写与执行红线）**：规定 `@e2e-dev/desktop` / 探针 E2E 用例的 AAA 结构、等待策略、断言优先级、失败分类与反作弊熔断。
+
+---
+
+# 第一部分：本地 E2E 证据契约与调度（AgentScaffold + `e2e-plan.json`）
+
+## 1. 统一执行入口
+
+```bash
+./scripts/e2e.sh docs/tasks/<id>-<slug>
+```
+
+工作流程：
+1. 若 `04-acceptance.md` 包含 `verify: e2e` 项，`./scripts/e2e.sh` 会先清理旧的 `evidence/e2e-results.json`（防残留过期通过记录），随后调用 `./scripts/e2e-project.sh <task-dir>`（委托给 `scripts/e2e_project_runner.py`）。
+2. `e2e_project_runner.py` 读取 `<task-dir>/e2e-plan.json`，校验其严格覆盖全部 `verify: e2e` 项后顺序执行所有步骤，落盘非空日志文件与 `evidence/e2e-results.json`。
+3. `./scripts/e2e.sh` 调用 `python3 scripts/generate-e2e-report.py <task-dir>`，依据 `04-acceptance.md` 与 `evidence/` 确定性渲染 `05-e2e-report.md`（带 SHA-256 摘要）。
+
+> 混合 `e2e` + `manual` 任务建议：优先完成 `evidence/manual-signoff.json` 签收后再执行 `./scripts/e2e.sh`；若已在当前最终代码上跑通 E2E 且仅后补了人工签收文件，可直接运行 `python3 scripts/generate-e2e-report.py <task-dir>` 重渲染 `05-e2e-report.md`（随后运行 `./scripts/check.sh` 复核）。
+
+## 2. 任务级声明式执行计划（`<task-dir>/e2e-plan.json`）
+
+每个包含 `verify: e2e` 条目的任务目录必须提供 `e2e-plan.json`，声明每个 `AC-xx` 对应的真实 E2E 执行步骤（允许单步覆盖多条 `AC-xx`，避免桌面 App 重复冷启）：
+
+```json
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "desktop-adb-window",
+      "mode": "desktop",
+      "ac_ids": ["AC-01", "AC-02"],
+      "test": "tests/adb-command-center.e2e.ts",
+      "args": [],
+      "pass_patterns": {
+        "AC-01": "opens from Launcher",
+        "AC-02": "guards destructive actions"
+      },
+      "summaries": {
+        "AC-01": "ADB 命令中心窗口启动与基础命令执行通过",
+        "AC-02": "高危命令二次确认拦截通过"
+      }
+    },
+    {
+      "id": "probe-smoke",
+      "mode": "probe",
+      "ac_ids": ["AC-03"],
+      "args": ["--pkg", "dev.aui.sample", "--quick"],
+      "summary": "JVMTI 探针挂载复用与快照冒烟通过"
+    },
+    {
+      "id": "custom-contract",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": ["cargo", "test", "-p", "inspector-protocol", "--", "--nocapture"],
+      "pass_pattern": "test result: ok\\. [1-9]\\d* passed; 0 failed",
+      "summary": "协议契约集成测试通过"
+    }
+  ]
+}
+```
+
+### 支持的 3 种模式与强制防空跑校验
+
+| 模式 (`mode`) | 执行方式 | 必填字段 | 强制通过校验（严禁仅凭退出码 0 判 PASS） |
+| --- | --- | --- | --- |
+| `desktop` | 首次命中自动执行一次 `./scripts/build-desktop-app.sh`（可设 `AUI_E2E_SKIP_BUILD=1` 跳过），随后运行 `npx e2e run [test] [args...] --output <tmp>` | `id`, `ac_ids`（可选 `test`, `args`, `pass_pattern`, `pass_patterns`） | 退出码为 0 + 校验 `report.json`：`run.status == "passed"`、`executed >= 1`、`passed == executed`、`failed == 0`、`interrupted == 0`、`skipped == 0`、`flaky == 0` + 0 用例日志扫描 + 可选正则；`args` 禁止传入 `--pass-with-no-tests` 或 `--output` |
+| `probe` | 执行 `cargo run -p inspector-app --example e2e -- [args...]` | `id`, `ac_ids`（可选 `args`, `pass_pattern`, `pass_patterns`） | 退出码为 0 + 日志命中 `=== E2E PASSED (target PID <pid> alive) ===` + 0 用例日志扫描 + 可选正则 |
+| `command` | 直接执行参数数组 `argv`（禁用 shell 拼接） | `id`, `ac_ids`, `argv`, 以及覆盖全部 `ac_ids` 的 `pass_pattern` 或 `pass_patterns` | 退出码为 0 + 0 用例日志扫描 + 必须命中对应 `pass_pattern` / `pass_patterns[ac_id]` |
+
+通用约束：
+- `e2e-plan.json` 必须**精确覆盖** `04-acceptance.md` 中所有 `verify: e2e` 条目（不可遗漏、不可重复、不可包含 `manual` 条目）。
+- 日志默认落盘路径：单 AC 步骤为 `evidence/<AC-ID>.log`，多 AC 步骤为 `evidence/<step-id>.log`（也可通过 `log` 自定义，但必须位于 `evidence/` 内且禁止 `..` 与保留清单名）。
+- **失败不中断**：某一步失败时记录真实 `FAIL` 状态与原因并继续跑完其余步骤，以便 `05-e2e-report.md` 一次性呈现完整结果矩阵，最终脚本返回非零退出码。
+
+## 3. 证据文件契约与防伪校验
+
+### `evidence/e2e-results.json`（由 `e2e-project.sh` 自动写入，覆盖全部 `verify: e2e`）
+
+```json
+{
+  "runner": "desktop+probe",
+  "command": "./scripts/e2e-project.sh docs/tasks/0001-example",
+  "executed_at": "2026-12-30T12:00:00Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/desktop-adb-window.log",
+      "summary": "ADB 命令中心窗口启动与基础命令执行通过"
+    }
+  ]
+}
+```
+
+### `evidence/manual-signoff.json`（仅当存在经人工批准的 `verify: manual` 条目时必需）
+
+```json
+{
+  "results": [
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "verified_by": "@valiantyan",
+      "verified_at": "2026-12-30",
+      "evidence": "evidence/AC-02-manual.md",
+      "summary": "已在真机核验视觉间距"
+    }
+  ]
+}
+```
+
+约束与防伪机制（由 `scripts/verify-tasks.py` 机械拦截）：
+1. 默认所有 `AC-xx` 必须为 `e2e`；仅在 `02-requirements.md` 与 `04-acceptance.md` 冻结阶段经人工显式批准并填写非占位 `人工豁免理由` 时才允许 `manual`，严禁 Agent 擅自降级。
+2. 证据路径必须位于 `<task-dir>/evidence/` 内、真实存在、非空，且不得指向 `e2e-results.json` 或 `manual-signoff.json` 自身。
+3. CI 与 `./scripts/check.sh` 会重跑渲染并与 `05-e2e-report.md` 做**逐字节比对**，同时重新校验所有证据文件的 **SHA-256** 摘要、全 `PASS` 状态及 0 用例空跑特征。
+4. 高并发 / 时序敏感类 E2E 建议在执行命令中增加多轮校验（如 `e2e run --repeat-each`）并做一次破坏核心不变量的反证测试，确保用例不会永远返回绿灯。
+
+---
+
+# 第二部分：E2E 用例编写、断言与失败处理规范（Android-UIInspector）
 
 ## 0. 动手之前
 - 查阅项目已安装版本的文档或类型定义（如 `node_modules/e2e/docs` 或对应 `.d.ts` 文件），不凭记忆猜 API。
-- 参照项目现有的用例、Fixture 和配置，沿用已有写法。
+- 参照项目现有的用例、Fixture 和配置（`tests/*.e2e.ts`、`e2e.config.ts`），沿用已有写法。
 - 仅在测试环境运行，禁止连接生产环境；发邮件、支付等外部副作用使用测试替身。
 
 ## 1. 结构与隔离（Arrange / Cleanup）
@@ -33,7 +156,7 @@
 - 只证明被检查的对象：页面预览正确不代表下载文件或邮件内容正确，需分别验证。
 
 ## 4. 验证
-- 写完先单跑当前文件（如 `npx e2e run <文件路径>`，以项目脚本为准），通过后再视情况跑相关套件。
+- 写完先单跑当前文件（如 `npx e2e run <文件路径>`），通过后再通过 `./scripts/e2e.sh docs/tasks/<id>-<slug>` 生成正式证据与报告。
 - 仅对高风险的纯 AI 断言，在必要时临时改错预期值做反向验证；还原后必须检查 `git diff` 确认无残留改动。
 
 ## 5. 失败处理
