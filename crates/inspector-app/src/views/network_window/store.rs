@@ -1,3 +1,4 @@
+use super::export::ExportFilterContext;
 use super::json_tree::{
     JsonTreeRow, ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
     MethodFilter, PLAIN_LINE_WRAP_CHARS, collect_expandable_json_paths, compute_list_sync_action,
@@ -7,6 +8,7 @@ use super::json_tree::{
 use inspector_protocol::{CurlDisplayLine, NetworkRecord};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Threshold above which JSON parsing / plain-line wrapping is offloaded off the GPUI main thread.
@@ -98,6 +100,9 @@ pub(super) struct NetworkWindowStore {
     pub(super) resp_cache: HashMap<u64, CachedResponseEntry>,
     pub(super) curl_cache: HashMap<u64, CachedCurlEntry>,
     pub(super) toast_text: Option<String>,
+    pub(super) toast_is_error: bool,
+    pub(super) last_export_path: Option<PathBuf>,
+    pub(super) show_export_menu: bool,
 }
 
 impl Default for NetworkWindowStore {
@@ -121,6 +126,9 @@ impl Default for NetworkWindowStore {
             resp_cache: HashMap::new(),
             curl_cache: HashMap::new(),
             toast_text: None,
+            toast_is_error: false,
+            last_export_path: None,
+            show_export_menu: false,
         }
     }
 }
@@ -153,9 +161,95 @@ impl NetworkWindowStore {
         self.curl_cache.clear();
         self.active_match_cursor = 0;
         self.pending_scroll_to_match = false;
+        self.show_export_menu = false;
         if clear_toast {
             self.toast_text = None;
+            self.toast_is_error = false;
+            self.last_export_path = None;
         }
+    }
+
+    pub(super) fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast_text = Some(text.into());
+        self.toast_is_error = is_error;
+        self.last_export_path = None;
+    }
+
+    pub(super) fn set_export_success_toast(&mut self, text: String, path: PathBuf) {
+        self.toast_text = Some(text);
+        self.toast_is_error = false;
+        self.last_export_path = Some(path);
+    }
+
+    pub(super) fn is_view_filtered_or_pinned(&self) -> bool {
+        let search_active = !self.search_text.trim().is_empty();
+        self.method_filter != MethodFilter::All
+            || (search_active && self.only_matches)
+            || self.pinned_request_id.is_some()
+    }
+
+    pub(super) fn filter_context(&self) -> ExportFilterContext {
+        let query = self.search_text.trim();
+        ExportFilterContext {
+            method: self.method_filter.label().to_string(),
+            search: (!query.is_empty()).then(|| query.to_string()),
+            only_matches: self.only_matches,
+            pinned: self.pinned_request_id.is_some(),
+        }
+    }
+
+    pub(super) fn visible_filter_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.pinned_request_id.is_some() {
+            parts.push("已固定".to_string());
+        }
+        if self.method_filter != MethodFilter::All {
+            parts.push(self.method_filter.label().to_string());
+        }
+        let query = self.search_text.trim();
+        if !query.is_empty() && self.only_matches {
+            parts.push(format!("匹配\"{query}\""));
+        }
+        if parts.is_empty() {
+            "当前列表视图".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    pub(super) fn current_visible_records(
+        &self,
+        live_records: &[Arc<NetworkRecord>],
+    ) -> Vec<Arc<NetworkRecord>> {
+        let frozen_slice = if self.pinned_request_id.is_some() && !self.frozen_records.is_empty() {
+            Some(self.frozen_records.as_slice())
+        } else {
+            None
+        };
+        let (source_records, _) = resolve_source_records(live_records, frozen_slice);
+        let query = self.search_text.trim();
+        let search_active = !query.is_empty();
+        let query_tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        source_records
+            .into_iter()
+            .filter(|rec| {
+                if !self.method_filter.matches(&rec.method) {
+                    return false;
+                }
+                if search_active
+                    && self.only_matches
+                    && !matches_network_url_tokens(rec, &query_tokens)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect()
     }
 
     /// Single truth entry point reconciling local caches, Pin Freeze, and filter state with
@@ -390,13 +484,13 @@ impl NetworkWindowStore {
             self.frozen_records = snapshot;
         }
         self.pinned_request_id = Some(request_id);
-        self.toast_text = Some("📌 已固定当前视图，新请求不会引起列表闪烁滚动".into());
+        self.set_toast("📌 已固定当前视图，新请求不会引起列表闪烁滚动", false);
     }
 
     pub(super) fn unpin(&mut self) {
         self.pinned_request_id = None;
         self.frozen_records.clear();
-        self.toast_text = Some("已取消固定，列表已恢复实时同步".into());
+        self.set_toast("已取消固定，列表已恢复实时同步", false);
     }
 
     pub(super) fn ensure_cached_curl(
@@ -762,5 +856,57 @@ mod tests {
         assert!(store.expanded_header_ids.contains(&2));
         assert!(store.expanded_json_paths.contains_key(&2));
         assert!(store.json_expand_gens.contains_key(&2));
+    }
+
+    #[test]
+    fn visible_export_records_respect_method_search_only_matches_and_pin_freeze() {
+        let mut store = NetworkWindowStore::default();
+        let mut r3 = (*sample_rec(3, "https://api.example.com/messages/unread")).clone();
+        r3.method = "GET".into();
+        let r3 = Arc::new(r3);
+        let mut r2 = (*sample_rec(2, "https://api.example.com/messages/send")).clone();
+        r2.method = "POST".into();
+        let r2 = Arc::new(r2);
+        let mut r1 = (*sample_rec(1, "https://api.example.com/profile")).clone();
+        r1.method = "GET".into();
+        let r1 = Arc::new(r1);
+        let live = vec![r3.clone(), r2.clone(), r1.clone()];
+
+        assert!(!store.is_view_filtered_or_pinned());
+        assert_eq!(store.current_visible_records(&live).len(), 3);
+
+        // Method filter + search with only_matches=true
+        store.method_filter = MethodFilter::Get;
+        store.search_text = "messages".into();
+        store.only_matches = true;
+        assert!(store.is_view_filtered_or_pinned());
+        let visible = store.current_visible_records(&live);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].request_id, 3);
+        assert_eq!(store.visible_filter_summary(), "GET · 匹配\"messages\"");
+
+        // Pin freeze holds snapshot order even after newer live records arrive
+        store.method_filter = MethodFilter::All;
+        store.search_text.clear();
+        store.only_matches = false;
+        store.toggle_pin(1, vec![r2.clone(), r1.clone()]);
+        assert!(store.is_view_filtered_or_pinned());
+        let pinned_visible = store.current_visible_records(&live);
+        assert_eq!(
+            pinned_visible
+                .iter()
+                .map(|r| r.request_id)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        // Export success toast & reset cleanup
+        store.show_export_menu = true;
+        store.set_export_success_toast("ok".into(), PathBuf::from("/tmp/out.json"));
+        assert!(store.last_export_path.is_some());
+        store.reset_all(true);
+        assert!(!store.show_export_menu);
+        assert!(store.last_export_path.is_none());
+        assert!(store.toast_text.is_none());
     }
 }

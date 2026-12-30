@@ -1,8 +1,10 @@
+mod export;
 mod json_tree;
 mod request_card;
 mod response_view;
 mod store;
 
+use self::export::{render_export_control, render_reveal_export_btn};
 use self::json_tree::{ListSyncAction, MethodFilter};
 use self::request_card::{CardRenderCtx, render_request_card};
 use self::store::{
@@ -134,7 +136,8 @@ impl NetworkWindowView {
 
     pub(super) fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.store.toast_text = Some(format!("✓ 已复制{label}到剪贴板"));
+        self.store
+            .set_toast(format!("✓ 已复制{label}到剪贴板"), false);
         cx.notify();
     }
 
@@ -299,7 +302,12 @@ impl NetworkWindowView {
         }
     }
 
-    fn render_header_bar(&self, snap: &AppSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header_bar(
+        &self,
+        snap: &AppSnapshot,
+        shown_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = snap.p;
         let (state_label, state_bg, state_border, state_fg) = if !snap.is_connected {
             ("○ 未连接", p.red_soft_bg, p.red_soft_border, p.red_text)
@@ -328,6 +336,15 @@ impl NetworkWindowView {
         let capturing = snap.capturing;
         let app_for_pause = self.app.clone();
         let app_for_clear = self.app.clone();
+        let has_records = snap.total_records > 0 || self.store.pinned_request_id.is_some();
+        let export_control = render_export_control(
+            p,
+            &self.store,
+            &snap.live_records,
+            has_records,
+            shown_count,
+            cx,
+        );
 
         div()
             .flex_shrink_0()
@@ -414,14 +431,15 @@ impl NetworkWindowView {
                             });
                         },
                     ))
+                    .child(export_control)
                     .child(action_btn(
                         p,
                         "btn-net-clear",
                         "清空",
                         GlassBtnKind::TintDanger,
-                        snap.total_records > 0 || self.store.pinned_request_id.is_some(),
+                        has_records,
                         cx.listener(move |this, _, _, cx| {
-                            this.store.reset_all(false);
+                            this.store.reset_all(true);
                             this.resp_scroll_handles.clear();
                             this.list_state.reset(0);
                             app_for_clear.update(cx, |app, cx| {
@@ -742,11 +760,17 @@ impl NetworkWindowView {
         total_records: usize,
         hidden_new_count: usize,
         total_body_bytes: usize,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let status_label = self.store.toast_text.clone().unwrap_or_else(|| {
             "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「📌 固定」冻结防跳动"
                 .into()
         });
+        let reveal_btn = self
+            .store
+            .last_export_path
+            .clone()
+            .map(|export_path| render_reveal_export_btn(p, export_path, cx));
         let counter_str = if hidden_new_count > 0 {
             format!(
                 "{shown_count} / {total_records} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB",
@@ -772,18 +796,29 @@ impl NetworkWindowView {
             .text_xs()
             .child(
                 div()
-                    .id("net-status-toast")
-                    .role(Role::Status)
-                    .accessibility_id("net-status-toast")
-                    .aria_label(status_label.clone())
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .min_w_0()
-                    .truncate()
-                    .text_color(if self.store.toast_text.is_some() {
-                        p.green_text
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(status_label),
+                    .flex_1()
+                    .child(
+                        div()
+                            .id("net-status-toast")
+                            .role(Role::Status)
+                            .accessibility_id("net-status-toast")
+                            .aria_label(status_label.clone())
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if self.store.toast_is_error {
+                                p.red_text
+                            } else if self.store.toast_text.is_some() {
+                                p.green_text
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(status_label),
+                    )
+                    .children(reveal_btn),
             )
             .child(
                 div()
@@ -855,7 +890,7 @@ impl Render for NetworkWindowView {
         let active_row_idx = outcome.active_row_idx;
         let pinned_request_id = self.store.pinned_request_id;
 
-        let header_bar = self.render_header_bar(&snap, cx);
+        let header_bar = self.render_header_bar(&snap, shown_count, cx);
         let fallback_banner = snap.is_read_only.then(|| {
             div()
                 .flex_shrink_0()
@@ -877,6 +912,7 @@ impl Render for NetworkWindowView {
             snap.total_records,
             outcome.hidden_new_count,
             snap.total_body_bytes,
+            cx,
         );
 
         let list_content = if outcome.display_rows.is_empty() {
