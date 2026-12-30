@@ -53,6 +53,7 @@
   确保 `bash -n`、探针产物校验、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过（退出码为 0）。
 - 若修改了 `agent-native/` 或 `agent-android/`，必须显式重新运行 `./scripts/build-agent.sh` 验证三架构 `.so` 与 `aui_agent.dex` 均编译无误。
 - 新增非平凡逻辑（协议解析、ADB 输出解析、属性解析、源码匹配、状态机边界）必须附带可脱离设备与窗口运行的单元测试。
+- **逃逸缺陷 Shift Left 与临时撤销反证**：修复用户反馈或真机逃逸的 Bug 时，必须将最小可脱离真机运行的回归检查前移至 `./scripts/check.sh`（如 `AgentPureSelfTest` 的 Host-JVM 反射仿真 + Java→Rust 契约夹具或 Rust 单元测试），并通过「临时撤销核心修复 → 运行 `./scripts/check.sh` / 目标单测确认红灯捕获 → 恢复修复并全量复验」证明检查真实有效。
 - **性能与内存回归门禁（按命中范围强制触发）**：当改动涉及桌面渲染热路径 / 滚动列表 / 高频事件循环（`crates/inspector-app/src/views/`、`state/events.rs`）、缓存/队列/大对象持有逻辑，或端侧探针 Hook / 采集与常驻线程（`agent-android/`、`agent-native/`）时，提交前必须完成以下验证（纯文档、配置或静态文案改动跳过）：
   1. **卡顿与流畅度**：对照 `docs/invariants.md` 第 6 节核查热路径无全量深拷贝、无折叠项重复解析与无关高频重绘，并为大负载边界（如大列表同步、预算淘汰、长响应截断/软换行）补充单元测试；实机在大量数据下连续快速滑动、展开/收起及搜索跳转无明显掉帧或卡死。
   2. **内存泄漏与资源回收**：核查新增缓存、队列与按项 Map 在收起/清空/淘汰/断连时全部对称释放；实机在连续刷新/抓包、反复开关窗口与清空前后分别采样宿主 RSS（`ps -o rss= -p <pid>`）与目标进程内存（`adb shell dumpsys meminfo <pkg>`），确认内存回落稳定、无单调上涨及线程/FD 泄漏。
@@ -82,6 +83,7 @@
   ```bash
   gh pr checks --watch
   ```
+- **云端 CI 排队拥堵处理**：若 `macOS agent / fmt / clippy / test` 因 GitHub hosted `macos-latest` runner 容量紧张连续 2 次排队满 10 分钟仍未启动或被取消（`steps: []`），**严禁静默绕过 CI 直接合入**；必须如实报告排队超时状态，由用户明确选择「继续等待/重试云端 CI」或「基于本机全量 `./scripts/build-agent.sh` + `./scripts/check.sh` + E2E 绿灯合入并执行 `./scripts/publish-release.sh` 本地兜底发版」。
 - CI 全部绿灯后执行 Squash 合并并删除远端特性分支，切回本地 `main` 同步最新代码：
   ```bash
   gh pr merge --squash --delete-branch

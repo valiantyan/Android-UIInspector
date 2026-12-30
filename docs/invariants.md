@@ -8,7 +8,7 @@
 
 ## 2. 零侵入与 JVMTI 探针部署安全
 - **禁止就地覆盖已映射 `.so`**：推送到设备的文件名必须包含内容哈希（`short_hash`），并在目标 App `code_cache` 内执行「不存在才 `cp -> chmod -> mv`」原子部署（`.so` 设 `chmod 555`、`.dex` 设 `chmod 444`，满足 Android 14+ Safer DCL），防止目标进程发生 `SIGBUS`（详见 [`docs/adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md`](./adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md)）。
-- **复用已有探针连接**：挂载前优先尝试连接 `localabstract:aui_<pid>`；已挂载进程直接复用连接，绝不重复触发 `am attach-agent`。
+- **复用已有探针连接**：挂载前优先尝试连接 `localabstract:aui_<pid>`；已挂载进程直接复用连接，绝不重复触发 `am attach-agent`。排查线上问题时，禁止在桌面端会话活跃期间另起第二条 Socket 连接探测 `localabstract:aui_<pid>`（`AgentEntry.handleClient` 握手后会覆盖 `OBSERVER` 与 `NetworkCaptureManager` 的单实例 `activeListener`，导致原桌面端失去实时推送），应优先使用 `adb logcat` 与源码只读查证。
 - **兼容现代 Android 页大小与符号解析**：Native 加载器必须保持 `-fPIC -fno-builtin -fno-stack-protector` 及 16KB 最大页对齐（`-Wl,-z,max-page-size=16384`），支持 `arm64-v8a`、`armeabi-v7a`、`x86_64`。
 - **仅暴露可调试目标**：启动页默认过滤 Release 包、系统应用与 HAL 噪声进程，只对具备 JDWP 调试能力的进程执行探针挂载。
 
