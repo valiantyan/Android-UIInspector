@@ -119,13 +119,13 @@ impl InspectorApp {
                         }
                     }
                     if !incoming_net.is_empty() {
-                        let prev_count = this.network_order.len();
+                        let prev_count = this.network_buffer.len();
                         for rec in incoming_net {
                             this.upsert_network_record(rec);
                         }
                         this.notify_network_signal(cx);
                         // Only re-render main window when toolbar badge count actually changes
-                        if this.network_order.len() != prev_count {
+                        if this.network_buffer.len() != prev_count {
                             main_ui_dirty = true;
                         }
                     }

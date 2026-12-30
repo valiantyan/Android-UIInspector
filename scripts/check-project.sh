@@ -159,16 +159,24 @@ if [[ -z "$JAVAC" || ! -x "$JAVAC" || -z "$JAVA" || ! -x "$JAVA" || ! -f "$ANDRO
   exit 1
 fi
 AGENT_TEST_DIR="$ROOT_DIR/target/agent-test-classes"
+AGENT_TEST_SHIM_DIR="$ROOT_DIR/target/agent-test-shim-classes"
 CONTRACT_JSON="$AGENT_TEST_DIR/snapshot_contract.json"
 NET_CONTRACT_JSON="$AGENT_TEST_DIR/network_contract.json"
-rm -rf "$AGENT_TEST_DIR"
-mkdir -p "$AGENT_TEST_DIR"
+rm -rf "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
+mkdir -p "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
 TEST_JAVA_FILES=()
 while IFS= read -r -d '' f; do
   TEST_JAVA_FILES+=("$f")
-done < <(find "$ROOT_DIR/agent-android/src" "$ROOT_DIR/agent-android/test" -name '*.java' -print0)
+done < <(find "$ROOT_DIR/agent-android/src" "$ROOT_DIR/agent-android/test" -name '*.java' ! -path "$ROOT_DIR/agent-android/test/org/*" -print0)
+SHIM_JAVA_FILES=()
+while IFS= read -r -d '' f; do
+  SHIM_JAVA_FILES+=("$f")
+done < <(find "$ROOT_DIR/agent-android/test/org" -name '*.java' -print0)
+# Compile production + test classes against official android.jar to keep Android API type checks strict.
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$AGENT_TEST_DIR" "${TEST_JAVA_FILES[@]}"
-"$JAVA" -cp "$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON"
+"$JAVAC" --release 11 -Xlint:unchecked -Werror -d "$AGENT_TEST_SHIM_DIR" "${SHIM_JAVA_FILES[@]}"
+# Prepend test-only org.json runtime shim ahead of android.jar stub classes on Host-JVM execution.
+"$JAVA" -cp "$AGENT_TEST_SHIM_DIR:$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON"
 
 echo "==> Checking rustfmt"
 cargo fmt --all -- --check

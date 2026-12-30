@@ -6,6 +6,7 @@ mod session;
 mod source;
 
 pub use adb_commands::AdbHistoryEntry;
+pub use network::NetworkRingBuffer;
 
 use crate::views;
 use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
@@ -22,7 +23,7 @@ use inspector_adb::{
     AdbHealthReport, AdbLogEntry, ConnectionMode, DeviceInfo, InspectorSession, LogcatWatcher,
     ProcessInfo, SessionEvent, set_custom_adb_path, watch_device_changes,
 };
-use inspector_protocol::{NetworkRecord, PropertyItem, PropertyValue, Snapshot, SnapshotIndex};
+use inspector_protocol::{PropertyItem, PropertyValue, Snapshot, SnapshotIndex};
 use inspector_source::{SourceConfig, SourceIndex};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -148,9 +149,7 @@ pub struct InspectorApp {
     pub log_uniform_scroll: UniformListScrollHandle,
     pub pending_log_scroll_bottom: bool,
 
-    pub network_order: VecDeque<u64>,
-    pub network_by_id: HashMap<u64, Arc<NetworkRecord>>,
-    pub network_total_body_bytes: usize,
+    pub network_buffer: NetworkRingBuffer,
     pub network_capturing: bool,
     pub network_version: u64,
     pub network_signal: Entity<NetworkSignal>,
@@ -579,9 +578,7 @@ impl InspectorApp {
             log_filter: LogFilter::All,
             log_uniform_scroll: UniformListScrollHandle::new(),
             pending_log_scroll_bottom: false,
-            network_order: VecDeque::new(),
-            network_by_id: HashMap::new(),
-            network_total_body_bytes: 0,
+            network_buffer: NetworkRingBuffer::new(),
             network_capturing: true,
             network_version: 0,
             network_signal,

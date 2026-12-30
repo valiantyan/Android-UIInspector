@@ -254,7 +254,7 @@ impl NetworkWindowView {
             is_connected: app_ref.session.is_some(),
             capturing: app_ref.network_capturing,
             total_records: app_ref.network_record_count(),
-            total_body_bytes: app_ref.network_total_body_bytes,
+            total_body_bytes: app_ref.network_buffer.total_body_bytes(),
             target_label,
             live_records: app_ref.network_records_snapshot(),
         }

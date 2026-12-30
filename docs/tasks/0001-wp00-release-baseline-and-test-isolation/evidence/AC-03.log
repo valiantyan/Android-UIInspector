@@ -1,0 +1,18 @@
+[e2e-project] step=network-ring-buffer-tests mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo test -p inspector-app state::network::tests -- --nocapture
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running unittests src/main.rs (target/debug/build/inspector-app/f68d3d8c37c4dc0f/out/inspector_app-f68d3d8c37c4dc0f)
+
+running 6 tests
+test state::network::tests::pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire ... ok
+test state::network::tests::ring_buffer_delta_upsert_merges_and_reconciles_body_byte_accounting ... ok
+test state::network::tests::delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body ... ok
+test state::network::tests::ring_buffer_enforces_max_record_count_and_clear_resets_budget ... ok
+test state::network::tests::ring_buffer_delta_upsert_triggers_budget_eviction_when_response_grows ... ok
+test state::network::tests::ring_buffer_enforces_total_body_budget_by_evicting_oldest_records ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.01s
+
+
+[e2e-project] exit_code=0

@@ -7,6 +7,7 @@ use gpui::{
 use gpui_component::Root;
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{NetworkRecord, RequestHeadersStage};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const MAX_NETWORK_RECORDS: usize = 500;
@@ -42,23 +43,87 @@ fn merge_delta_record(prev: &NetworkRecord, mut next: NetworkRecord) -> NetworkR
     next
 }
 
+/// Pure-Rust bounded network ring buffer (zero GPUI dependency) enforcing both record count
+/// (`MAX_NETWORK_RECORDS`) and retained body byte budget (`MAX_NETWORK_TOTAL_BODY_BYTES`).
+#[derive(Debug, Default)]
+pub struct NetworkRingBuffer {
+    order: VecDeque<u64>,
+    by_id: HashMap<u64, Arc<NetworkRecord>>,
+    total_body_bytes: usize,
+}
+
+impl NetworkRingBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn total_body_bytes(&self) -> usize {
+        self.total_body_bytes
+    }
+
+    pub fn records_snapshot(&self) -> Vec<Arc<NetworkRecord>> {
+        self.order
+            .iter()
+            .filter_map(|id| self.by_id.get(id).cloned())
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.by_id.clear();
+        self.total_body_bytes = 0;
+    }
+
+    /// O(1) upsert with delta merging for `Completed`/`Failed` updates that omit duplicate req body.
+    pub fn upsert(&mut self, record: NetworkRecord) {
+        let req_id = record.request_id;
+        if let Some(prev) = self.by_id.get(&req_id) {
+            let old_cost = record_body_bytes(prev);
+            let merged = merge_delta_record(prev, record);
+            let new_cost = record_body_bytes(&merged);
+            self.total_body_bytes = self
+                .total_body_bytes
+                .saturating_sub(old_cost)
+                .saturating_add(new_cost);
+            self.by_id.insert(req_id, Arc::new(merged));
+        } else {
+            let new_cost = record_body_bytes(&record);
+            self.order.push_front(req_id);
+            self.by_id.insert(req_id, Arc::new(record));
+            self.total_body_bytes = self.total_body_bytes.saturating_add(new_cost);
+        }
+
+        while self.order.len() > MAX_NETWORK_RECORDS
+            || (self.order.len() > 1 && self.total_body_bytes > MAX_NETWORK_TOTAL_BODY_BYTES)
+        {
+            if let Some(evicted_id) = self.order.pop_back()
+                && let Some(evicted) = self.by_id.remove(&evicted_id)
+            {
+                let evicted_cost = record_body_bytes(&evicted);
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(evicted_cost);
+            }
+        }
+    }
+}
+
 impl InspectorApp {
     pub fn network_record_count(&self) -> usize {
-        self.network_order.len()
+        self.network_buffer.len()
     }
 
     pub fn network_records_snapshot(&self) -> Vec<Arc<NetworkRecord>> {
-        self.network_order
-            .iter()
-            .filter_map(|id| self.network_by_id.get(id).cloned())
-            .collect()
+        self.network_buffer.records_snapshot()
     }
 
     pub(super) fn notify_network_signal(&self, cx: &mut Context<Self>) {
         let next = NetworkSignal {
             version: self.network_version,
             capturing: self.network_capturing,
-            total_count: self.network_order.len(),
+            total_count: self.network_buffer.len(),
         };
         let sig = self.network_signal.clone();
         sig.update(cx, |s, cx| {
@@ -70,9 +135,7 @@ impl InspectorApp {
     }
 
     pub fn reset_network_state(&mut self, cx: &mut Context<Self>) {
-        self.network_order.clear();
-        self.network_by_id.clear();
-        self.network_total_body_bytes = 0;
+        self.network_buffer.clear();
         self.network_capturing = true;
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
@@ -80,35 +143,7 @@ impl InspectorApp {
 
     /// O(1) upsert with delta merging for `Completed`/`Failed` updates that omit duplicate req body.
     pub fn upsert_network_record(&mut self, record: NetworkRecord) {
-        let req_id = record.request_id;
-        if let Some(prev) = self.network_by_id.get(&req_id) {
-            let old_cost = record_body_bytes(prev);
-            let merged = merge_delta_record(prev, record);
-            let new_cost = record_body_bytes(&merged);
-            self.network_total_body_bytes = self
-                .network_total_body_bytes
-                .saturating_sub(old_cost)
-                .saturating_add(new_cost);
-            self.network_by_id.insert(req_id, Arc::new(merged));
-        } else {
-            let new_cost = record_body_bytes(&record);
-            self.network_order.push_front(req_id);
-            self.network_by_id.insert(req_id, Arc::new(record));
-            self.network_total_body_bytes = self.network_total_body_bytes.saturating_add(new_cost);
-        }
-
-        while self.network_order.len() > MAX_NETWORK_RECORDS
-            || (self.network_order.len() > 1
-                && self.network_total_body_bytes > MAX_NETWORK_TOTAL_BODY_BYTES)
-        {
-            if let Some(evicted_id) = self.network_order.pop_back()
-                && let Some(evicted) = self.network_by_id.remove(&evicted_id)
-            {
-                let evicted_cost = record_body_bytes(&evicted);
-                self.network_total_body_bytes =
-                    self.network_total_body_bytes.saturating_sub(evicted_cost);
-            }
-        }
+        self.network_buffer.upsert(record);
         self.network_version = self.network_version.wrapping_add(1);
     }
 
@@ -166,9 +201,7 @@ impl InspectorApp {
     }
 
     pub fn clear_network_records(&mut self, cx: &mut Context<Self>) {
-        self.network_order.clear();
-        self.network_by_id.clear();
-        self.network_total_body_bytes = 0;
+        self.network_buffer.clear();
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
         if let Some(session) = self.session.clone() {
@@ -247,7 +280,6 @@ impl InspectorApp {
 mod tests {
     use super::*;
     use inspector_protocol::{HttpHeader, NetworkState};
-    use std::collections::{HashMap, VecDeque};
 
     fn make_record(id: u64, body_len: usize) -> NetworkRecord {
         NetworkRecord {
@@ -283,61 +315,116 @@ mod tests {
     }
 
     #[test]
-    fn enforces_total_body_budget_by_evicting_oldest_records() {
-        let mut order = VecDeque::new();
-        let mut by_id = HashMap::new();
-        let mut total = 0usize;
+    fn ring_buffer_enforces_total_body_budget_by_evicting_oldest_records() {
+        let mut buf = NetworkRingBuffer::new();
         // 20 records * 2MB = 40MB > 32MB budget -> oldest evicted until <= 32MB (16 records)
         for id in 1..=20 {
             let mut rec = make_record(id, 2 * 1024 * 1024);
             rec.request_body = None;
-            let cost = record_body_bytes(&rec);
-            order.push_front(id);
-            by_id.insert(id, Arc::new(rec));
-            total += cost;
-            while order.len() > MAX_NETWORK_RECORDS
-                || (order.len() > 1 && total > MAX_NETWORK_TOTAL_BODY_BYTES)
-            {
-                if let Some(evicted_id) = order.pop_back()
-                    && let Some(evicted) = by_id.remove(&evicted_id)
-                {
-                    total = total.saturating_sub(record_body_bytes(&evicted));
-                }
-            }
+            buf.upsert(rec);
         }
-        assert_eq!(order.len(), 16);
-        assert_eq!(by_id.len(), 16);
-        assert_eq!(*order.front().unwrap(), 20);
-        assert_eq!(*order.back().unwrap(), 5);
-        assert!(total <= MAX_NETWORK_TOTAL_BODY_BYTES);
+        let snap = buf.records_snapshot();
+        assert_eq!(buf.len(), 16);
+        assert_eq!(snap.len(), 16);
+        assert_eq!(snap.first().unwrap().request_id, 20);
+        assert_eq!(snap.last().unwrap().request_id, 5);
+        assert_eq!(buf.total_body_bytes(), MAX_NETWORK_TOTAL_BODY_BYTES);
     }
 
     #[test]
-    fn merges_delta_update_preserving_pending_request_headers_and_body() {
-        let pending = NetworkRecord {
+    fn ring_buffer_enforces_max_record_count_and_clear_resets_budget() {
+        let mut buf = NetworkRingBuffer::new();
+        let total_inserted = (MAX_NETWORK_RECORDS + 25) as u64;
+        for id in 1..=total_inserted {
+            let mut rec = make_record(id, 10);
+            rec.request_body = Some("abcd".into()); // 4 + 10 = 14 bytes per record
+            buf.upsert(rec);
+        }
+        let snap = buf.records_snapshot();
+        assert_eq!(buf.len(), MAX_NETWORK_RECORDS);
+        assert_eq!(snap.first().unwrap().request_id, total_inserted);
+        assert_eq!(snap.last().unwrap().request_id, 26);
+        assert_eq!(buf.total_body_bytes(), MAX_NETWORK_RECORDS * 14);
+
+        buf.clear();
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.total_body_bytes(), 0);
+        assert!(buf.records_snapshot().is_empty());
+    }
+
+    #[test]
+    fn ring_buffer_delta_upsert_merges_and_reconciles_body_byte_accounting() {
+        let mut buf = NetworkRingBuffer::new();
+        let mut pending = NetworkRecord {
             state: NetworkState::Pending,
             status_code: None,
             response_body: None,
             response_body_bytes: 0,
             ..make_record(7, 0)
         };
+        pending.request_body = Some("r".repeat(100));
+        buf.upsert(pending);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.total_body_bytes(), 100);
+
         let delta = NetworkRecord {
             request_headers: vec![],
             request_body: None,
             request_body_bytes: 0,
             request_content_type: None,
             delta_update: true,
-            ..make_record(7, 128)
+            ..make_record(7, 250)
         };
-        let merged = merge_delta_record(&pending, delta);
+        buf.upsert(delta);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.total_body_bytes(), 350);
+        let merged = &buf.records_snapshot()[0];
         assert!(!merged.delta_update);
         assert_eq!(merged.request_headers.len(), 1);
-        assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
-        assert_eq!(merged.response_body.as_ref().map(String::len), Some(128));
+        assert_eq!(merged.request_body.as_ref().map(String::len), Some(100));
+        assert_eq!(merged.response_body.as_ref().map(String::len), Some(250));
+
+        // Subsequent replacement with smaller body subtracts previous cost accurately
+        let smaller = NetworkRecord {
+            request_body: None,
+            delta_update: true,
+            ..make_record(7, 40)
+        };
+        buf.upsert(smaller);
+        assert_eq!(buf.total_body_bytes(), 140);
+    }
+
+    #[test]
+    fn ring_buffer_delta_upsert_triggers_budget_eviction_when_response_grows() {
+        let mut buf = NetworkRingBuffer::new();
+        for id in 1..=16 {
+            let mut rec = make_record(id, 2 * 1024 * 1024);
+            rec.request_body = None;
+            buf.upsert(rec);
+        }
+        assert_eq!(buf.len(), 16);
+        assert_eq!(buf.total_body_bytes(), MAX_NETWORK_TOTAL_BODY_BYTES);
+
+        // Insert a 17th pending record with 0-byte body (stays within 32MB), then complete with 2MB
+        let mut pending = make_record(17, 0);
+        pending.state = NetworkState::Pending;
+        pending.request_body = None;
+        pending.response_body = None;
+        buf.upsert(pending);
+        assert_eq!(buf.len(), 17);
+
+        let mut delta = make_record(17, 2 * 1024 * 1024);
+        delta.request_body = None;
+        delta.delta_update = true;
+        buf.upsert(delta);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(buf.records_snapshot().last().unwrap().request_id, 2);
+        assert_eq!(buf.total_body_bytes(), MAX_NETWORK_TOTAL_BODY_BYTES);
     }
 
     #[test]
     fn delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body() {
+        let mut buf = NetworkRingBuffer::new();
         let pending = NetworkRecord {
             state: NetworkState::Pending,
             request_headers: vec![
@@ -360,6 +447,7 @@ mod tests {
             response_body_bytes: 0,
             ..make_record(8, 0)
         };
+        buf.upsert(pending);
         let delta = NetworkRecord {
             request_headers: vec![
                 HttpHeader {
@@ -382,7 +470,8 @@ mod tests {
             delta_update: true,
             ..make_record(8, 64)
         };
-        let merged = merge_delta_record(&pending, delta);
+        buf.upsert(delta);
+        let merged = &buf.records_snapshot()[0];
         assert!(!merged.delta_update);
         assert_eq!(merged.request_headers_stage, RequestHeadersStage::Wire);
         let names: Vec<&str> = merged
@@ -401,6 +490,7 @@ mod tests {
 
     #[test]
     fn pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire() {
+        let mut buf = NetworkRingBuffer::new();
         let pending = NetworkRecord {
             state: NetworkState::Pending,
             request_headers: vec![
@@ -423,6 +513,7 @@ mod tests {
             response_body_bytes: 0,
             ..make_record(9, 0)
         };
+        buf.upsert(pending);
         let failed_delta = NetworkRecord {
             state: NetworkState::Failed,
             request_headers: vec![],
@@ -440,7 +531,8 @@ mod tests {
             delta_update: true,
             ..make_record(9, 0)
         };
-        let merged = merge_delta_record(&pending, failed_delta);
+        buf.upsert(failed_delta);
+        let merged = &buf.records_snapshot()[0];
         assert_eq!(merged.state, NetworkState::Failed);
         assert_eq!(
             merged.request_headers_stage,

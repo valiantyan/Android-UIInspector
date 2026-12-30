@@ -1,8 +1,31 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+fn parse_config_path_override<'a>(
+    args: impl IntoIterator<Item = &'a OsStr>,
+    env_val: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == OsStr::new("--config-path") {
+            if let Some(val) = it.next()
+                && !val.is_empty()
+            {
+                return Some(PathBuf::from(val));
+            }
+        } else if let Some(s) = arg.to_str()
+            && let Some(val) = s.strip_prefix("--config-path=")
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    env_val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
 
 fn default_true() -> bool {
     true
@@ -122,6 +145,14 @@ impl SourceConfig {
     }
 
     pub fn default_config_path() -> Option<PathBuf> {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let env_val = std::env::var_os("AUI_CONFIG_PATH");
+        if let Some(override_path) =
+            parse_config_path_override(args.iter().map(OsString::as_os_str), env_val.as_deref())
+        {
+            return Some(override_path);
+        }
+
         #[cfg(target_os = "macos")]
         {
             let home = std::env::var_os("HOME")?;
@@ -312,5 +343,36 @@ mod tests {
         let reparsed: SourceConfig = serde_json::from_str(&serialized).unwrap();
         assert_eq!(reparsed.adb_favorites, cfg.adb_favorites);
         assert_eq!(reparsed.adb_favorite_cmd_ids, cfg.adb_favorite_cmd_ids);
+    }
+
+    #[test]
+    fn config_path_override_prefers_cli_flag_then_env_and_ignores_empty() {
+        let flag_args = [
+            OsStr::new("-ApplePersistenceIgnoreState"),
+            OsStr::new("YES"),
+            OsStr::new("--config-path"),
+            OsStr::new("/tmp/cli-config.json"),
+        ];
+        assert_eq!(
+            parse_config_path_override(flag_args, Some(OsStr::new("/tmp/env-config.json"))),
+            Some(PathBuf::from("/tmp/cli-config.json"))
+        );
+
+        let eq_args = [OsStr::new("--config-path=/tmp/eq-config.json")];
+        assert_eq!(
+            parse_config_path_override(eq_args, Some(OsStr::new("/tmp/env-config.json"))),
+            Some(PathBuf::from("/tmp/eq-config.json"))
+        );
+
+        let empty_args: [&OsStr; 0] = [];
+        assert_eq!(
+            parse_config_path_override(empty_args, Some(OsStr::new("/tmp/env-config.json"))),
+            Some(PathBuf::from("/tmp/env-config.json"))
+        );
+
+        assert_eq!(
+            parse_config_path_override([OsStr::new("--config-path=")], Some(OsStr::new(""))),
+            None
+        );
     }
 }

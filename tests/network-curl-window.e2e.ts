@@ -1,6 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { describe, test as base } from '@e2e-dev/desktop';
 import { expect } from 'e2e';
+import {
+  cleanupIsolatedE2eConfig,
+  resetIsolatedE2eConfig,
+  snapshotHostConfig,
+} from './isolated-config.ts';
 
 interface DeviceTruth {
   readonly serial: string;
@@ -51,10 +56,18 @@ function resolveDeviceTruth(): DeviceTruth {
 
 const test = base.extend<{ truth: DeviceTruth }>({
   truth: async ({}, use) => {
-    const truth = resolveDeviceTruth();
-    expect(truth.serial.length).toBeGreaterThan(0);
-    expect(truth.pid).toBeGreaterThan(0);
-    await use(truth);
+    const hostBefore = snapshotHostConfig();
+    resetIsolatedE2eConfig();
+    try {
+      const truth = resolveDeviceTruth();
+      expect(truth.serial.length).toBeGreaterThan(0);
+      expect(truth.pid).toBeGreaterThan(0);
+      await use(truth);
+    } finally {
+      cleanupIsolatedE2eConfig();
+      const hostAfter = snapshotHostConfig();
+      expect(hostAfter).toEqual(hostBefore);
+    }
   },
 });
 

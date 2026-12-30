@@ -4,16 +4,32 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+PROFILE="debug"
+CARGO_FLAGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --release)
+      PROFILE="release"
+      CARGO_FLAGS+=(--release)
+      shift
+      ;;
+    *)
+      echo "error: unknown argument '$1' (usage: $0 [--release])" >&2
+      exit 1
+      ;;
+  esac
+done
+
 if [[ ! -f "assets/agent/aui_agent.dex" || ! -f "assets/agent/libaui_loader_arm64-v8a.so" ]]; then
   ./scripts/build-agent.sh
 fi
 
-cargo build -p inspector-app
+cargo build -p inspector-app "${CARGO_FLAGS[@]}"
 
 APP_DIR="$ROOT_DIR/target/e2e/AndroidUIInspector.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-cp "$ROOT_DIR/target/debug/inspector-app" "$APP_DIR/Contents/MacOS/inspector-app"
+cp "$ROOT_DIR/target/$PROFILE/inspector-app" "$APP_DIR/Contents/MacOS/inspector-app"
 chmod +x "$APP_DIR/Contents/MacOS/inspector-app"
 
 if [[ -f "$ROOT_DIR/assets/icon/AppIcon.icns" ]]; then

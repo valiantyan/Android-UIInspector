@@ -503,12 +503,18 @@ def execute_plan(task_dir: Path, repo_root: Path) -> int:
                 rc = 1
                 step_fail_reason = desktop_build_msg
             else:
-                report_dir_ctx = tempfile.TemporaryDirectory(prefix=f"aui-e2e-{step.step_id}-")
+                e2e_tmp_root = repo_root / ".e2e"
+                e2e_tmp_root.mkdir(parents=True, exist_ok=True)
+                report_dir_ctx = tempfile.TemporaryDirectory(
+                    prefix=f"run-{step.step_id}-",
+                    dir=e2e_tmp_root,
+                )
                 argv = _resolve_desktop_cmd(repo_root)
                 if step.test:
                     argv.append(step.test)
                 argv.extend(step.args)
-                argv.extend(["--output", report_dir_ctx.name])
+                out_dir_abs = str(Path(report_dir_ctx.name).resolve())
+                argv.extend(["--output", out_dir_abs])
                 rc, output, exec_err = _run_subprocess(argv, cwd=step_cwd, env=step_env, timeout_sec=step.timeout_sec)
                 if exec_err:
                     step_fail_reason = exec_err

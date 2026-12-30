@@ -134,6 +134,14 @@ def _make_fake_desktop_bin(bin_dir: Path, summary: dict, status: str = "passed",
         extra = {extra_stdout!r}
         if extra:
             print(extra)
+        if out_dir is not None:
+            resolved_out = out_dir.resolve()
+            resolved_root = Path.cwd().resolve()
+            try:
+                resolved_out.relative_to(resolved_root)
+            except ValueError:
+                print(f"ERROR: --output {{resolved_out}} is outside project root {{resolved_root}}", file=sys.stderr)
+                raise SystemExit(2)
         if {write_report!r} and out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
             report = {{
