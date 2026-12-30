@@ -300,4 +300,62 @@ describe('Network cURL standalone window E2E', () => {
     });
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
   });
+
+  test('opens export dropdown with all/success/failed options and shows export-visible only when filtered or pinned', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange: Open network window with at least 1 captured request and pause for deterministic counts
+    const totalCaptured = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 1);
+    expect(totalCaptured).toBeGreaterThanOrEqual(1);
+    await screen.getByTestId('btn-net-pause').tap();
+    await expect(screen.getByTestId('net-capture-status')).toContainText('已暂停', {
+      timeout: 10_000,
+    });
+
+    const counterText = (await screen.getByTestId('net-status-counter').textContent()) ?? '';
+    const countMatch = counterText.match(/(\d+)\s*\/\s*(\d+)\s*条/);
+    expect(countMatch).not.toBeNull();
+    const frozenTotal = Number.parseInt(countMatch![2]!, 10);
+    expect(frozenTotal).toBeGreaterThanOrEqual(1);
+
+    // Act & Assert 1: Unfiltered & unpinned -> menu shows all/success/failed and hides visible option
+    const exportBtn = screen.getByTestId('btn-net-export');
+    await expect(exportBtn).toBeVisible({ timeout: 10_000 });
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByTestId('btn-net-export-visible')).toBeHidden();
+    await expect(screen.getByTestId('btn-net-export-all')).toContainText(`${frozenTotal} 条`);
+    await expect(screen.getByTestId('btn-net-export-success')).toBeVisible();
+    await expect(screen.getByTestId('btn-net-export-failed')).toBeVisible();
+
+    // Tapping trigger again dismisses the popover cleanly
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
+
+    // Act & Assert 2: Method filter active -> menu reveals "导出当前可见" at the top
+    await screen.getByTestId('net-filter-GET').tap();
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByTestId('btn-net-export-visible')).toBeVisible();
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
+
+    // Act & Assert 3: Reset filter and Pin a card -> menu still reveals "导出当前可见"
+    await screen.getByTestId('net-filter-全部').tap();
+    await screen.getByRole('button', '固定').first().tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeVisible({ timeout: 10_000 });
+    await exportBtn.tap();
+    await expect(screen.getByTestId('btn-net-export-visible')).toBeVisible({ timeout: 10_000 });
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
+
+    // Cleanup: Unpin and resume capture
+    await screen.getByTestId('btn-net-unpin-banner').tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
+    await screen.getByTestId('btn-net-pause').tap();
+    expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
+  });
 });

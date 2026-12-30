@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-adb"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "inspector-protocol",
  "roxmltree 0.20.0",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-app"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "async-channel",
  "gpui",
@@ -2588,12 +2588,13 @@ dependencies = [
  "inspector-adb",
  "inspector-protocol",
  "inspector-source",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "inspector-protocol"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "flate2",
  "serde",
@@ -2602,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "inspector-source"
-version = "3.2.1"
+version = "3.3.0"
 dependencies = [
  "ignore",
  "inspector-protocol",
