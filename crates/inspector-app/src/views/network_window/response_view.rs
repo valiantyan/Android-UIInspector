@@ -121,12 +121,12 @@ pub(super) fn render_curl_syntax_block(
                             .text_color(p.purple_text)
                             .child(line.keyword.clone()),
                     )
-                    .child(
+                    .children((!line.value.is_empty()).then(|| {
                         div()
                             .min_w_0()
                             .text_color(p.green_text)
-                            .child(line.value.clone()),
-                    )
+                            .child(line.value.clone())
+                    }))
                     .children(slash.then(|| {
                         div()
                             .flex_shrink_0()

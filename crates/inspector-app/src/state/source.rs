@@ -68,7 +68,10 @@ impl InspectorApp {
             self.source_index = None;
             self.source_index_building_root = None;
             self.prewarm_source_index(root.clone(), cx);
-            self.status_text = format!("正在重建源码索引: {}", root.display());
+            self.set_status(
+                StatusLevel::Info,
+                format!("正在重建源码索引: {}", root.display()),
+            );
             cx.notify();
         }
     }
@@ -94,7 +97,7 @@ impl InspectorApp {
 
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_package_name().is_none() {
-            self.status_text = "请先选择一个 Debug App 再关联源码目录".into();
+            self.set_status(StatusLevel::Warn, "请先选择一个 Debug App 再关联源码目录");
             cx.notify();
             return;
         };
@@ -121,7 +124,7 @@ impl InspectorApp {
             self.source_config.package_roots.remove(&pkg);
             self.source_index = None;
             self.save_source_config(cx);
-            self.status_text = format!("已清除 {pkg} 的源码目录关联");
+            self.set_status(StatusLevel::Info, format!("已清除 {pkg} 的源码目录关联"));
             cx.notify();
         }
     }
@@ -140,9 +143,10 @@ impl InspectorApp {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     this.source_config.ide_path = Some(ide_path);
                     this.save_source_config(cx);
-                    this.status_text = format!(
-                        "代码跳转 IDE 已设为 {}",
-                        this.source_config.ide_display_name()
+                    let ide_name = this.source_config.ide_display_name();
+                    this.set_status(
+                        StatusLevel::Success,
+                        format!("代码跳转 IDE 已设为 {ide_name}"),
                     );
                     cx.notify();
                 });
@@ -234,7 +238,10 @@ impl InspectorApp {
         let ide_path = self.source_config.ide_path.clone();
         let ide_name = self.source_config.ide_display_name();
 
-        self.status_text = format!("正在定位 {label_owned} {clean} ...");
+        self.set_status(
+            StatusLevel::Info,
+            format!("正在定位 {label_owned} {clean} ..."),
+        );
         cx.notify();
 
         let task = cx.background_executor().spawn(async move {
@@ -300,7 +307,7 @@ impl InspectorApp {
             .clone()
             .unwrap_or_else(|| node.simple_name.clone());
 
-        self.status_text = format!("正在定位 {hint_name} 源码...");
+        self.set_status(StatusLevel::Info, format!("正在定位 {hint_name} 源码..."));
         cx.notify();
 
         let task = cx.background_executor().spawn(async move {
@@ -361,7 +368,10 @@ impl InspectorApp {
         };
 
         let Some(fqcn) = target_fqcn else {
-            self.status_text = "当前选中节点为系统控件，无对应项目类定义".into();
+            self.set_status(
+                StatusLevel::Warn,
+                "当前选中节点为系统控件，无对应项目类定义",
+            );
             cx.notify();
             return;
         };
@@ -378,31 +388,40 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(loc) = loc else {
-            self.status_text = not_found_msg;
+            self.set_status(StatusLevel::Warn, not_found_msg);
             cx.notify();
             return;
         };
         match launch_res {
             None => {
-                self.status_text = format!(
-                    "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择（定位路径: {}:{}）",
-                    loc.path.display(),
-                    loc.line
+                self.set_status(
+                    StatusLevel::Warn,
+                    format!(
+                        "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择（定位路径: {}:{}）",
+                        loc.path.display(),
+                        loc.line
+                    ),
                 );
             }
             Some(Ok(())) => {
-                self.status_text = format!(
-                    "已唤起 {ide_name} → {}:{} ({})",
-                    loc.path.file_name().unwrap_or_default().to_string_lossy(),
-                    loc.line,
-                    loc.reason
+                self.set_status(
+                    StatusLevel::Success,
+                    format!(
+                        "已唤起 {ide_name} → {}:{} ({})",
+                        loc.path.file_name().unwrap_or_default().to_string_lossy(),
+                        loc.line,
+                        loc.reason
+                    ),
                 );
             }
             Some(Err(e)) => {
-                self.status_text = format!(
-                    "唤起 IDE 失败: {e}（定位路径: {}:{}）",
-                    loc.path.display(),
-                    loc.line
+                self.set_status(
+                    StatusLevel::Error,
+                    format!(
+                        "唤起 IDE 失败: {e}（定位路径: {}:{}）",
+                        loc.path.display(),
+                        loc.line
+                    ),
                 );
             }
         }

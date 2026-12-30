@@ -123,7 +123,7 @@ impl AdbWindowView {
         };
         let preview_for_copy = built.as_ref().ok().map(|a| format_command_preview(a));
         let raw_for_sync = built.as_ref().ok().map(|a| strip_leading_serial(a));
-        let is_running = self.running_handle.is_some();
+        let is_running = self.run_state.is_running();
 
         let scope_badge = match spec.scope {
             TargetScope::Host => "Host 级（不注入 -s）",
@@ -721,12 +721,10 @@ impl AdbWindowView {
                                 format!("exit {}", h.exit_code.unwrap_or(-1))
                             };
                             let ok = !h.cancelled && h.exit_code == Some(0);
-                            let fill_args = h.raw_args.clone();
-                            let rerun_args = h.raw_args.clone();
-                            let rerun_title = h.title.clone();
-                            let rerun_scoped = h.target_serial.is_some();
-                            let copy_cmd = h.display_cmd.clone();
-                            let view_out = h.output_preview.clone();
+                            let entry_view = h.clone();
+                            let entry_fill = h.clone();
+                            let entry_copy = h.clone();
+                            let entry_rerun = h.clone();
                             div()
                                 .id(SharedString::from(format!("adb-hist-{i}")))
                                 .p_2()
@@ -795,7 +793,7 @@ impl AdbWindowView {
                                             true,
                                             cx.listener(move |this, _, _, cx| {
                                                 this.clear_output();
-                                                for l in view_out.lines() {
+                                                for l in entry_view.output_preview.lines() {
                                                     this.append_output_line(OutputLine {
                                                         stream: OutputStreamKind::Stdout,
                                                         text: l.to_string(),
@@ -812,7 +810,11 @@ impl AdbWindowView {
                                             GlassBtnKind::Secondary,
                                             true,
                                             cx.listener(move |this, _, window, cx| {
-                                                this.fill_raw_input(fill_args.clone(), window, cx);
+                                                this.fill_raw_input(
+                                                    entry_fill.raw_args.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ))
                                         .child(action_btn(
@@ -822,7 +824,11 @@ impl AdbWindowView {
                                             GlassBtnKind::Secondary,
                                             true,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(copy_cmd.clone(), "命令", cx);
+                                                this.copy_text(
+                                                    entry_copy.display_cmd.clone(),
+                                                    "命令",
+                                                    cx,
+                                                );
                                             }),
                                         ))
                                         .child(action_btn(
@@ -832,13 +838,7 @@ impl AdbWindowView {
                                             GlassBtnKind::TintBlue,
                                             true,
                                             cx.listener(move |this, _, window, cx| {
-                                                this.request_run_raw(
-                                                    Some(rerun_args.clone()),
-                                                    rerun_scoped,
-                                                    Some(rerun_title.clone()),
-                                                    window,
-                                                    cx,
-                                                );
+                                                this.rerun_history_entry(&entry_rerun, window, cx);
                                             }),
                                         )),
                                 )

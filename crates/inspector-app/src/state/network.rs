@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use inspector_adb::ConnectionMode;
-use inspector_protocol::{NetworkRecord, RequestHeadersStage};
+use inspector_protocol::{NetworkRecord, NetworkState, RequestHeadersStage};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -78,10 +78,17 @@ impl NetworkRingBuffer {
         self.total_body_bytes = 0;
     }
 
-    /// O(1) upsert with delta merging for `Completed`/`Failed` updates that omit duplicate req body.
+    /// Upserts a network record in descending `request_id` order (O(1) fast path for live newest
+    /// events, ordered insertion for history replay), merges delta payloads, and prevents stale
+    /// `Pending` records from overwriting terminal `Completed`/`Failed` records.
     pub fn upsert(&mut self, record: NetworkRecord) {
         let req_id = record.request_id;
         if let Some(prev) = self.by_id.get(&req_id) {
+            if record.state == NetworkState::Pending
+                && matches!(prev.state, NetworkState::Completed | NetworkState::Failed)
+            {
+                return;
+            }
             let old_cost = record_body_bytes(prev);
             let merged = merge_delta_record(prev, record);
             let new_cost = record_body_bytes(&merged);
@@ -92,7 +99,16 @@ impl NetworkRingBuffer {
             self.by_id.insert(req_id, Arc::new(merged));
         } else {
             let new_cost = record_body_bytes(&record);
-            self.order.push_front(req_id);
+            if self.order.front().is_none_or(|&head| req_id > head) {
+                self.order.push_front(req_id);
+            } else {
+                let pos = self
+                    .order
+                    .iter()
+                    .position(|&id| id < req_id)
+                    .unwrap_or(self.order.len());
+                self.order.insert(pos, req_id);
+            }
             self.by_id.insert(req_id, Arc::new(record));
             self.total_body_bytes = self.total_body_bytes.saturating_add(new_cost);
         }
@@ -137,6 +153,7 @@ impl InspectorApp {
     pub fn reset_network_state(&mut self, cx: &mut Context<Self>) {
         self.network_buffer.clear();
         self.network_capturing = true;
+        self.network_session_epoch = self.network_session_epoch.wrapping_add(1);
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
     }
@@ -202,6 +219,7 @@ impl InspectorApp {
 
     pub fn clear_network_records(&mut self, cx: &mut Context<Self>) {
         self.network_buffer.clear();
+        self.network_session_epoch = self.network_session_epoch.wrapping_add(1);
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
         if let Some(session) = self.session.clone() {
@@ -539,5 +557,52 @@ mod tests {
             RequestHeadersStage::Application
         );
         assert_eq!(merged.request_headers.len(), 3);
+    }
+
+    #[test]
+    fn history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state() {
+        let mut buf = NetworkRingBuffer::new();
+        // Live newer records arrive before GetNetworkHistory replay
+        let mut live_105 = make_record(105, 64);
+        live_105.status_code = Some(201);
+        live_105.response_body = Some(r#"{"created":true}"#.into());
+        buf.upsert(live_105);
+
+        let mut live_104_failed = make_record(104, 0);
+        live_104_failed.state = NetworkState::Failed;
+        live_104_failed.status_code = None;
+        live_104_failed.response_body = None;
+        live_104_failed.error = Some("ConnectException".into());
+        buf.upsert(live_104_failed);
+
+        // Older history records replay in ascending order + stale Pending copies for 104 & 105
+        for id in [101, 102, 103] {
+            buf.upsert(make_record(id, 16));
+        }
+        let mut stale_pending_105 = make_record(105, 0);
+        stale_pending_105.state = NetworkState::Pending;
+        stale_pending_105.status_code = None;
+        stale_pending_105.response_body = None;
+        buf.upsert(stale_pending_105);
+
+        let mut stale_pending_104 = make_record(104, 0);
+        stale_pending_104.state = NetworkState::Pending;
+        stale_pending_104.status_code = None;
+        stale_pending_104.response_body = None;
+        stale_pending_104.error = None;
+        buf.upsert(stale_pending_104);
+
+        let snap = buf.records_snapshot();
+        let ids: Vec<u64> = snap.iter().map(|r| r.request_id).collect();
+        assert_eq!(ids, vec![105, 104, 103, 102, 101]);
+        // Terminal Completed and Failed records remain intact
+        assert_eq!(snap[0].state, NetworkState::Completed);
+        assert_eq!(snap[0].status_code, Some(201));
+        assert_eq!(
+            snap[0].response_body.as_deref(),
+            Some(r#"{"created":true}"#)
+        );
+        assert_eq!(snap[1].state, NetworkState::Failed);
+        assert_eq!(snap[1].error.as_deref(), Some("ConnectException"));
     }
 }

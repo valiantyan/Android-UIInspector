@@ -16,6 +16,7 @@ pub(super) const fn p_text(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Text,
@@ -36,6 +37,7 @@ pub(super) const fn p_tokens(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: true,
         omit_if_value: None,
         kind: ParamKind::Text,
@@ -57,9 +59,31 @@ pub(super) const fn p_prefixed(
         default_value,
         required,
         prefix_flag: Some(prefix_flag),
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Text,
+    }
+}
+
+pub(super) const fn p_global_prefixed(
+    key: &'static str,
+    label: &'static str,
+    prefix_flag: &'static str,
+    placeholder: &'static str,
+    default_value: &'static str,
+    required: bool,
+) -> ParamSpec {
+    ParamSpec {
+        before_base_args: true,
+        ..p_prefixed(
+            key,
+            label,
+            prefix_flag,
+            placeholder,
+            default_value,
+            required,
+        )
     }
 }
 
@@ -71,6 +95,7 @@ pub(super) const fn p_pkg(key: &'static str, label: &'static str, required: bool
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Package,
@@ -90,6 +115,7 @@ pub(super) const fn p_flag(
         default_value: if default_on { "true" } else { "" },
         required: false,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Flag { flag, default_on },
@@ -110,6 +136,7 @@ pub(super) const fn p_choice(
         default_value: default,
         required: false,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value,
         kind: ParamKind::Choice { options, default },
@@ -130,6 +157,7 @@ pub(super) const fn p_file(
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: multi,
         omit_if_value: None,
         kind: ParamKind::LocalFile { multi },
@@ -149,6 +177,7 @@ pub(super) const fn p_dir(
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::LocalDir,
@@ -169,6 +198,7 @@ pub(super) const fn p_remote(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::RemotePath,
@@ -256,7 +286,7 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
         TargetScope::Host,
         DangerLevel::Safe,
         &["start-server"],
-        &[p_prefixed(
+        &[p_global_prefixed(
             "one_device",
             "仅连接单设备 (--one-device)",
             "--one-device",

@@ -1,7 +1,7 @@
 mod catalog_pane;
 mod runner_pane;
 
-use crate::state::{AdbHistoryEntry, InspectorApp};
+use crate::state::{AdbHistoryEntry, AdbRunState, InspectorApp, widest_output_line_index};
 use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode, macos_traffic_light_gutter};
 use crate::views::{action_btn, popover_surface};
 use gpui::{
@@ -12,9 +12,9 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use inspector_adb::{
-    AdbCategory, AdbCommandHandle, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DangerLevel,
-    DeviceInfo, OutputLine, OutputStreamKind, ParamKind, TargetScope, build_command_args,
-    default_params_for, find_command, format_command_preview, is_raw_command_destructive,
+    AdbCategory, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DangerLevel, DeviceInfo,
+    OutputLine, OutputStreamKind, ParamKind, TargetScope, build_command_args, default_params_for,
+    find_command, format_command_preview, is_raw_command_destructive,
     open_interactive_shell_in_terminal, parse_raw_adb_input, raw_command_refreshes_devices,
     spawn_adb_binary_capture, spawn_adb_command, strip_leading_serial,
 };
@@ -23,7 +23,6 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 pub(super) const MAX_OUTPUT_LINES: usize = 5_000;
 pub(super) const MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -95,7 +94,7 @@ pub(super) struct AppContextSnapshot {
     pub active_package: Option<String>,
     pub favorites: Vec<AdbFavoriteCommand>,
     pub favorite_cmd_ids: Vec<String>,
-    pub history: Vec<AdbHistoryEntry>,
+    pub history: Vec<Arc<AdbHistoryEntry>>,
 }
 
 pub struct AdbWindowView {
@@ -120,9 +119,7 @@ pub struct AdbWindowView {
     pub(super) param_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
 
     pub(super) pending_danger: Option<PendingExecution>,
-    pub(super) running_handle: Option<AdbCommandHandle>,
-    pub(super) running_title: Option<String>,
-    pub(super) running_started: Option<Instant>,
+    pub(super) run_state: AdbRunState,
 
     pub(super) output_lines: VecDeque<OutputLine>,
     pub(super) output_bytes: usize,
@@ -201,9 +198,7 @@ impl AdbWindowView {
             param_values: HashMap::new(),
             param_inputs: HashMap::new(),
             pending_danger: None,
-            running_handle: None,
-            running_title: None,
-            running_started: None,
+            run_state: AdbRunState::default(),
             output_lines: VecDeque::from([OutputLine {
                 stream: OutputStreamKind::System,
                 text: "ADB 命令中心已就绪：支持官方全量 adb 子命令、高频 shell 调试命令与任意原始命令行。"
@@ -442,6 +437,41 @@ impl AdbWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_run_raw_with_binary(
+            raw_override,
+            device_scoped,
+            title_override,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn rerun_history_entry(
+        &mut self,
+        entry: &AdbHistoryEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_run_raw_with_binary(
+            Some(entry.raw_args.clone()),
+            entry.target_serial.is_some(),
+            Some(entry.title.clone()),
+            entry.binary_save_dir.clone(),
+            window,
+            cx,
+        );
+    }
+
+    fn request_run_raw_with_binary(
+        &mut self,
+        raw_override: Option<String>,
+        device_scoped: bool,
+        title_override: Option<String>,
+        binary_save_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snap = self.app_snapshot(cx);
         let serial = if device_scoped {
             self.effective_serial(&snap)
@@ -469,7 +499,7 @@ impl AdbWindowView {
             raw_args,
             display_cmd,
             target_serial: serial,
-            binary_save_dir: None,
+            binary_save_dir,
             refreshes_devices,
             danger_reason: destructive.then(|| {
                 "检测到破坏性/中断连接命令（如 reboot、uninstall、pm clear、kill-server、remount、rm -rf 等），请确认后执行。"
@@ -492,8 +522,7 @@ impl AdbWindowView {
     }
 
     pub(super) fn stop_running(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.running_handle.as_ref() {
-            handle.cancel();
+        if self.run_state.cancel_active() {
             self.last_status_badge = "正在中止…".to_string();
             cx.notify();
         }
@@ -505,9 +534,7 @@ impl AdbWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(prev) = self.running_handle.take() {
-            prev.cancel();
-        }
+        let run_gen = self.run_state.prepare_new_run();
         self.pending_danger = None;
         self.toast_text = None;
         self.bottom_tab = BottomTab::Output;
@@ -541,17 +568,18 @@ impl AdbWindowView {
             }
         };
 
-        self.running_handle = Some(handle);
-        self.running_title = Some(exec.title.clone());
-        self.running_started = Some(Instant::now());
+        self.run_state.activate(run_gen, exec.title.clone(), handle);
         self.last_status_badge = "运行中…".to_string();
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = rx.recv().await {
                 let is_done = matches!(ev, AdbRunEvent::Finished { .. });
-                let updated = this.update_in(cx, |this, window, cx| match ev {
+                let updated = this.update_in(cx, |this, _window, cx| match ev {
                     AdbRunEvent::Lines(batch) => {
+                        if !this.run_state.is_current(run_gen) {
+                            return;
+                        }
                         for line in batch {
                             this.append_output_line(line);
                         }
@@ -564,9 +592,9 @@ impl AdbWindowView {
                         duration_ms,
                         error,
                     } => {
-                        this.running_handle = None;
-                        this.running_title = None;
-                        this.running_started = None;
+                        if !this.run_state.finish_if_current(run_gen) {
+                            return;
+                        }
 
                         if let Some(err) = error {
                             this.append_output_line(OutputLine {
@@ -602,6 +630,7 @@ impl AdbWindowView {
                             display_cmd: exec.display_cmd.clone(),
                             raw_args: exec.raw_args.clone(),
                             target_serial: exec.target_serial.clone(),
+                            binary_save_dir: exec.binary_save_dir.clone(),
                             exit_code,
                             cancelled,
                             duration_ms,
@@ -612,7 +641,7 @@ impl AdbWindowView {
                         this.app.update(cx, |app, cx| {
                             app.record_adb_history(entry, cx);
                             if refreshes && !app.is_busy() {
-                                app.refresh_devices(window, cx);
+                                app.refresh_devices(cx);
                             }
                         });
                         cx.notify();
@@ -706,15 +735,22 @@ impl AdbWindowView {
     pub(super) fn launch_interactive_terminal(&mut self, cx: &mut Context<Self>) {
         let snap = self.app_snapshot(cx);
         let serial = self.effective_serial(&snap);
-        match open_interactive_shell_in_terminal(serial.as_deref()) {
-            Ok(()) => {
-                self.toast_text = Some("✓ 已在系统终端打开交互式 adb shell".to_string());
-            }
-            Err(e) => {
-                self.toast_text = Some(format!("⚠ 打开系统终端失败：{e}"));
-            }
-        }
+        self.toast_text = Some("正在打开系统终端…".to_string());
         cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { open_interactive_shell_in_terminal(serial.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.toast_text = Some(match res {
+                    Ok(()) => "✓ 已在系统终端打开交互式 adb shell".to_string(),
+                    Err(e) => format!("⚠ 打开系统终端失败：{e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_header_bar(&self, snap: &AppContextSnapshot, cx: &mut Context<Self>) -> AnyElement {
@@ -876,10 +912,10 @@ impl AdbWindowView {
                         "刷新设备",
                         GlassBtnKind::Secondary,
                         true,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, _, _, cx| {
                             this.app.update(cx, |app, cx| {
                                 if !app.is_busy() {
-                                    app.refresh_devices(window, cx);
+                                    app.refresh_devices(cx);
                                 }
                             });
                         }),
@@ -927,9 +963,7 @@ impl AdbWindowView {
 
 impl Drop for AdbWindowView {
     fn drop(&mut self) {
-        if let Some(handle) = self.running_handle.take() {
-            handle.cancel();
-        }
+        self.run_state.cancel_on_drop();
     }
 }
 
@@ -955,56 +989,5 @@ impl Render for AdbWindowView {
                     .child(self.render_catalog_pane(&snap, cx))
                     .child(self.render_runner_pane(&snap, cx)),
             )
-    }
-}
-
-pub(super) fn widest_output_line_index(lines: &[OutputLine]) -> Option<usize> {
-    lines
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, line)| {
-            line.text
-                .chars()
-                .map(|c| if c.is_ascii() { 1usize } else { 2usize })
-                .sum::<usize>()
-        })
-        .map(|(idx, _)| idx)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn widest_output_line_index_accounts_for_long_urls_and_cjk_width() {
-        assert_eq!(widest_output_line_index(&[]), None);
-
-        let lines = vec![
-            OutputLine {
-                stream: OutputStreamKind::Stdout,
-                text: "short".into(),
-            },
-            OutputLine {
-                stream: OutputStreamKind::Stdout,
-                text: "Online documentation: https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md".into(),
-            },
-            OutputLine {
-                stream: OutputStreamKind::System,
-                text: "[system] 执行完成 · exit 0 · 23 ms".into(),
-            },
-        ];
-        assert_eq!(widest_output_line_index(&lines), Some(1));
-
-        let cjk_lines = vec![
-            OutputLine {
-                stream: OutputStreamKind::Stdout,
-                text: "1234567890".into(),
-            },
-            OutputLine {
-                stream: OutputStreamKind::Stdout,
-                text: "一二三四五六".into(),
-            },
-        ];
-        assert_eq!(widest_output_line_index(&cjk_lines), Some(1));
     }
 }

@@ -2,9 +2,90 @@ use super::session::fetch_snapshot_with_selected_props;
 use super::{EditDiffRecord, InspectorApp, PropertyEditorEntry, StatusLevel};
 use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
-use inspector_protocol::{PropertyItem, PropertyValue};
+use inspector_protocol::{PropertyItem, PropertyValue, Snapshot};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+pub(crate) fn resolve_property_edit_origin(
+    snap: Option<&Snapshot>,
+    prop_cache: &HashMap<u64, Vec<PropertyItem>>,
+    node_id: u64,
+    key: &str,
+) -> Option<(String, PropertyValue)> {
+    let node = snap?.find_node(node_id)?;
+    let label = node
+        .res_id_name
+        .as_deref()
+        .map(|id| format!("{} @id/{id}", node.simple_name))
+        .unwrap_or_else(|| node.simple_name.clone());
+    if let Some(prop) = node.properties.iter().find(|p| p.key == key) {
+        return Some((label, prop.value.clone()));
+    }
+    if let Some(cached) = prop_cache.get(&node_id)
+        && let Some(prop) = cached.iter().find(|p| p.key == key)
+    {
+        return Some((label, prop.value.clone()));
+    }
+    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible`
+    // so Hit Stack quick-hide always lands in the Diff Drawer and supports single-property restore.
+    if key == "visibility" {
+        let orig = if node.visible { "VISIBLE" } else { "INVISIBLE" };
+        return Some((label, PropertyValue::String(orig.to_string())));
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_successful_property_edit(
+    edit_diffs: &mut HashMap<(u64, String), EditDiffRecord>,
+    edit_diff_seqs: &mut HashMap<(u64, String), u64>,
+    dirty_nodes: &mut Arc<HashSet<u64>>,
+    node_id: u64,
+    key: String,
+    orig_val: Option<(String, PropertyValue)>,
+    new_val: PropertyValue,
+    seq: u64,
+) {
+    Arc::make_mut(dirty_nodes).insert(node_id);
+    if let Some((node_label, orig)) = orig_val {
+        let map_key = (node_id, key.clone());
+        let prev_seq = edit_diff_seqs.get(&map_key).copied().unwrap_or(0);
+        let entry = edit_diffs.entry(map_key.clone()).or_insert(EditDiffRecord {
+            node_id,
+            node_label,
+            key,
+            original_raw: orig,
+            current_raw: new_val.clone(),
+        });
+        if seq >= prev_seq {
+            entry.current_raw = new_val;
+            edit_diff_seqs.insert(map_key, seq);
+        }
+    }
+}
+
+pub(crate) fn remove_reset_property_diff(
+    edit_diffs: &mut HashMap<(u64, String), EditDiffRecord>,
+    edit_diff_seqs: &mut HashMap<(u64, String), u64>,
+    node_id: u64,
+    key: &str,
+) {
+    edit_diffs.remove(&(node_id, key.to_string()));
+    edit_diff_seqs.remove(&(node_id, key.to_string()));
+    // Mirror PropertyMutator.canonicalKey: width/width_mode and height/height_mode share one baseline.
+    let paired = match key {
+        "width" => Some("width_mode"),
+        "width_mode" => Some("width"),
+        "height" => Some("height_mode"),
+        "height_mode" => Some("height"),
+        _ => None,
+    };
+    if let Some(other) = paired {
+        edit_diffs.remove(&(node_id, other.to_string()));
+        edit_diff_seqs.remove(&(node_id, other.to_string()));
+    }
+}
 
 pub fn is_pixel_dimension_key(key: &str) -> bool {
     matches!(
@@ -372,26 +453,13 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
-            self.status_text = "目标进程已断开，无法热改属性".into();
+            self.set_status(StatusLevel::Error, "目标进程已断开，无法热改属性");
             cx.notify();
             return;
         };
         // Record original value once for the live Diff Drawer / XML & Compose export
-        let orig_val = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.find_node(node_id))
-            .and_then(|n| {
-                let label = n
-                    .res_id_name
-                    .as_deref()
-                    .map(|id| format!("{} @id/{id}", n.simple_name))
-                    .unwrap_or_else(|| n.simple_name.clone());
-                n.properties
-                    .iter()
-                    .find(|p| p.key == key)
-                    .map(|p| (label, p.value.clone()))
-            });
+        let orig_val =
+            resolve_property_edit_origin(self.snapshot.as_ref(), &self.prop_cache, node_id, &key);
         let value_for_diff = value.clone();
         let key_for_diff = key.clone();
         let epoch = self.session_gen;
@@ -407,7 +475,7 @@ impl InspectorApp {
 
         let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
-            // Skip stale edits superseded by newer rapid clicks before touching the RPC mutex
+            // Execute mutation first; only skip the redundant snapshot if a newer edit superseded us.
             let _ = session.set_property(node_id, &key, value)?;
             if seq_counter.load(Ordering::Acquire) != seq {
                 return Ok::<_, std::io::Error>(None);
@@ -425,32 +493,30 @@ impl InspectorApp {
                     return;
                 }
                 match res {
-                    Ok(Some(prepared)) => {
-                        if this.edit_seq.load(Ordering::Acquire) != seq {
-                            return;
-                        }
-                        if let Some((node_label, orig)) = orig_val {
-                            let entry = this
-                                .edit_diffs
-                                .entry((node_id, key_for_diff.clone()))
-                                .or_insert(EditDiffRecord {
-                                    node_id,
-                                    node_label,
-                                    key: key_for_diff,
-                                    original_raw: orig,
-                                    current_raw: value_for_diff.clone(),
-                                });
-                            entry.current_raw = value_for_diff;
-                        }
-                        this.dirty_nodes.insert(node_id);
-                        this.dirty_edits = !this.dirty_nodes.is_empty();
-                        this.apply_prepared_snapshot(prepared, window, cx);
-                        this.set_status(
-                            StatusLevel::Success,
-                            format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                    Ok(maybe_prepared) => {
+                        // Always persist edit_diffs / dirty_nodes for every successful RPC even
+                        // when a rapid follow-up edit skipped this edit's redundant snapshot.
+                        record_successful_property_edit(
+                            &mut this.edit_diffs,
+                            &mut this.edit_diff_seqs,
+                            &mut this.dirty_nodes,
+                            node_id,
+                            key_for_diff,
+                            orig_val,
+                            value_for_diff,
+                            seq,
                         );
+                        this.dirty_edits = !this.dirty_nodes.is_empty();
+                        if let Some(prepared) = maybe_prepared
+                            && this.edit_seq.load(Ordering::Acquire) == seq
+                        {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                            );
+                        }
                     }
-                    Ok(None) => {}
                     Err(e) => {
                         this.set_status(
                             StatusLevel::Error,
@@ -474,6 +540,7 @@ impl InspectorApp {
             return;
         };
         let epoch = self.session_gen;
+        let seq = self.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let svg_renderer = cx.svg_renderer();
         let preferred_node = target_node.or(self.selected_node_id);
         let task = cx.background_executor().spawn(async move {
@@ -496,8 +563,9 @@ impl InspectorApp {
                     Ok((n, prepared)) => {
                         match target_node {
                             Some(node_id) => {
-                                this.dirty_nodes.remove(&node_id);
+                                Arc::make_mut(&mut this.dirty_nodes).remove(&node_id);
                                 this.edit_diffs.retain(|(nid, _), _| *nid != node_id);
+                                this.edit_diff_seqs.retain(|(nid, _), _| *nid != node_id);
                                 this.dirty_edits = !this.dirty_nodes.is_empty();
                                 this.set_status(
                                     StatusLevel::Success,
@@ -505,8 +573,9 @@ impl InspectorApp {
                                 );
                             }
                             None => {
-                                this.dirty_nodes.clear();
+                                Arc::make_mut(&mut this.dirty_nodes).clear();
                                 this.edit_diffs.clear();
+                                this.edit_diff_seqs.clear();
                                 this.show_diff_drawer = false;
                                 this.dirty_edits = false;
                                 this.set_status(
@@ -515,14 +584,17 @@ impl InspectorApp {
                                 );
                             }
                         }
-                        this.apply_prepared_snapshot(prepared, window, cx);
+                        if this.edit_seq.load(Ordering::Acquire) == seq {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                        }
                     }
                     Err(e) => {
-                        this.status_text = if target_node.is_some() {
+                        let msg = if target_node.is_some() {
                             format!("还原失败: {e}")
                         } else {
                             format!("还原全部失败: {e}")
                         };
+                        this.set_status(StatusLevel::Error, msg);
                     }
                 }
                 cx.notify();
@@ -548,12 +620,65 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rec) = self.edit_diffs.get(&(node_id, key.clone())).cloned() else {
+        let Some(session) = self.session.clone() else {
+            self.set_status(StatusLevel::Error, "目标进程已断开，无法还原属性");
+            cx.notify();
             return;
         };
-        self.apply_property_edit(node_id, key.clone(), rec.original_raw, window, cx);
-        self.edit_diffs.remove(&(node_id, key));
+        if !self.edit_diffs.contains_key(&(node_id, key.clone())) {
+            return;
+        }
+        let epoch = self.session_gen;
+        let seq = self.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let svg_renderer = cx.svg_renderer();
+        let preferred_node = self.selected_node_id.or(Some(node_id));
+        let key_for_rpc = key.clone();
+        let key_for_status = key.clone();
+        self.set_status(StatusLevel::Info, format!("正在还原 {key_for_status} ..."));
         cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            let n = session.reset_property(node_id, &key_for_rpc)?;
+            let prepared =
+                fetch_snapshot_with_selected_props(&session, preferred_node, svg_renderer)?;
+            Ok::<_, std::io::Error>((n, prepared))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session_gen != epoch {
+                    return;
+                }
+                match res {
+                    Ok((_, prepared)) => {
+                        remove_reset_property_diff(
+                            &mut this.edit_diffs,
+                            &mut this.edit_diff_seqs,
+                            node_id,
+                            &key,
+                        );
+                        if this.edit_seq.load(Ordering::Acquire) == seq {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                        } else {
+                            this.sync_dirty_from_snapshot(&prepared.snapshot);
+                        }
+                        this.set_status(
+                            StatusLevel::Success,
+                            format!("已还原 {key_for_status} 热修改属性"),
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("还原 {key_for_status} 失败: {e}"),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -714,5 +839,132 @@ mod tests {
         );
         assert!(format_diff_as_xml(&diffs, 3.0).contains("android:layout_marginTop=\"16dp\""));
         assert!(format_diff_as_compose(&diffs, 3.0).is_empty());
+    }
+
+    #[test]
+    fn records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup() {
+        use inspector_protocol::{NodeKind, Rect, UiNode, WindowKind, WindowNode};
+
+        let skeleton_node = UiNode {
+            node_id: 9,
+            kind: NodeKind::XmlView,
+            class_name: "android.widget.ImageView".into(),
+            simple_name: "ImageView".into(),
+            res_id_name: Some("banner".into()),
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            },
+            visible: true,
+            properties: Vec::new(), // unselected skeleton node has empty properties
+            children: Vec::new(),
+        };
+        let snap = Snapshot {
+            package_name: "com.demo".into(),
+            pid: 1,
+            screen_width: 1080,
+            screen_height: 2400,
+            density: 3.0,
+            read_only_mode: false,
+            dirty_node_ids: Vec::new(),
+            windows: vec![WindowNode {
+                window_id: 1,
+                kind: WindowKind::Activity,
+                title: "Main".into(),
+                bounds: skeleton_node.bounds,
+                root: skeleton_node,
+            }],
+        };
+
+        // 1. Hit Stack quick-hide on unselected skeleton node synthesizes VISIBLE baseline
+        let prop_cache = HashMap::new();
+        let origin = resolve_property_edit_origin(Some(&snap), &prop_cache, 9, "visibility");
+        assert_eq!(
+            origin,
+            Some((
+                "ImageView @id/banner".into(),
+                PropertyValue::String("VISIBLE".into())
+            ))
+        );
+
+        // 2. Rapid edits across different properties (even when snapshot skipped) both record diffs
+        let mut diffs = HashMap::new();
+        let mut seqs = HashMap::new();
+        let mut dirty = Arc::new(HashSet::new());
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(120),
+            1,
+        );
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "visibility".into(),
+            origin,
+            PropertyValue::String("GONE".into()),
+            2,
+        );
+        // Out-of-order late completion for seq 1 cannot clobber newer seq 3 on same key
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(150),
+            3,
+        );
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(110),
+            1,
+        );
+        assert!(dirty.contains(&9));
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(
+            diffs.get(&(9, "width".into())).unwrap().current_raw,
+            PropertyValue::Int(150)
+        );
+        assert_eq!(
+            diffs.get(&(9, "visibility".into())).unwrap().original_raw,
+            PropertyValue::String("VISIBLE".into())
+        );
+
+        // 3. Single-property reset removes target key and shared width/width_mode baseline pair
+        diffs.insert(
+            (9, "width_mode".into()),
+            EditDiffRecord {
+                node_id: 9,
+                node_label: "ImageView @id/banner".into(),
+                key: "width_mode".into(),
+                original_raw: PropertyValue::String("WRAP_CONTENT".into()),
+                current_raw: PropertyValue::String("EXACT".into()),
+            },
+        );
+        remove_reset_property_diff(&mut diffs, &mut seqs, 9, "width");
+        assert!(!diffs.contains_key(&(9, "width".into())));
+        assert!(!diffs.contains_key(&(9, "width_mode".into())));
+        assert!(diffs.contains_key(&(9, "visibility".into())));
     }
 }

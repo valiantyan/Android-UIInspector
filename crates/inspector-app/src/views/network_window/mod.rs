@@ -37,7 +37,7 @@ struct ObservedAppState {
     network_capturing: bool,
     is_connected: bool,
     is_read_only: bool,
-    session_gen: u64,
+    network_session_epoch: u64,
     glass_theme: GlassThemeMode,
     selected_process_idx: Option<usize>,
     has_snapshot: bool,
@@ -53,7 +53,7 @@ impl ObservedAppState {
                 app.connection_mode(),
                 Some(ConnectionMode::ReadOnlyFallback { .. })
             ),
-            session_gen: app.session_gen,
+            network_session_epoch: app.network_session_epoch,
             glass_theme: app.glass_theme,
             selected_process_idx: app.selected_process_idx,
             has_snapshot: app.snapshot.is_some(),
@@ -63,7 +63,7 @@ impl ObservedAppState {
 
 struct AppSnapshot {
     p: GlassPalette,
-    session_gen: u64,
+    network_session_epoch: u64,
     is_read_only: bool,
     is_connected: bool,
     capturing: bool,
@@ -249,7 +249,7 @@ impl NetworkWindowView {
             .unwrap_or_else(|| "未连接进程".into());
         AppSnapshot {
             p,
-            session_gen: app_ref.session_gen,
+            network_session_epoch: app_ref.network_session_epoch,
             is_read_only,
             is_connected: app_ref.session.is_some(),
             capturing: app_ref.network_capturing,
@@ -838,7 +838,9 @@ impl Render for NetworkWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.read_app_snapshot(cx);
         let prev_len = self.list_state.item_count();
-        let mut outcome = self.store.sync(snap.session_gen, &snap.live_records);
+        let mut outcome = self
+            .store
+            .sync(snap.network_session_epoch, &snap.live_records);
 
         if outcome.reset_all_scroll_handles {
             self.resp_scroll_handles.clear();

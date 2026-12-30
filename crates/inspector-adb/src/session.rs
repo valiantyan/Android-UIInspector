@@ -74,6 +74,53 @@ fn validate_package_name(pkg: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Validates full Android process name (package plus optional `:suffix` segments) against shell injection.
+fn validate_process_name(proc_name: &str) -> io::Result<()> {
+    let mut parts = proc_name.split(':');
+    let Some(base) = parts.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Empty Android process name",
+        ));
+    };
+    validate_package_name(base)?;
+    for suffix in parts {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid Android process name: '{proc_name}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn format_attach_agent_invocation(pid: u32, proc_name: &str) -> io::Result<String> {
+    validate_process_name(proc_name)?;
+    let quoted_proc = shell_single_quote(proc_name);
+    Ok(format!(
+        "(cmd activity attach-agent {pid} \"$ARG\" || am attach-agent {quoted_proc} \"$ARG\")"
+    ))
+}
+
 struct RpcChannel {
     writer: BufWriter<TcpStream>,
     resp_rx: mpsc::Receiver<ResponseItem>,
@@ -90,6 +137,7 @@ impl AgentClient {
         device: &DeviceInfo,
         proc: &ProcessInfo,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, ProbeHandshake)> {
+        validate_process_name(&proc.package_name)?;
         let base_pkg = proc
             .package_name
             .split(':')
@@ -174,13 +222,13 @@ impl AgentClient {
         let so_name = format!("libaui_loader_{abi_name}_{so_hash}.so");
         let dex_name = format!("aui_agent_{dex_hash}.dex");
 
+        let quoted_base_pkg = shell_single_quote(base_pkg);
         let run_as_prefix = if proc.user_id > 0 {
-            format!("run-as --user {} {base_pkg}", proc.user_id)
+            format!("run-as --user {} {quoted_base_pkg}", proc.user_id)
         } else {
-            format!("run-as {base_pkg}")
+            format!("run-as {quoted_base_pkg}")
         };
-        let pid_str = proc.pid.to_string();
-        let proc_name = &proc.package_name;
+        let attach_invocation = format_attach_agent_invocation(proc.pid, &proc.package_name)?;
 
         // Combined single-shell fast path: if matching-hash .so and .dex are already in code_cache,
         // attach immediately in the same shell roundtrip (no extra push or attach subprocess).
@@ -188,7 +236,7 @@ impl AgentClient {
             "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
              if [ -n \"$APP_DIR\" ]; then \
                ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-               (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__; \
+               {attach_invocation} && echo __AUI_ATTACHED__; \
              else \
                echo __AUI_NEED_PUSH__; \
              fi"
@@ -220,7 +268,7 @@ impl AgentClient {
              rm -f {tmp_so} {tmp_dex}; \
              if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
              ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-             (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__"
+             {attach_invocation} && echo __AUI_ATTACHED__"
         );
         let out = adb_client::device_shell_text(
             &device.serial,
@@ -354,6 +402,14 @@ impl AgentClient {
 
     /// Serializes write + response wait under a single mutex so concurrent calls cannot scramble frames.
     fn request(&self, req: &AgentRequest) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
+        self.request_with_timeout(req, Duration::from_secs(8))
+    }
+
+    fn request_with_timeout(
+        &self,
+        req: &AgentRequest,
+        timeout: Duration,
+    ) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
         let mut ch = self
             .rpc
             .lock()
@@ -362,15 +418,22 @@ impl AgentClient {
             let _ = self.shutdown_handle.shutdown(Shutdown::Both);
             return Err(e);
         }
-        match ch.resp_rx.recv_timeout(Duration::from_secs(8)) {
+        match ch.resp_rx.recv_timeout(timeout) {
             Ok(ResponseItem::Message { msg, png }) => Ok((*msg, png)),
             Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Tear down the stream so a late response can never desync subsequent requests
                 let _ = self.shutdown_handle.shutdown(Shutdown::Both);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Agent response timed out",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "Agent connection closed",
                 ))
             }
         }
@@ -765,10 +828,68 @@ mod tests {
         assert!(validate_package_name("com.foo; rm -rf /").is_err());
         assert!(validate_package_name("").is_err());
 
+        assert!(validate_process_name("com.example.app").is_ok());
+        assert!(validate_process_name("com.example.app:remote").is_ok());
+        assert!(validate_process_name("com.example.app:sandboxed_process0:0").is_ok());
+        assert!(validate_process_name("com.example.app:remote; id").is_err());
+        assert!(validate_process_name("com.example.app:$(whoami)").is_err());
+        assert!(validate_process_name("com.example.app:").is_err());
+        assert!(validate_process_name(":remote").is_err());
+
+        let cmd = format_attach_agent_invocation(42, "com.example.app:push").unwrap();
+        assert!(cmd.contains("am attach-agent 'com.example.app:push' \"$ARG\""));
+        assert!(format_attach_agent_invocation(42, "com.example.app:push; id").is_err());
+
         assert_eq!(
             extract_abs_dir("WARNING: linker noise\n/data/user/0/com.demo.app\n"),
             Some("/data/user/0/com.demo.app".to_string())
         );
+    }
+
+    #[test]
+    fn rpc_distinguishes_disconnected_from_timed_out() {
+        // 1. Silent peer triggers TimedOut
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let err = client
+            .request_with_timeout(&AgentRequest::ResetAll, Duration::from_millis(50))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(client);
+        server.join().unwrap();
+
+        // 2. Disconnected response channel returns ConnectionReset (NOT TimedOut)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = thread::spawn(move || {
+            let (_sock, _) = listener2.accept().unwrap();
+            // Keep socket open briefly while test constructs client with closed resp_rx
+            thread::sleep(Duration::from_millis(100));
+        });
+        let stream2 = TcpStream::connect(addr2).unwrap();
+        let shutdown_handle = stream2.try_clone().unwrap();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        drop(resp_tx); // immediately disconnected
+        let client2 = AgentClient {
+            rpc: Mutex::new(RpcChannel {
+                writer: BufWriter::new(stream2),
+                resp_rx,
+            }),
+            shutdown_handle,
+        };
+        let disc_err = client2
+            .request_with_timeout(&AgentRequest::ResetAll, Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(disc_err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(disc_err.to_string().contains("closed"));
+        drop(client2);
+        server2.join().unwrap();
     }
 
     #[test]

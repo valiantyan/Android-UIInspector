@@ -65,6 +65,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .child(
                     div()
                         .id(SharedString::from(format!("diff-reset-{i}")))
+                        .role(Role::Button)
+                        .accessibility_id(SharedString::from(format!("diff-reset-{i}")))
+                        .aria_label(format!("还原 {}", rec.key))
                         .flex_shrink_0()
                         .px_2()
                         .py_0p5()
@@ -106,6 +109,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .id("diff-drawer-header")
                         .role(Role::Heading)
                         .accessibility_id("diff-drawer-header")
+                        .aria_label(format!("热改 Diff 清单 ({total})"))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.amber_text)
                         .child(format!("热改 Diff 清单 ({total})")),
@@ -168,6 +172,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     vec![
                         div()
                             .id("diff-empty")
+                            .role(Role::Status)
+                            .accessibility_id("diff-empty")
+                            .aria_label("暂无热改记录")
                             .px_2p5()
                             .py_1()
                             .text_xs()

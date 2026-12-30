@@ -52,7 +52,7 @@ pub fn render(
                     },
                     GlassBtnKind::Secondary,
                     !app.is_busy(),
-                    cx.listener(|this, _, window, cx| this.refresh_devices(window, cx)),
+                    cx.listener(|this, _, _, cx| this.refresh_devices(cx)),
                 )),
         )
         .child(if let Some(err) = &app.last_scan_error {
@@ -216,8 +216,8 @@ pub fn render(
                                     p.text_secondary
                                 })
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_show_release_apps(window, cx);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_show_release_apps(cx);
                                 }))
                                 .child(if app.show_release_apps {
                                     "已含 Release (只读)"
@@ -279,8 +279,8 @@ pub fn render(
                             format!("查看 {release_count} 个 Release (只读)"),
                             GlassBtnKind::TintAmber,
                             true,
-                            cx.listener(|this, _, window, cx| {
-                                this.toggle_show_release_apps(window, cx);
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_show_release_apps(cx);
                             }),
                         )
                     }))
@@ -336,7 +336,7 @@ pub fn render(
                             .justify_between()
                             .gap_2()
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                this.select_launch_process(idx, window, cx);
+                                this.select_launch_process(idx, cx);
                                 if ev.click_count() >= 2 && !this.is_busy() {
                                     this.connect_process(idx, window, cx);
                                 }

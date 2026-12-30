@@ -24,7 +24,7 @@ if [[ ! -f "assets/agent/aui_agent.dex" || ! -f "assets/agent/libaui_loader_arm6
   ./scripts/build-agent.sh
 fi
 
-cargo build -p inspector-app "${CARGO_FLAGS[@]}"
+cargo build -p inspector-app ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 
 APP_DIR="$ROOT_DIR/target/e2e/AndroidUIInspector.app"
 rm -rf "$APP_DIR"

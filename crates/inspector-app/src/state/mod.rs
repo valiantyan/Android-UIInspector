@@ -5,7 +5,7 @@ pub mod properties;
 mod session;
 mod source;
 
-pub use adb_commands::AdbHistoryEntry;
+pub use adb_commands::{AdbHistoryEntry, AdbRunState, widest_output_line_index};
 pub use network::NetworkRingBuffer;
 
 use crate::views;
@@ -142,7 +142,7 @@ pub struct InspectorApp {
     pub(crate) logcat_watcher: Option<LogcatWatcher>,
     pub(crate) logcat_serial: Option<String>,
     pub(crate) logcat_rx: Option<mpsc::Receiver<AdbLogEntry>>,
-    pub adb_logs: VecDeque<AdbLogEntry>,
+    pub adb_logs: VecDeque<Arc<AdbLogEntry>>,
     pub unread_error_count: usize,
     pub show_log_panel: bool,
     pub log_filter: LogFilter,
@@ -152,11 +152,12 @@ pub struct InspectorApp {
     pub network_buffer: NetworkRingBuffer,
     pub network_capturing: bool,
     pub network_version: u64,
+    pub(crate) network_session_epoch: u64,
     pub network_signal: Entity<NetworkSignal>,
     pub network_window: Option<WindowHandle<Root>>,
 
     pub adb_window: Option<WindowHandle<Root>>,
-    pub adb_history: VecDeque<AdbHistoryEntry>,
+    pub adb_history: VecDeque<Arc<AdbHistoryEntry>>,
     pub adb_history_version: u64,
     pub adb_favorites_version: u64,
 
@@ -189,8 +190,9 @@ pub struct InspectorApp {
     pub use_dp_unit: bool,
     pub glass_theme: GlassThemeMode,
     pub dirty_edits: bool,
-    pub dirty_nodes: HashSet<u64>,
+    pub dirty_nodes: Arc<HashSet<u64>>,
     pub edit_diffs: HashMap<(u64, String), EditDiffRecord>,
+    pub(crate) edit_diff_seqs: HashMap<(u64, String), u64>,
     pub show_diff_drawer: bool,
     pub canvas_hit_menu: Option<(f32, f32, Vec<u64>)>,
     pub show_process_switcher: bool,
@@ -202,8 +204,8 @@ pub struct InspectorApp {
     pub(crate) scan_gen: u64,
     pub(crate) session_gen: u64,
     pub(crate) edit_seq: Arc<AtomicU64>,
-    pub status_text: String,
-    pub status_level: StatusLevel,
+    status_text: String,
+    status_level: StatusLevel,
 
     pub screen_render_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub canvas_container_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -262,9 +264,50 @@ impl InspectorApp {
         }
     }
 
+    pub fn status_text(&self) -> &str {
+        &self.status_text
+    }
+
+    pub fn status_level(&self) -> StatusLevel {
+        self.status_level
+    }
+
     pub fn set_status(&mut self, level: StatusLevel, msg: impl Into<String>) {
         self.status_level = level;
         self.status_text = msg.into();
+    }
+
+    pub fn sync_auto_refresh_to_session(&self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !matches!(session.mode(), ConnectionMode::AgentAttached) {
+            return;
+        }
+        let enabled = self.auto_refresh;
+        cx.background_executor()
+            .spawn(async move {
+                let _ = session.set_auto_sync(enabled);
+            })
+            .detach();
+    }
+
+    pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url_owned = url.to_string();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&url_owned).status();
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url_owned)
+                .status();
+            #[cfg(target_os = "windows")]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url_owned])
+                .status();
+        });
+        self.set_status(StatusLevel::Info, format!("已在浏览器打开: {url}"));
+        cx.notify();
     }
 
     pub fn close_popovers(&mut self) {
@@ -334,7 +377,7 @@ impl InspectorApp {
                 AppScreen::Workspace => self.refresh_snapshot(None, window, cx),
                 AppScreen::Launcher => {
                     if !self.is_busy() {
-                        self.refresh_devices(window, cx);
+                        self.refresh_devices(cx);
                     }
                 }
                 AppScreen::SetupGuide => {
@@ -464,7 +507,7 @@ impl InspectorApp {
                         Some(i) => (i + 1).min(self.processes.len() - 1),
                         None => 0,
                     };
-                    self.select_launch_process(next, window, cx);
+                    self.select_launch_process(next, cx);
                     cx.stop_propagation();
                 }
                 _ => {}
@@ -611,6 +654,7 @@ impl InspectorApp {
             network_buffer: NetworkRingBuffer::new(),
             network_capturing: true,
             network_version: 0,
+            network_session_epoch: 0,
             network_signal,
             network_window: None,
             adb_window: None,
@@ -646,8 +690,9 @@ impl InspectorApp {
             use_dp_unit: source_config.use_dp_unit,
             glass_theme,
             dirty_edits: false,
-            dirty_nodes: HashSet::new(),
+            dirty_nodes: Arc::new(HashSet::new()),
             edit_diffs: HashMap::new(),
+            edit_diff_seqs: HashMap::new(),
             show_diff_drawer: false,
             canvas_hit_menu: None,
             show_process_switcher: false,
@@ -787,39 +832,16 @@ impl Render for InspectorApp {
                     .text_xs()
                     .text_color(p.text_secondary)
                     .child({
-                        let status_color = match self.status_level {
-                            StatusLevel::Info => {
-                                if self.status_text.contains("失败")
-                                    || self.status_text.contains("错误")
-                                    || self.status_text.contains("无效")
-                                    || self.status_text.contains("断开")
-                                {
-                                    p.red_text
-                                } else if self.status_text.contains("已")
-                                    || self.status_text.contains("成功")
-                                {
-                                    p.green_text
-                                } else if self.status_text.contains("降级")
-                                    || self.status_text.contains("未")
-                                {
-                                    p.amber_text
-                                } else {
-                                    p.text_secondary
-                                }
-                            }
-                            StatusLevel::Success => p.green_text,
-                            StatusLevel::Warn => p.amber_text,
-                            StatusLevel::Error => p.red_text,
-                        };
+                        let status_color = status_color_for(self.status_level(), p);
                         div()
                             .id("status-bar-text")
                             .role(Role::Status)
                             .accessibility_id("status-bar-text")
-                            .aria_label(self.status_text.clone())
+                            .aria_label(self.status_text().to_string())
                             .min_w_0()
                             .truncate()
                             .text_color(status_color)
-                            .child(self.status_text.clone())
+                            .child(self.status_text().to_string())
                     })
                     .child(
                         div()
@@ -887,5 +909,28 @@ impl Render for InspectorApp {
                             ),
                     ),
             )
+    }
+}
+
+pub(crate) fn status_color_for(level: StatusLevel, p: GlassPalette) -> gpui::Rgba {
+    match level {
+        StatusLevel::Info => p.text_secondary,
+        StatusLevel::Success => p.green_text,
+        StatusLevel::Warn => p.amber_text,
+        StatusLevel::Error => p.red_text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_color_uses_explicit_level_without_substring_guessing() {
+        let p = GlassThemeMode::Dark.palette();
+        assert_eq!(status_color_for(StatusLevel::Info, p), p.text_secondary);
+        assert_eq!(status_color_for(StatusLevel::Success, p), p.green_text);
+        assert_eq!(status_color_for(StatusLevel::Warn, p), p.amber_text);
+        assert_eq!(status_color_for(StatusLevel::Error, p), p.red_text);
     }
 }

@@ -84,13 +84,13 @@ pub struct NetworkRecord {
 
 impl NetworkRecord {
     /// Produces structured multi-line cURL tokens (`curl --request ... \`, `--header ... \`,
-    /// `--data-raw '...'`) shared by both the syntax-highlighted UI and clipboard export.
+    /// `--data-raw '...'`) for syntax-highlighted UI inspection (pretty-printing valid JSON bodies).
     pub fn curl_lines(&self) -> Vec<CurlDisplayLine> {
-        let method = if self.method.trim().is_empty() {
-            "GET"
-        } else {
-            self.method.trim()
-        };
+        self.build_curl_lines(true)
+    }
+
+    fn build_curl_lines(&self, pretty_json_body: bool) -> Vec<CurlDisplayLine> {
+        let method = format_curl_method(&self.method);
         let mut lines = vec![CurlDisplayLine {
             indent: false,
             keyword: format!("curl --request {method}"),
@@ -98,12 +98,22 @@ impl NetworkRecord {
             trailing_slash: false,
         }];
 
+        let mut needs_compressed = false;
         for h in &self.request_headers {
             let name = sanitize_header_part(&h.name);
-            if name.is_empty() || name.starts_with(':') {
+            if name.is_empty()
+                || name.starts_with(':')
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+            {
                 continue;
             }
             let value = sanitize_header_part(&h.value);
+            if name.eq_ignore_ascii_case("accept-encoding")
+                && accept_encoding_requests_compression(&value)
+            {
+                needs_compressed = true;
+            }
             let combined = format!("{name}: {value}");
             lines.push(CurlDisplayLine {
                 indent: true,
@@ -113,10 +123,23 @@ impl NetworkRecord {
             });
         }
 
+        if needs_compressed {
+            lines.push(CurlDisplayLine {
+                indent: true,
+                keyword: "--compressed".into(),
+                value: String::new(),
+                trailing_slash: false,
+            });
+        }
+
         if let Some(body) = &self.request_body
             && !body.is_empty()
         {
-            let formatted = format_request_body_for_curl(body);
+            let formatted = if pretty_json_body {
+                format_request_body_for_curl(body)
+            } else {
+                body.clone()
+            };
             lines.push(CurlDisplayLine {
                 indent: true,
                 keyword: "--data-raw".into(),
@@ -148,22 +171,18 @@ impl NetworkRecord {
         lines
     }
 
-    /// Formats a reproducible multi-line POSIX/zsh-safe `curl` command preserving all request headers.
+    /// Formats a strictly reproducible multi-line POSIX/zsh-safe `curl` command for clipboard copy
+    /// and file export: strips hop-by-hop length/framing headers, appends `--compressed` when
+    /// needed, safe-quotes non-token methods, and preserves exact raw `request_body` bytes without
+    /// inserting continuation indentation.
     pub fn format_curl(&self) -> String {
-        self.curl_lines()
+        self.build_curl_lines(false)
             .into_iter()
             .map(|line| {
                 let prefix = if line.indent { "  " } else { "" };
                 let suffix = if line.trailing_slash { " \\" } else { "" };
-                if line.value.contains('\n') {
-                    let mut val_lines = line.value.lines();
-                    let first = val_lines.next().unwrap_or("");
-                    let mut out = format!("{prefix}{} {first}", line.keyword);
-                    for rest in val_lines {
-                        let _ = write!(out, "\n{prefix}{rest}");
-                    }
-                    out.push_str(suffix);
-                    out
+                if line.value.is_empty() {
+                    format!("{prefix}{}{suffix}", line.keyword)
                 } else {
                     format!("{prefix}{} {}{suffix}", line.keyword, line.value)
                 }
@@ -217,6 +236,31 @@ fn try_pretty_json(raw: &str) -> Option<String> {
 
 fn format_request_body_for_curl(raw: &str) -> String {
     try_pretty_json(raw).unwrap_or_else(|| raw.to_string())
+}
+
+fn format_curl_method(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "GET".to_string();
+    }
+    // Unquoted only for shell-safe RFC 9110 subset; any metacharacter/whitespace/newline is quoted.
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        trimmed.to_string()
+    } else {
+        shell_quote_single_line(trimmed)
+    }
+}
+
+fn accept_encoding_requests_compression(header_value: &str) -> bool {
+    header_value.split(',').any(|part| {
+        let encoding = part.split(';').next().unwrap_or("").trim();
+        encoding.eq_ignore_ascii_case("gzip")
+            || encoding.eq_ignore_ascii_case("deflate")
+            || encoding.eq_ignore_ascii_case("br")
+    })
 }
 
 fn sanitize_header_part(s: &str) -> String {
@@ -356,6 +400,7 @@ mod tests {
         assert!(lines[1].trailing_slash);
         assert_eq!(lines[3].keyword, "--data-raw");
         assert!(!lines[3].trailing_slash);
+        assert!(lines[3].value.contains('\n'));
 
         let curl = rec.format_curl();
         assert!(
@@ -363,7 +408,66 @@ mod tests {
         );
         assert!(curl.contains("\n  --header 'Authorization: Bearer tok'\\''en' \\"));
         assert!(curl.contains("\n  --header 'Content-Type: application/json' \\"));
-        assert!(curl.contains("\n  --data-raw '{\n    \"page\": 1,\n    \"q\": \"hello\"\n  }'"));
+        // Export preserves exact raw body bytes without pretty-printing or injecting indent spaces.
+        assert!(curl.ends_with("\n  --data-raw '{\"page\":1,\"q\":\"hello\"}'"));
+    }
+
+    #[test]
+    fn wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method()
+     {
+        let mut rec = sample_record();
+        rec.request_headers = vec![
+            HttpHeader {
+                name: "Host".into(),
+                value: "api.example.com".into(),
+            },
+            HttpHeader {
+                name: "Content-Length".into(),
+                value: "999".into(),
+            },
+            HttpHeader {
+                name: "content-length".into(),
+                value: "42".into(),
+            },
+            HttpHeader {
+                name: "Transfer-Encoding".into(),
+                value: "chunked".into(),
+            },
+            HttpHeader {
+                name: "Accept-Encoding".into(),
+                value: "gzip, deflate;q=0.8, br".into(),
+            },
+        ];
+        rec.request_body = Some("<root>\n  <item>a</item>\n</root>\n".into());
+
+        let curl = rec.format_curl();
+        assert!(!curl.to_ascii_lowercase().contains("content-length"));
+        assert!(!curl.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(curl.contains("\n  --compressed \\\n"));
+        // Multi-line XML and trailing newline preserved byte-for-byte without `"  "` continuation prefix.
+        assert!(curl.ends_with("\n  --data-raw '<root>\n  <item>a</item>\n</root>\n'"));
+
+        // Identity-only Accept-Encoding does NOT add --compressed
+        rec.request_headers = vec![HttpHeader {
+            name: "Accept-Encoding".into(),
+            value: "identity".into(),
+        }];
+        assert!(!rec.format_curl().contains("--compressed"));
+
+        // Malicious HTTP method injection attempts are strictly POSIX-quoted
+        rec.method = "POST; touch /tmp/pwned #".into();
+        let injected_curl = rec.format_curl();
+        assert!(
+            injected_curl.starts_with("curl --request 'POST; touch /tmp/pwned #' "),
+            "unexpected curl: {injected_curl}"
+        );
+
+        rec.method = "GET' $(whoami)\nrm -rf /".into();
+        let ctrl_curl = rec.format_curl();
+        assert!(
+            ctrl_curl.starts_with("curl --request $'GET\\' $(whoami)\\nrm -rf /' "),
+            "unexpected ctrl curl: {ctrl_curl}"
+        );
     }
 
     #[test]

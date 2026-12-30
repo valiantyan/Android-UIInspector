@@ -383,7 +383,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .and_then(|s| s.hit_test(dev_x, dev_y))
                 {
                     this.select_node_from_canvas(hit_id, window, cx);
-                    this.status_text = format!("画面拾取 ({dev_x}, {dev_y}) → 节点 #{hit_id}");
+                    this.set_status(
+                        crate::state::StatusLevel::Info,
+                        format!("画面拾取 ({dev_x}, {dev_y}) → 节点 #{hit_id}"),
+                    );
                     cx.notify();
                 }
             }),
@@ -399,6 +402,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .child(hover_overlay)
         .children(app.canvas_hit_menu.as_ref().and_then(|(mx, my, ids)| {
             let snap = app.snapshot.as_ref()?;
+            let can_hide_views = !snap.read_only_mode
+                && app.session.is_some()
+                && !matches!(
+                    app.connection_mode(),
+                    Some(inspector_adb::ConnectionMode::ReadOnlyFallback { .. })
+                );
             let items: Vec<_> = ids
                 .iter()
                 .take(10)
@@ -408,6 +417,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     } else {
                         snap.find_node(nid)?
                     };
+                    let can_hide_node =
+                        can_hide_views && n.kind != inspector_protocol::NodeKind::ComposeNode;
                     let label = n
                         .res_id_name
                         .as_deref()
@@ -432,7 +443,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 this.select_node_from_canvas(nid, window, cx);
                             }))
                             .child(div().min_w_0().truncate().child(label))
-                            .child(
+                            .children(can_hide_node.then(|| {
                                 div()
                                     .id(gpui::SharedString::from(format!("hit-stack-hide-{nid}")))
                                     .flex_shrink_0()
@@ -457,8 +468,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                             cx,
                                         );
                                     }))
-                                    .child("隐藏"),
-                            ),
+                                    .child("隐藏")
+                            })),
                     )
                 })
                 .collect();

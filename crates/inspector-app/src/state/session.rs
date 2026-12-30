@@ -174,13 +174,13 @@ impl InspectorApp {
         }
     }
 
-    pub fn toggle_show_release_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_show_release_apps(&mut self, cx: &mut Context<Self>) {
         self.show_release_apps = !self.show_release_apps;
-        self.apply_process_filter(window, cx);
+        self.apply_process_filter(cx);
         cx.notify();
     }
 
-    pub(super) fn apply_process_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_process_filter(&mut self, cx: &mut Context<Self>) {
         let prev_pkg = self
             .selected_process_idx
             .and_then(|i| self.processes.get(i))
@@ -200,7 +200,7 @@ impl InspectorApp {
                 .as_deref()
                 .and_then(|pkg| self.processes.iter().position(|p| p.package_name == pkg))
                 .unwrap_or(0);
-            self.select_launch_process(next_idx, window, cx);
+            self.select_launch_process(next_idx, cx);
         }
     }
 
@@ -235,7 +235,7 @@ impl InspectorApp {
 
     pub fn run_adb_health_check(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
         auto_enter_launcher: bool,
     ) {
@@ -246,9 +246,9 @@ impl InspectorApp {
         let task = cx
             .background_executor()
             .spawn(async move { check_adb_health() });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let report = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 this.adb_health_checking = false;
                 let ready = report.is_ready();
                 if ready {
@@ -262,7 +262,7 @@ impl InspectorApp {
                     this.adb_health = Some(report);
                     if auto_enter_launcher || was_blocked {
                         this.screen = AppScreen::Launcher;
-                        this.refresh_devices(window, cx);
+                        this.refresh_devices(cx);
                     } else {
                         this.set_status(StatusLevel::Success, format!("ADB 健康检查通过：{ver}"));
                     }
@@ -287,7 +287,7 @@ impl InspectorApp {
         self.run_adb_health_check(window, cx, false);
     }
 
-    pub fn close_setup_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn close_setup_guide(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.adb_gate_blocked
             || !self
                 .adb_health
@@ -298,26 +298,8 @@ impl InspectorApp {
         }
         self.screen = AppScreen::Launcher;
         if self.devices.is_empty() && !self.is_busy() {
-            self.refresh_devices(window, cx);
+            self.refresh_devices(cx);
         }
-        cx.notify();
-    }
-
-    pub fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
-        let url_owned = url.to_string();
-        std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&url_owned).status();
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&url_owned)
-                .status();
-            #[cfg(target_os = "windows")]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &url_owned])
-                .status();
-        });
-        self.set_status(StatusLevel::Info, format!("已在浏览器打开: {url}"));
         cx.notify();
     }
 
@@ -348,8 +330,9 @@ impl InspectorApp {
         self.prop_editor_node_id = None;
         self.invalid_prop_keys.clear();
         self.dirty_edits = false;
-        self.dirty_nodes.clear();
+        Arc::make_mut(&mut self.dirty_nodes).clear();
         self.edit_diffs.clear();
+        self.edit_diff_seqs.clear();
         self.show_diff_drawer = false;
         self.canvas_hit_menu = None;
         self.show_process_switcher = false;
@@ -363,7 +346,7 @@ impl InspectorApp {
         self.reset_network_state(cx);
     }
 
-    pub fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         let epoch = self.scan_gen;
         let prev_serial = self
@@ -372,15 +355,15 @@ impl InspectorApp {
             .map(|d| d.serial.clone());
 
         self.busy_op = BusyOp::ScanningDevices;
-        self.status_text = "正在扫描 ADB 设备...".to_string();
+        self.set_status(StatusLevel::Info, "正在扫描 ADB 设备...");
         cx.notify();
 
         let task = cx
             .background_executor()
             .spawn(async move { list_devices() });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if this.scan_gen != epoch {
                     return;
                 }
@@ -395,8 +378,10 @@ impl InspectorApp {
                             this.all_processes.clear();
                             this.processes.clear();
                             this.stop_logcat();
-                            this.status_text =
-                                "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）".into();
+                            this.set_status(
+                                StatusLevel::Warn,
+                                "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）",
+                            );
                         } else {
                             let idx = prev_serial
                                 .as_deref()
@@ -411,11 +396,14 @@ impl InspectorApp {
                                 this.selected_device_idx = Some(online_idx);
                                 let serial = this.devices[online_idx].serial.clone();
                                 this.start_logcat_for(&serial, cx);
-                                this.status_text = format!(
-                                    "已发现 {} 台设备，正在扫描可调试进程...",
-                                    this.devices.len()
+                                this.set_status(
+                                    StatusLevel::Info,
+                                    format!(
+                                        "已发现 {} 台设备，正在扫描可调试进程...",
+                                        this.devices.len()
+                                    ),
                                 );
-                                this.refresh_processes_for(serial, window, cx);
+                                this.refresh_processes_for(serial, cx);
                             } else {
                                 this.selected_device_idx = Some(0);
                                 this.selected_process_idx = None;
@@ -423,7 +411,7 @@ impl InspectorApp {
                                 this.processes.clear();
                                 this.stop_logcat();
                                 let state = &this.devices[0].state;
-                                this.status_text = if state == "unauthorized" {
+                                let msg = if state == "unauthorized" {
                                     "检测到未授权设备：请在手机屏幕上点击「允许 USB 调试」后重新扫描"
                                         .into()
                                 } else {
@@ -431,6 +419,7 @@ impl InspectorApp {
                                         "设备处于 {state} 状态，请重新插拔数据线或执行 adb reconnect"
                                     )
                                 };
+                                this.set_status(StatusLevel::Warn, msg);
                             }
                         }
                     }
@@ -441,7 +430,7 @@ impl InspectorApp {
                         this.all_processes.clear();
                         this.processes.clear();
                         this.push_adb_log(LogLevel::Error, "ADB", format!("扫描设备失败: {msg}"));
-                        this.status_text = format!("ADB 扫描失败: {msg}");
+                        this.set_status(StatusLevel::Error, format!("ADB 扫描失败: {msg}"));
                     }
                 }
                 cx.notify();
@@ -460,25 +449,21 @@ impl InspectorApp {
         if !self.devices[idx].is_online() {
             self.processes.clear();
             self.stop_logcat();
-            self.status_text = if self.devices[idx].state == "unauthorized" {
+            let msg = if self.devices[idx].state == "unauthorized" {
                 "该设备尚未授权：请在手机端点击「允许 USB 调试」后重新扫描".into()
             } else {
                 format!("设备当前不可用 ({})", self.devices[idx].state)
             };
+            self.set_status(StatusLevel::Warn, msg);
             cx.notify();
             return;
         }
         let serial = self.devices[idx].serial.clone();
         self.start_logcat_for(&serial, cx);
-        self.refresh_processes_for(serial, window, cx);
+        self.refresh_processes_for(serial, cx);
     }
 
-    pub fn refresh_processes_for(
-        &mut self,
-        serial: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn refresh_processes_for(&mut self, serial: String, cx: &mut Context<Self>) {
         self.scan_gen = self.scan_gen.wrapping_add(1);
         let epoch = self.scan_gen;
 
@@ -488,9 +473,9 @@ impl InspectorApp {
         let task = cx
             .background_executor()
             .spawn(async move { list_processes(&serial) });
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 if this.scan_gen != epoch {
                     return;
                 }
@@ -498,7 +483,7 @@ impl InspectorApp {
                 match res {
                     Ok(procs) => {
                         this.all_processes = procs;
-                        this.apply_process_filter(window, cx);
+                        this.apply_process_filter(cx);
                         let count = this.processes.len();
                         if count == 0 {
                             let release_cnt = this
@@ -506,7 +491,7 @@ impl InspectorApp {
                                 .iter()
                                 .filter(|p| !p.debuggable)
                                 .count();
-                            this.status_text = if release_cnt > 0 && !this.show_release_apps {
+                            let msg = if release_cnt > 0 && !this.show_release_apps {
                                 format!(
                                     "未发现运行中的 Debug 包（检测到 {release_cnt} 个 Release 应用，可展开只读检视）"
                                 )
@@ -514,15 +499,19 @@ impl InspectorApp {
                                 "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）"
                                     .into()
                             };
+                            this.set_status(StatusLevel::Warn, msg);
                         } else {
-                            this.status_text = format!(
-                                "已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!(
+                                    "已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"
+                                ),
                             );
                         }
                     }
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "ADB", format!("获取进程列表失败: {e}"));
-                        this.status_text = format!("获取进程列表失败: {e}");
+                        this.set_status(StatusLevel::Error, format!("获取进程列表失败: {e}"));
                     }
                 }
                 cx.notify();
@@ -531,12 +520,7 @@ impl InspectorApp {
         .detach();
     }
 
-    pub fn select_launch_process(
-        &mut self,
-        idx: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn select_launch_process(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx >= self.processes.len() {
             return;
         }
@@ -569,7 +553,10 @@ impl InspectorApp {
         self.session_gen = self.session_gen.wrapping_add(1);
         let epoch = self.session_gen;
         self.busy_op = BusyOp::Connecting;
-        self.status_text = format!("正在重新查找并附着 {target_pkg} ...");
+        self.set_status(
+            StatusLevel::Info,
+            format!("正在重新查找并附着 {target_pkg} ..."),
+        );
         cx.notify();
 
         let svg_renderer = cx.svg_renderer();
@@ -601,6 +588,7 @@ impl InspectorApp {
                     Ok((proc, session, rx, prepared)) => {
                         let session_ref = session.clone();
                         this.set_active_session(Some(session), cx);
+                        this.sync_auto_refresh_to_session(cx);
                         this.install_session_event_rx(rx);
                         this.reset_network_state(cx);
                         this.sync_network_history_from_session(cx);
@@ -620,7 +608,7 @@ impl InspectorApp {
                     }
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "Session", format!("重新连接失败: {e}"));
-                        this.status_text = format!("重新连接失败: {e}");
+                        this.set_status(StatusLevel::Error, format!("重新连接失败: {e}"));
                     }
                 }
                 cx.notify();
@@ -639,10 +627,10 @@ impl InspectorApp {
             && dev.is_online()
         {
             let serial = dev.serial.clone();
-            self.refresh_processes_for(serial, window, cx);
+            self.refresh_processes_for(serial, cx);
             return;
         }
-        self.refresh_devices(window, cx);
+        self.refresh_devices(cx);
     }
 
     pub fn connect_process(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,18 +653,20 @@ impl InspectorApp {
         let epoch = self.session_gen;
         self.busy_op = BusyOp::Connecting;
         self.dirty_edits = false;
-        self.dirty_nodes.clear();
+        Arc::make_mut(&mut self.dirty_nodes).clear();
         self.edit_diffs.clear();
+        self.edit_diff_seqs.clear();
         self.show_diff_drawer = false;
         self.canvas_hit_menu = None;
         self.show_process_switcher = false;
         self.show_source_menu = false;
         self.show_ide_menu = false;
-        self.status_text = if proc.debuggable {
+        let conn_msg = if proc.debuggable {
             format!("正在为 {} 自动挂载零配置探针...", proc.package_name)
         } else {
             format!("正在以纯 ADB 只读模式连接 {}...", proc.package_name)
         };
+        self.set_status(StatusLevel::Info, conn_msg);
         cx.notify();
 
         let dev_serial = device.serial.clone();
@@ -700,6 +690,7 @@ impl InspectorApp {
                         match snap_res {
                             Ok(prepared) => {
                                 this.set_active_session(Some(session), cx);
+                                this.sync_auto_refresh_to_session(cx);
                                 this.install_session_event_rx(rx);
                                 this.reset_network_state(cx);
                                 this.sync_network_history_from_session(cx);
@@ -723,13 +714,16 @@ impl InspectorApp {
                                     "Snapshot",
                                     format!("抓取页面快照失败: {e}"),
                                 );
-                                this.status_text = format!("已连接但抓取页面快照失败: {e}");
+                                this.set_status(
+                                    StatusLevel::Error,
+                                    format!("已连接但抓取页面快照失败: {e}"),
+                                );
                             }
                         }
                     }
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "ADB", format!("连接目标进程失败: {e}"));
-                        this.status_text = format!("连接目标进程失败: {e}");
+                        this.set_status(StatusLevel::Error, format!("连接目标进程失败: {e}"));
                     }
                 }
                 cx.notify();
@@ -745,7 +739,10 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.session.clone() else {
-            self.status_text = "当前未连接到目标进程，请点击「重新连接」或「切换 App」".into();
+            self.set_status(
+                StatusLevel::Warn,
+                "当前未连接到目标进程，请点击「重新附着 ↻」或「切换 App」",
+            );
             cx.notify();
             return;
         };
@@ -763,11 +760,11 @@ impl InspectorApp {
         let epoch = self.session_gen;
         self.busy_op = BusyOp::RefreshingSnapshot;
         self.pending_refresh = None;
-        if let Some(r) = reason {
-            self.status_text = format!("自动刷新中 ({r})...");
-        } else {
-            self.status_text = "正在同步手机页面与视图树...".into();
-        }
+        let sync_msg = match reason {
+            Some(r) => format!("自动刷新中 ({r})..."),
+            None => "正在同步手机页面与视图树...".into(),
+        };
+        self.set_status(StatusLevel::Info, sync_msg);
         cx.notify();
 
         let svg_renderer = cx.svg_renderer();
@@ -788,17 +785,23 @@ impl InspectorApp {
                         let win_count = prepared.snapshot.windows.len();
                         let missing_shot = prepared.image.is_none();
                         this.apply_prepared_snapshot(prepared, window, cx);
-                        this.status_text = if missing_shot {
-                            format!(
-                                "已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）"
-                            )
+                        if missing_shot {
+                            this.set_status(
+                                StatusLevel::Warn,
+                                format!(
+                                    "已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）"
+                                ),
+                            );
                         } else {
-                            format!("已同步 {win_count} 个窗口快照")
-                        };
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!("已同步 {win_count} 个窗口快照"),
+                            );
+                        }
                     }
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "Snapshot", format!("刷新快照失败: {e}"));
-                        this.status_text = format!("刷新快照失败: {e}");
+                        this.set_status(StatusLevel::Error, format!("刷新快照失败: {e}"));
                     }
                 }
                 if let Some(pending) = this.pending_refresh.take() {
@@ -894,8 +897,10 @@ impl InspectorApp {
     }
 
     pub(super) fn sync_dirty_from_snapshot(&mut self, snap: &Snapshot) {
-        self.dirty_nodes = snap.dirty_node_ids.iter().copied().collect();
+        self.dirty_nodes = Arc::new(snap.dirty_node_ids.iter().copied().collect());
         self.edit_diffs
+            .retain(|(nid, _), _| self.dirty_nodes.contains(nid));
+        self.edit_diff_seqs
             .retain(|(nid, _), _| self.dirty_nodes.contains(nid));
         self.dirty_edits = !self.dirty_nodes.is_empty();
     }

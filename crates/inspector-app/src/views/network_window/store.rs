@@ -75,7 +75,7 @@ pub(super) struct SyncOutcome {
 /// Enforces session-epoch resets, external-clear Pin release, and symmetric ring-buffer eviction
 /// pruning without depending on GPUI windows or contexts.
 pub(super) struct NetworkWindowStore {
-    last_session_gen: Option<u64>,
+    last_network_epoch: Option<u64>,
     pub(super) search_text: String,
     pub(super) method_filter: MethodFilter,
     pub(super) only_matches: bool,
@@ -109,7 +109,7 @@ pub(super) struct NetworkWindowStore {
 impl Default for NetworkWindowStore {
     fn default() -> Self {
         Self {
-            last_session_gen: None,
+            last_network_epoch: None,
             search_text: String::new(),
             method_filter: MethodFilter::All,
             only_matches: false,
@@ -245,32 +245,39 @@ impl NetworkWindowStore {
     }
 
     /// Single truth entry point reconciling local caches, Pin Freeze, and filter state with
-    /// the current `session_gen` epoch and live ring buffer.
+    /// the current `network_epoch` (incremented only on session switch or explicit clear — NOT
+    /// on target crash/disconnect) and live ring buffer.
     pub(super) fn sync(
         &mut self,
-        session_gen: u64,
+        network_epoch: u64,
         live_records: &[Arc<NetworkRecord>],
     ) -> SyncOutcome {
         let epoch_changed = self
-            .last_session_gen
-            .is_some_and(|prev| prev != session_gen);
+            .last_network_epoch
+            .is_some_and(|prev| prev != network_epoch);
         let externally_cleared = live_records.is_empty() && self.has_transient_state();
-        self.last_session_gen = Some(session_gen);
+        self.last_network_epoch = Some(network_epoch);
 
+        let mut reset_all_scroll_handles = false;
+        let mut force_list_reset = false;
         if epoch_changed || externally_cleared {
             self.reset_all(epoch_changed);
-            return SyncOutcome {
-                display_rows: Vec::new(),
-                hidden_new_count: 0,
-                match_count: 0,
-                current_match_pos: None,
-                active_row_idx: None,
-                scroll_to_match_idx: None,
-                list_action: ListSyncAction::Reset,
-                dirty_ids: HashSet::new(),
-                evicted_ids: Vec::new(),
-                reset_all_scroll_handles: true,
-            };
+            reset_all_scroll_handles = true;
+            force_list_reset = true;
+            if live_records.is_empty() {
+                return SyncOutcome {
+                    display_rows: Vec::new(),
+                    hidden_new_count: 0,
+                    match_count: 0,
+                    current_match_pos: None,
+                    active_row_idx: None,
+                    scroll_to_match_idx: None,
+                    list_action: ListSyncAction::Reset,
+                    dirty_ids: HashSet::new(),
+                    evicted_ids: Vec::new(),
+                    reset_all_scroll_handles: true,
+                };
+            }
         }
 
         // Build active ID set from live records plus pinned frozen snapshot (if still valid).
@@ -329,7 +336,11 @@ impl NetworkWindowStore {
         }
 
         let new_row_ids: Vec<u64> = display_rows.iter().map(|r| r.rec.request_id).collect();
-        let list_action = compute_list_sync_action(&self.rendered_row_ids, &new_row_ids);
+        let list_action = if force_list_reset {
+            ListSyncAction::Reset
+        } else {
+            compute_list_sync_action(&self.rendered_row_ids, &new_row_ids)
+        };
         self.rendered_row_ids = new_row_ids;
         let dirty_ids = std::mem::take(&mut self.dirty_list_ids);
 
@@ -359,7 +370,7 @@ impl NetworkWindowStore {
             list_action,
             dirty_ids,
             evicted_ids,
-            reset_all_scroll_handles: false,
+            reset_all_scroll_handles,
         }
     }
 
@@ -784,6 +795,9 @@ mod tests {
         let out = store.sync(2, &[r2]);
         assert!(out.reset_all_scroll_handles);
         assert_eq!(out.list_action, ListSyncAction::Reset);
+        // Even on a new epoch, non-empty live records MUST still populate display_rows (never blank!).
+        assert_eq!(out.display_rows.len(), 1);
+        assert_eq!(out.display_rows[0].rec.request_id, 2);
         assert!(store.resp_cache.is_empty());
         assert!(store.curl_cache.is_empty());
         assert!(store.expanded_curl_ids.is_empty());
@@ -793,6 +807,29 @@ mod tests {
         assert!(store.json_expand_gens.is_empty());
         assert_eq!(store.pinned_request_id, None);
         assert!(store.frozen_records.is_empty());
+    }
+
+    #[test]
+    fn disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records() {
+        let mut store = NetworkWindowStore::default();
+        let r1 = sample_rec(1, "https://api.example.com/v1");
+        let r2 = sample_rec(2, "https://api.example.com/v2");
+        let live = vec![r2.clone(), r1.clone()];
+
+        let out1 = store.sync(10, &live);
+        assert_eq!(out1.display_rows.len(), 2);
+        store.toggle_curl(2);
+        store.toggle_response(2);
+        store.ensure_cached_curl(&r2);
+        let _ = store.prepare_cached_response(&r2);
+
+        // Target app crashes/disconnects: `network_session_epoch` stays 10 and live buffer is intact
+        let out_after_crash = store.sync(10, &live);
+        assert!(!out_after_crash.reset_all_scroll_handles);
+        assert_eq!(out_after_crash.display_rows.len(), 2);
+        assert!(store.expanded_curl_ids.contains(&2));
+        assert!(store.expanded_resp_ids.contains(&2));
+        assert_eq!(store.current_visible_records(&live).len(), 2);
     }
 
     #[test]

@@ -177,7 +177,7 @@ fn run_cli_reaped(cmd: &mut Command) -> io::Result<()> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()?;
     // Wait briefly in a background reaper so we neither block UI nor leak <defunct> zombies
     thread::spawn(move || {
@@ -235,4 +235,42 @@ pub(crate) fn find_vscode_family_cli(app_bundle: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cli_reaped_does_not_deadlock_on_large_stderr_output() {
+        let marker = std::env::temp_dir().join(format!(
+            "aui_ide_stderr_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_file(&marker);
+
+        // Emit >128KB (>64KB pipe buffer) to stderr, then touch marker file after writes finish.
+        let script = format!(
+            "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'x' >&2; echo done > '{}'",
+            marker.display()
+        );
+        run_cli_reaped(Command::new("/bin/sh").args(["-c", &script])).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let completed = marker.exists();
+        let _ = fs::remove_file(&marker);
+        assert!(
+            completed,
+            "child deadlocked writing >64KB to stderr (pipe must be Stdio::null())"
+        );
+    }
 }

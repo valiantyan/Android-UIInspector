@@ -359,14 +359,7 @@ pub fn render(
                 this.auto_refresh = !this.auto_refresh;
                 this.source_config.auto_refresh = this.auto_refresh;
                 this.save_source_config(cx);
-                let enabled = this.auto_refresh;
-                if let Some(session) = this.session.clone() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = session.set_auto_sync(enabled);
-                        })
-                        .detach();
-                }
+                this.sync_auto_refresh_to_session(cx);
                 cx.notify();
             }),
         ))
@@ -442,9 +435,10 @@ pub fn render(
                                     this.show_ide_menu = false;
                                     this.source_config.ide_path = Some(path_owned.clone());
                                     this.save_source_config(cx);
-                                    this.status_text = format!(
-                                        "代码跳转 IDE 已设为 {}",
-                                        this.source_config.ide_display_name()
+                                    let ide_name = this.source_config.ide_display_name();
+                                    this.set_status(
+                                        crate::state::StatusLevel::Success,
+                                        format!("代码跳转 IDE 已设为 {ide_name}"),
                                     );
                                     cx.notify();
                                 }))

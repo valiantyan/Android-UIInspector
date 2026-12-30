@@ -97,6 +97,17 @@ where
     spawn_process_streaming(bin, args, Some(out_path), on_event)
 }
 
+struct ChildCleanupGuard(Option<Child>);
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn spawn_process_streaming<F>(
     bin: PathBuf,
     args: Vec<String>,
@@ -122,6 +133,8 @@ where
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    // Ensures `child` is killed & reaped if `thread::Builder::spawn` fails (zero zombie leak).
+    let mut child_guard = ChildCleanupGuard(Some(child));
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -136,6 +149,9 @@ where
     thread::Builder::new()
         .name("adb-cmd-runner".into())
         .spawn(move || {
+            let Some(child) = child_guard.0.take() else {
+                return;
+            };
             run_streaming_loop(
                 child,
                 stdout,
@@ -240,16 +256,15 @@ fn run_streaming_loop<F>(
                 break;
             }
             Ok(None) => {
-                if let Ok(mut guard) = wake.0.lock() {
-                    if !*guard {
-                        let (g, _) = wake
-                            .1
-                            .wait_timeout(guard, Duration::from_millis(25))
-                            .unwrap();
-                        guard = g;
-                    }
-                    *guard = false;
+                let mut guard = wake.0.lock().unwrap_or_else(|p| p.into_inner());
+                if !*guard {
+                    let (g, _) = wake
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap_or_else(|p| p.into_inner());
+                    guard = g;
                 }
+                *guard = false;
             }
             Err(e) => {
                 run_error = Some(format!("等待 ADB 进程失败：{e}"));
@@ -263,7 +278,12 @@ fn run_streaming_loop<F>(
     // Gracefully drain pipes briefly after normal exit so daemonized grandchildren (e.g.
     // `adb start-server`) holding inherited stdout/stderr never deadlock completion.
     if !was_cancelled {
-        let drain_deadline = Instant::now() + Duration::from_millis(250);
+        let drain_budget = if binary_out_path.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(250)
+        };
+        let drain_deadline = Instant::now() + drain_budget;
         while !(stdout_done.load(Ordering::Acquire) && stderr_done.load(Ordering::Acquire)) {
             while let Ok(line) = line_rx.try_recv() {
                 batch.push(line);
@@ -271,16 +291,15 @@ fn run_streaming_loop<F>(
             let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            if let Ok(mut guard) = wake.0.lock() {
-                if !*guard {
-                    let (g, _) = wake
-                        .1
-                        .wait_timeout(guard, remaining.min(Duration::from_millis(25)))
-                        .unwrap();
-                    guard = g;
-                }
-                *guard = false;
+            let mut guard = wake.0.lock().unwrap_or_else(|p| p.into_inner());
+            if !*guard {
+                let (g, _) = wake
+                    .1
+                    .wait_timeout(guard, remaining.min(Duration::from_millis(25)))
+                    .unwrap_or_else(|p| p.into_inner());
+                guard = g;
             }
+            *guard = false;
         }
     }
 
@@ -429,21 +448,87 @@ fn shell_single_quote(s: &str) -> String {
     out
 }
 
+fn validate_adb_serial(serial: &str) -> io::Result<&str> {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return Ok("");
+    }
+    if trimmed.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(
+                b,
+                b'"' | b'\'' | b'`' | b'$' | b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'%' | b'\\'
+            )
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("设备序列号包含非法控制或元字符，已拒绝执行: {trimmed:?}"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_no_control_chars(label: &str, value: &str) -> io::Result<()> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}包含非法控制字符"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn build_posix_interactive_shell_cmd(bin: &str, serial: Option<&str>) -> io::Result<String> {
+    validate_no_control_chars("ADB 路径", bin)?;
+    let validated = match serial {
+        Some(raw) => {
+            let s = validate_adb_serial(raw)?;
+            (!s.is_empty()).then_some(s)
+        }
+        None => None,
+    };
+    Ok(match validated {
+        Some(s) => format!(
+            "{} -s {} shell",
+            shell_single_quote(bin),
+            shell_single_quote(s)
+        ),
+        None => format!("{} shell", shell_single_quote(bin)),
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_interactive_shell_cmd(bin: &str, serial: Option<&str>) -> io::Result<String> {
+    validate_no_control_chars("ADB 路径", bin)?;
+    if bin.contains('"') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ADB 路径包含非法引号字符",
+        ));
+    }
+    let validated = match serial {
+        Some(raw) => {
+            let s = validate_adb_serial(raw)?;
+            (!s.is_empty()).then_some(s)
+        }
+        None => None,
+    };
+    Ok(match validated {
+        Some(s) => format!("\"{bin}\" -s {s} shell"),
+        None => format!("\"{bin}\" shell"),
+    })
+}
+
 /// Launches the user's native OS terminal running an interactive `adb [-s <serial>] shell`.
 pub fn open_interactive_shell_in_terminal(serial: Option<&str>) -> io::Result<()> {
     let bin = adb_binary();
     let bin_str = bin.to_string_lossy();
-    let shell_cmd = match serial.filter(|s| !s.trim().is_empty()) {
-        Some(s) => format!(
-            "{} -s {} shell",
-            shell_single_quote(&bin_str),
-            shell_single_quote(s)
-        ),
-        None => format!("{} shell", shell_single_quote(&bin_str)),
-    };
 
     #[cfg(target_os = "macos")]
     {
+        let shell_cmd = build_posix_interactive_shell_cmd(&bin_str, serial)?;
         let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
         let script =
             format!("tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell");
@@ -458,14 +543,16 @@ pub fn open_interactive_shell_in_terminal(serial: Option<&str>) -> io::Result<()
 
     #[cfg(target_os = "windows")]
     {
+        let shell_cmd = build_windows_interactive_shell_cmd(&bin_str, serial)?;
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "cmd", "/K", &shell_cmd]);
+        cmd.args(["/C", "start", "", "cmd", "/K", &shell_cmd]);
         cmd.spawn()?;
         Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let shell_cmd = build_posix_interactive_shell_cmd(&bin_str, serial)?;
         for (term, flag) in [
             ("x-terminal-emulator", "-e"),
             ("gnome-terminal", "--"),
@@ -618,5 +705,77 @@ mod tests {
         assert!(finished_ok);
         assert_eq!(fs::read(&out_file).unwrap(), b"PNGDATA123");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_shell_cmd_rejects_newline_and_control_serials_and_omits_posix_quotes_on_windows() {
+        assert_eq!(
+            build_posix_interactive_shell_cmd("/opt/homebrew/bin/adb", Some("emulator-5554"))
+                .unwrap(),
+            "'/opt/homebrew/bin/adb' -s 'emulator-5554' shell"
+        );
+        assert_eq!(
+            build_posix_interactive_shell_cmd("/usr/bin/adb", Some("192.168.1.88:5555")).unwrap(),
+            "'/usr/bin/adb' -s '192.168.1.88:5555' shell"
+        );
+
+        let win = build_windows_interactive_shell_cmd(
+            r"C:\Android\platform-tools\adb.exe",
+            Some("emulator-5554"),
+        )
+        .unwrap();
+        assert_eq!(
+            win,
+            r#""C:\Android\platform-tools\adb.exe" -s emulator-5554 shell"#
+        );
+        assert!(
+            !win.contains('\''),
+            "Windows cmd must not use POSIX single quotes: {win}"
+        );
+
+        for bad_serial in [
+            "emu\n\" & do shell script \"id\"",
+            "emu\r\nwhoami",
+            "emu\0null",
+            "emu; rm -rf /",
+            "emu&calc.exe",
+        ] {
+            assert!(
+                build_posix_interactive_shell_cmd("/usr/bin/adb", Some(bad_serial)).is_err(),
+                "expected POSIX rejection for serial: {bad_serial:?}"
+            );
+            assert!(
+                build_windows_interactive_shell_cmd(r"C:\adb.exe", Some(bad_serial)).is_err(),
+                "expected Windows rejection for serial: {bad_serial:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_cleanup_guard_kills_and_reaps_child_on_drop() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        {
+            let _guard = ChildCleanupGuard(Some(child));
+        }
+        // Reaped process must no longer be alive (kill -0 returns non-zero)
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "expected ChildCleanupGuard to kill & reap pid {pid}"
+        );
     }
 }

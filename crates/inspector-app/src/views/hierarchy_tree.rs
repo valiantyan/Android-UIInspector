@@ -334,7 +334,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
 
     let app_entity = cx.entity();
     let hover_entity = app.canvas_hover.clone();
-    let dirty_nodes = Arc::new(app.dirty_nodes.clone());
+    let dirty_nodes = Arc::clone(&app.dirty_nodes);
     let items_for_list = items.clone();
 
     let tree_list_el: AnyElement = if !query.is_empty() && match_count == 0 {

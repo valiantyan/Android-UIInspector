@@ -1,10 +1,31 @@
-use super::{AppScreen, BusyOp, InspectorApp, WakeSignal};
+use super::{AppScreen, BusyOp, InspectorApp, StatusLevel, WakeSignal};
 use gpui::{Context, Window};
 use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 const MAX_ADB_LOGS: usize = 250;
+pub(super) const LOGCAT_DRAIN_BATCH: usize = 128;
+
+/// Drains up to `max_batch` logcat entries and re-arms `wake_tx` if the batch hit capacity so
+/// bursty crash logs never strand their tail waiting for a future event.
+pub(super) fn drain_logcat_batch(
+    rx: &mpsc::Receiver<AdbLogEntry>,
+    wake_tx: &async_channel::Sender<WakeSignal>,
+    max_batch: usize,
+) -> Vec<AdbLogEntry> {
+    let mut batch = Vec::with_capacity(max_batch.min(LOGCAT_DRAIN_BATCH));
+    for _ in 0..max_batch {
+        match rx.try_recv() {
+            Ok(entry) => batch.push(entry),
+            Err(_) => break,
+        }
+    }
+    if batch.len() == max_batch {
+        let _ = wake_tx.try_send(WakeSignal);
+    }
+    batch
+}
 
 /// Forwards items from a blocking `std::sync::mpsc::Receiver` into a pass-through receiver while
 /// firing a coalesced async wakeup signal so the GPUI event pump sleeps at 0% CPU when idle.
@@ -47,7 +68,7 @@ impl InspectorApp {
         if self.show_log_panel {
             self.pending_log_scroll_bottom = true;
         }
-        self.adb_logs.push_back(entry);
+        self.adb_logs.push_back(Arc::new(entry));
         while self.adb_logs.len() > MAX_ADB_LOGS {
             self.adb_logs.pop_front();
         }
@@ -138,15 +159,20 @@ impl InspectorApp {
                             cx.global_mut::<crate::ActiveSessionGlobal>().0 = None;
                         }
                         this.dirty_edits = false;
-                        this.dirty_nodes.clear();
+                        Arc::make_mut(&mut this.dirty_nodes).clear();
+                        this.edit_diffs.clear();
+                        this.edit_diff_seqs.clear();
+                        this.show_diff_drawer = false;
                         this.pending_refresh = None;
                         this.push_adb_log(
                             LogLevel::Error,
                             "Session",
                             format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
                         );
-                        this.status_text =
-                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈");
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈"),
+                        );
                         main_ui_dirty = true;
                     } else if let Some(reason) = latest_change
                         && this.auto_refresh
@@ -162,19 +188,14 @@ impl InspectorApp {
                         }
                     }
                     if device_changed && this.screen == AppScreen::Launcher && !this.is_busy() {
-                        this.refresh_devices(window, cx);
+                        this.refresh_devices(cx);
                     }
 
-                    // Drain bounded batch of real-time logcat entries
-                    let mut incoming_logs = Vec::new();
-                    if let Some(lrx) = &this.logcat_rx {
-                        for _ in 0..128 {
-                            match lrx.try_recv() {
-                                Ok(entry) => incoming_logs.push(entry),
-                                Err(_) => break,
-                            }
-                        }
-                    }
+                    // Drain bounded batch of real-time logcat entries, re-waking if full
+                    let incoming_logs = match &this.logcat_rx {
+                        Some(lrx) => drain_logcat_batch(lrx, &this.wake_tx, LOGCAT_DRAIN_BATCH),
+                        None => Vec::new(),
+                    };
                     if !incoming_logs.is_empty() {
                         let prev_unread = this.unread_error_count;
                         let target_pid = this.snapshot.as_ref().map(|s| s.pid);
@@ -210,5 +231,47 @@ impl InspectorApp {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_log(idx: usize) -> AdbLogEntry {
+        AdbLogEntry {
+            level: LogLevel::Error,
+            source: "logcat".into(),
+            pid: Some(42),
+            message: format!("crash line #{idx}"),
+            stack_fqcn: None,
+        }
+    }
+
+    #[test]
+    fn drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained() {
+        let (log_tx, log_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+
+        for i in 0..300 {
+            log_tx.send(sample_log(i)).unwrap();
+        }
+        // Single coalesced wake signal arrives at the start of the burst
+        wake_tx.try_send(WakeSignal).unwrap();
+
+        let mut drained = Vec::new();
+        let mut wake_turns = 0usize;
+        while wake_rx.try_recv().is_ok() {
+            wake_turns += 1;
+            assert!(wake_turns <= 10, "unexpected wake loop");
+            drained.extend(drain_logcat_batch(&log_rx, &wake_tx, LOGCAT_DRAIN_BATCH));
+        }
+
+        assert_eq!(drained.len(), 300);
+        assert_eq!(wake_turns, 3);
+        assert_eq!(drained.first().unwrap().message, "crash line #0");
+        assert_eq!(drained.last().unwrap().message, "crash line #299");
+        // No redundant extra wake armed once the final partial batch (< 128) completed
+        assert!(wake_rx.try_recv().is_err());
     }
 }

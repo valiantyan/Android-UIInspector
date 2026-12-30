@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0003-wp02-desktop-bugs-security-and-blocking",
+  "executed_at": "2026-12-30T13:12:19Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Wire cURL 单元测试全绿（过滤 Content-Length/Transfer-Encoding、gzip/deflate/br 追加 --compressed、多行原始体无续行空格与恶意 method 防注入）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/desktop-wp02-e2e.log",
+      "summary": "在线模拟器公开包 NowInAndroid 桌面 E2E 验证 Diff 抽屉原生单项还原条目彻底消失且目标 App 存活"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/desktop-wp02-e2e.log",
+      "summary": "在线模拟器公开包 NowInAndroid 桌面 E2E 验证强杀目标 App 断连后网络窗保持列表不白屏、复制 cURL 与导出菜单均可用"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/desktop-wp02-e2e.log",
+      "summary": "在线模拟器桌面 E2E 验证关闭 ADB 子窗口期间触发刷新设备不锁死主窗口扫描状态"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "全量安全/死锁/并发/状态栏单元测试、LOC 基线、rustfmt、clippy 与 Host-JVM 自测全部通过"
+    }
+  ]
+}
