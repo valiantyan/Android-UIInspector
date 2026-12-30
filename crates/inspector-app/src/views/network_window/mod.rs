@@ -6,7 +6,7 @@ mod store;
 
 use self::export::{render_export_control, render_reveal_export_btn};
 use self::json_tree::{ListSyncAction, MethodFilter};
-use self::request_card::{CardRenderCtx, render_request_card};
+use self::request_card::{CardRenderCtx, render_empty_list, render_request_card};
 use self::store::{
     CachedResponseBody, NetworkWindowStore, ResponseCacheLookup, parse_response_body,
 };
@@ -838,7 +838,7 @@ impl Render for NetworkWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.read_app_snapshot(cx);
         let prev_len = self.list_state.item_count();
-        let outcome = self.store.sync(snap.session_gen, &snap.live_records);
+        let mut outcome = self.store.sync(snap.session_gen, &snap.live_records);
 
         if outcome.reset_all_scroll_handles {
             self.resp_scroll_handles.clear();
@@ -859,13 +859,15 @@ impl Render for NetworkWindowView {
                 open_curl_map.insert(req_id, self.store.ensure_cached_curl(&row.rec));
             }
             if self.store.expanded_resp_ids.contains(&req_id) {
-                let body = self.ensure_cached_response(&row.rec, cx);
-                open_resp_map.insert(req_id, body);
-                let handle = self.resp_scroll_handles.entry(req_id).or_default().clone();
-                open_resp_handles.insert(req_id, handle);
+                open_resp_map.insert(req_id, self.ensure_cached_response(&row.rec, cx));
+                open_resp_handles.insert(
+                    req_id,
+                    self.resp_scroll_handles.entry(req_id).or_default().clone(),
+                );
             }
         }
 
+        outcome.dirty_ids.extend(self.store.take_dirty_list_ids());
         let new_row_ids: Vec<u64> = outcome
             .display_rows
             .iter()
@@ -916,30 +918,7 @@ impl Render for NetworkWindowView {
         );
 
         let list_content = if outcome.display_rows.is_empty() {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .p_6()
-                .text_center()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text_primary).child(
-                    if snap.total_records == 0 {
-                        "暂无捕获的网络请求"
-                    } else {
-                        "没有匹配当前筛选条件的请求"
-                    },
-                ))
-                .child(div().text_xs().text_color(p.text_secondary).child(
-                    if snap.total_records == 0 {
-                        "在目标 Debug App 中触发 OkHttp / Retrofit / HttpURLConnection 请求后将自动捕获 URL 与 cURL（不支持 WebView / Flutter / 纯 Native 流量）。"
-                    } else {
-                        "尝试清空搜索关键词或切换方法筛选查看全部请求。"
-                    },
-                ))
-                .into_any_element()
+            render_empty_list(p, snap.total_records == 0)
         } else {
             let rows_rc = Rc::new(outcome.display_rows);
             let open_curl_rc = Rc::new(open_curl_map);

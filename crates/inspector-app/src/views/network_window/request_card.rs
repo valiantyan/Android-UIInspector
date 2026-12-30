@@ -8,8 +8,23 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, div,
     prelude::FluentBuilder as _, px,
 };
-use inspector_protocol::{CurlDisplayLine, NetworkRecord, NetworkState, format_byte_size};
+use inspector_protocol::{
+    CurlDisplayLine, NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size,
+};
 use std::sync::Arc;
+
+pub(super) fn pre_wire_headers_notice(rec: &NetworkRecord) -> Option<&'static str> {
+    if rec.request_headers_stage != RequestHeadersStage::Application {
+        return None;
+    }
+    Some(match rec.state {
+        NetworkState::Failed => {
+            "未达网络层（建连/TLS 失败，Bridge 与 networkInterceptors 未执行）· 以下为应用层请求头"
+        }
+        NetworkState::Pending => "尚未到达网络层 · 以下为应用层请求头，响应后自动更新为最终发包头",
+        NetworkState::Completed => "未经过网络层（缓存命中或拦截器短路）· 以下为应用层请求头",
+    })
+}
 
 pub(super) struct CardRenderCtx<'a> {
     pub(super) p: GlassPalette,
@@ -82,6 +97,38 @@ fn badge_pill(bg: Rgba, border: Rgba, fg: Rgba, text: String, weight: FontWeight
         .text_color(fg)
         .font_weight(weight)
         .child(text)
+}
+
+pub(super) fn render_empty_list(p: GlassPalette, no_records_yet: bool) -> AnyElement {
+    let (title, subtitle) = if no_records_yet {
+        (
+            "暂无捕获的网络请求",
+            "在目标 Debug App 中触发 OkHttp / Retrofit / HttpURLConnection 请求后将自动捕获 URL 与 cURL（不支持 WebView / Flutter / 纯 Native 流量）。",
+        )
+    } else {
+        (
+            "没有匹配当前筛选条件的请求",
+            "尝试清空搜索关键词或切换方法筛选查看全部请求。",
+        )
+    };
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .p_6()
+        .text_center()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(title),
+        )
+        .child(div().text_xs().text_color(p.text_secondary).child(subtitle))
+        .into_any_element()
 }
 
 pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
@@ -163,7 +210,13 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
         .aria_label(text)
     });
 
+    let pre_wire_notice = pre_wire_headers_notice(rec);
     let curl_body = if let Some(lines) = ctx.curl_lines {
+        let header_count_label = if pre_wire_notice.is_some() {
+            format!("{req_header_count} 应用层头")
+        } else {
+            format!("{req_header_count} Headers")
+        };
         div()
             .w_full()
             .min_w_0()
@@ -183,13 +236,35 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                     .text_xs()
                     .text_color(p.text_tertiary)
                     .child("▾ 完整 cURL（点击收起为 URL）")
-                    .child(format!("{req_header_count} Headers")),
+                    .child(header_count_label),
             )
+            .children(pre_wire_notice.map(|notice| {
+                let id = SharedString::from(format!("net-prewire-notice-{req_id}"));
+                div()
+                    .id(id.clone())
+                    .role(Role::Status)
+                    .accessibility_id(id)
+                    .aria_label(notice)
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(p.amber_soft_bg)
+                    .border_1()
+                    .border_color(p.amber_soft_border)
+                    .text_xs()
+                    .text_color(p.amber_text)
+                    .child(notice)
+            }))
             .child(render_curl_syntax_block(p, lines, req_id, is_match))
             .into_any_element()
     } else {
         let hint = if req_header_count > 0 {
-            format!("展开 cURL ({req_header_count} Headers)")
+            if pre_wire_notice.is_some() {
+                format!("展开 cURL ({req_header_count} 应用层头)")
+            } else {
+                format!("展开 cURL ({req_header_count} Headers)")
+            }
         } else {
             "展开 cURL".to_string()
         };
@@ -501,4 +576,72 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                 .children(drawer),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(state: NetworkState, stage: RequestHeadersStage) -> NetworkRecord {
+        NetworkRecord {
+            request_id: 1,
+            started_at_ms: 1_700_000_000_000,
+            tz_offset_ms: 0,
+            duration_ms: Some(10),
+            state,
+            stack: "OkHttp".into(),
+            method: "GET".into(),
+            url: "https://10.90.1.50:30402/api/messages/unread/stats".into(),
+            request_headers: vec![],
+            request_headers_stage: stage,
+            request_body: None,
+            request_body_bytes: 0,
+            request_body_truncated: false,
+            request_body_binary: false,
+            request_content_type: None,
+            status_code: None,
+            status_message: None,
+            response_headers: vec![],
+            response_body: None,
+            response_body_bytes: 0,
+            response_body_truncated: false,
+            response_body_binary: false,
+            response_content_type: None,
+            error: None,
+            delta_update: false,
+        }
+    }
+
+    #[test]
+    fn pre_wire_notice_distinguishes_application_headers_from_wire_headers() {
+        assert!(
+            pre_wire_headers_notice(&sample(NetworkState::Completed, RequestHeadersStage::Wire))
+                .is_none()
+        );
+        assert!(
+            pre_wire_headers_notice(&sample(NetworkState::Failed, RequestHeadersStage::Wire))
+                .is_none()
+        );
+
+        let failed_notice = pre_wire_headers_notice(&sample(
+            NetworkState::Failed,
+            RequestHeadersStage::Application,
+        ))
+        .expect("pre-connect failed request must warn about application headers");
+        assert!(failed_notice.contains("networkInterceptors"));
+
+        let pending_notice = pre_wire_headers_notice(&sample(
+            NetworkState::Pending,
+            RequestHeadersStage::Application,
+        ))
+        .expect("pending request must warn about application headers");
+        assert!(pending_notice.contains("应用层"));
+
+        let cache_notice = pre_wire_headers_notice(&sample(
+            NetworkState::Completed,
+            RequestHeadersStage::Application,
+        ))
+        .expect("cache-only completed request must warn about application headers");
+        assert!(cache_notice.contains("缓存"));
+    }
 }

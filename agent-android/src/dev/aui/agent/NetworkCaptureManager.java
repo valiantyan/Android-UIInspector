@@ -397,6 +397,46 @@ public final class NetworkCaptureManager {
             String respContentType,
             String error
     ) {
+        return buildRecordJson(
+                requestId,
+                startedAtMs,
+                durationMs,
+                state,
+                stack,
+                method,
+                url,
+                reqHeaders,
+                null,
+                reqBody,
+                reqContentType,
+                statusCode,
+                statusMessage,
+                respHeaders,
+                respBody,
+                respContentType,
+                error
+        );
+    }
+
+    public static JSONObject buildRecordJson(
+            long requestId,
+            long startedAtMs,
+            Long durationMs,
+            String state,
+            String stack,
+            String method,
+            String url,
+            List<String[]> reqHeaders,
+            String reqHeadersStage,
+            DecodedBody reqBody,
+            String reqContentType,
+            Integer statusCode,
+            String statusMessage,
+            List<String[]> respHeaders,
+            DecodedBody respBody,
+            String respContentType,
+            String error
+    ) {
         JSONObject obj = new JSONObject();
         try {
             obj.put("request_id", requestId);
@@ -408,6 +448,9 @@ public final class NetworkCaptureManager {
             obj.put("method", method != null ? method : "GET");
             obj.put("url", url != null ? url : "");
             obj.put("request_headers", headersToJson(reqHeaders));
+            if (reqHeadersStage != null && !reqHeadersStage.isEmpty()) {
+                obj.put("request_headers_stage", reqHeadersStage);
+            }
             if (reqBody != null) {
                 if (reqBody.text != null) obj.put("request_body", reqBody.text);
                 obj.put("request_body_bytes", reqBody.totalBytes);
@@ -463,6 +506,7 @@ public final class NetworkCaptureManager {
                 method,
                 url,
                 null,
+                null,
                 statusCode,
                 statusMessage,
                 respHeaders,
@@ -474,7 +518,7 @@ public final class NetworkCaptureManager {
 
     /**
      * Builds a lightweight live update omitting request body already sent in Pending, while
-     * optionally carrying updated wire-level request headers (e.g. post-Bridge / networkInterceptors).
+     * optionally carrying updated wire-level request headers and stage metadata.
      */
     public static JSONObject buildDeltaUpdateJson(
             long requestId,
@@ -485,6 +529,7 @@ public final class NetworkCaptureManager {
             String method,
             String url,
             List<String[]> reqHeaders,
+            String reqHeadersStage,
             Integer statusCode,
             String statusMessage,
             List<String[]> respHeaders,
@@ -501,6 +546,7 @@ public final class NetworkCaptureManager {
                 method,
                 url,
                 reqHeaders,
+                reqHeadersStage,
                 null,
                 null,
                 statusCode,

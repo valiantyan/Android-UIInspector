@@ -3,7 +3,9 @@ pub mod network;
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-pub use network::{CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, format_byte_size};
+pub use network::{
+    CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1176,5 +1178,59 @@ mod tests {
             root.properties[2].value,
             PropertyValue::String("你好 🚀".into())
         );
+    }
+
+    #[test]
+    fn java_okhttp_network_contract_fixture_deserializes_with_header_stages() {
+        let embedded = r##"{"msg":"NetworkHistory","capturing":true,"records":[{"request_id":1,"started_at_ms":1700000000000,"tz_offset_ms":28800000,"duration_ms":45,"state":"Completed","stack":"OkHttp","method":"GET","url":"https://qa-bff.vansound.com/api/messages/unread/stats","request_headers":[{"name":"dev-uid","value":"u_test_1"},{"name":"Host","value":"qa-bff.vansound.com"},{"name":"User-Agent","value":"okhttp/4.11.0"},{"name":"dev-trace-id","value":"e58992d624544ef68a1daedf0b539706"}],"request_headers_stage":"Wire","status_code":200,"response_headers":[]},{"request_id":2,"started_at_ms":1700000000001,"tz_offset_ms":28800000,"duration_ms":45,"state":"Failed","stack":"OkHttp","method":"GET","url":"https://qa-bff.vansound.com/api/messages/unread/stats","request_headers":[{"name":"dev-uid","value":"u_test_1"},{"name":"Host","value":"qa-bff.vansound.com"},{"name":"User-Agent","value":"okhttp/4.11.0"},{"name":"dev-trace-id","value":"e58992d624544ef68a1daedf0b539706"}],"request_headers_stage":"Wire","error":"Read timed out","response_headers":[]},{"request_id":3,"started_at_ms":1700000000002,"tz_offset_ms":28800000,"duration_ms":45,"state":"Failed","stack":"OkHttp","method":"GET","url":"https://10.90.1.50:30402/api/messages/unread/stats","request_headers":[{"name":"traceId","value":""},{"name":"rawTraceId","value":""},{"name":"businessTag","value":"APP-API"},{"name":"dev-uid","value":"u_test_1"}],"request_headers_stage":"Application","error":"SSLHandshakeException: Trust anchor not found","response_headers":[]}]}"##;
+        let raw = if let Ok(path) = std::env::var("AUI_JAVA_NETWORK_CONTRACT_JSON") {
+            std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("failed to read AUI_JAVA_NETWORK_CONTRACT_JSON={path}: {e}")
+            })
+        } else {
+            embedded.to_string()
+        };
+        let msg: AgentMessage = decode_json_payload(FRAME_JSON, raw.as_bytes())
+            .expect("Java OkHttpHook NetworkHistory fixture must deserialize into AgentMessage");
+        let AgentMessage::NetworkHistory { records, capturing } = msg else {
+            panic!("expected AgentMessage::NetworkHistory");
+        };
+        assert!(capturing);
+        assert_eq!(records.len(), 3);
+
+        // 1. Completed wire request: Wire stage, has Host & dev-trace-id, no internal placeholder headers
+        let r1 = &records[0];
+        assert_eq!(r1.state, NetworkState::Completed);
+        assert_eq!(r1.request_headers_stage, RequestHeadersStage::Wire);
+        assert!(
+            r1.request_headers
+                .iter()
+                .any(|h| h.name == "dev-trace-id" && !h.value.is_empty())
+        );
+        assert!(
+            !r1.request_headers
+                .iter()
+                .any(|h| matches!(h.name.as_str(), "traceId" | "rawTraceId" | "businessTag"))
+        );
+
+        // 2. Post-connect failed request on derived client: Wire stage, has dev-trace-id, no placeholders
+        let r2 = &records[1];
+        assert_eq!(r2.state, NetworkState::Failed);
+        assert_eq!(r2.request_headers_stage, RequestHeadersStage::Wire);
+        assert!(
+            r2.request_headers
+                .iter()
+                .any(|h| h.name == "dev-trace-id" && !h.value.is_empty())
+        );
+        assert!(
+            !r2.request_headers
+                .iter()
+                .any(|h| matches!(h.name.as_str(), "traceId" | "rawTraceId" | "businessTag"))
+        );
+
+        // 3. Pre-connect failed request (TLS error before networkInterceptors): Application stage
+        let r3 = &records[2];
+        assert_eq!(r3.state, NetworkState::Failed);
+        assert_eq!(r3.request_headers_stage, RequestHeadersStage::Application);
     }
 }

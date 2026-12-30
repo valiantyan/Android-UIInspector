@@ -14,6 +14,17 @@ pub enum NetworkState {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RequestHeadersStage {
+    /// Final wire headers after transport/network interceptors (`BridgeInterceptor` +
+    /// `networkInterceptors`), or legacy probe payloads without stage metadata.
+    #[default]
+    Wire,
+    /// Application-layer headers captured before reaching the network layer (e.g. `Pending`,
+    /// pre-connect `Failed` on DNS/TCP/TLS errors, or cache/interceptor short-circuits).
+    Application,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurlDisplayLine {
     pub indent: bool,
@@ -37,6 +48,8 @@ pub struct NetworkRecord {
     pub url: String,
     #[serde(default)]
     pub request_headers: Vec<HttpHeader>,
+    #[serde(default)]
+    pub request_headers_stage: RequestHeadersStage,
     #[serde(default)]
     pub request_body: Option<String>,
     #[serde(default)]
@@ -308,6 +321,7 @@ mod tests {
                     value: "api.example.com".into(),
                 },
             ],
+            request_headers_stage: RequestHeadersStage::Wire,
             request_body: Some(r#"{"page":1,"q":"hello"}"#.into()),
             request_body_bytes: 22,
             request_body_truncated: false,

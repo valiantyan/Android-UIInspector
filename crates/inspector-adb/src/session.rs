@@ -713,6 +713,7 @@ mod tests {
                         method: "GET".into(),
                         url: "https://example.com/ping".into(),
                         request_headers: vec![],
+                        request_headers_stage: Default::default(),
                         request_body: None,
                         request_body_bytes: 0,
                         request_body_truncated: false,

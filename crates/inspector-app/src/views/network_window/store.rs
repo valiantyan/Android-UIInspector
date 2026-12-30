@@ -485,6 +485,10 @@ impl NetworkWindowStore {
         self.set_toast("已取消固定，列表已恢复实时同步", false);
     }
 
+    pub(super) fn take_dirty_list_ids(&mut self) -> HashSet<u64> {
+        std::mem::take(&mut self.dirty_list_ids)
+    }
+
     pub(super) fn ensure_cached_curl(
         &mut self,
         rec: &Arc<NetworkRecord>,
@@ -712,6 +716,7 @@ mod tests {
                 name: "Host".into(),
                 value: "api.example.com".into(),
             }],
+            request_headers_stage: Default::default(),
             request_body: None,
             request_body_bytes: 0,
             request_body_truncated: false,
