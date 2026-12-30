@@ -8,12 +8,51 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use inspector_protocol::{HttpHeader, NetworkRecord, NetworkState};
+use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook};
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) const EXPORT_SCHEMA_VERSION: u32 = 1;
+const EXCEL_MAX_CELL_UTF16: usize = 32_767;
+const EXCEL_TRUNCATE_SUFFIX: &str = "\n...[已截断：超出 Excel 单单元格 32,767 字符上限]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum NetworkExportFormat {
+    #[default]
+    Json,
+    Txt,
+    Excel,
+}
+
+impl NetworkExportFormat {
+    pub(super) const ALL: [Self; 3] = [Self::Json, Self::Txt, Self::Excel];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Txt => "TXT",
+            Self::Excel => "Excel",
+        }
+    }
+
+    pub(super) fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Txt => "txt",
+            Self::Excel => "xlsx",
+        }
+    }
+
+    pub(super) fn button_id(self) -> &'static str {
+        match self {
+            Self::Json => "btn-net-export-fmt-json",
+            Self::Txt => "btn-net-export-fmt-txt",
+            Self::Excel => "btn-net-export-fmt-xlsx",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NetworkExportMode {
@@ -24,15 +63,6 @@ pub(super) enum NetworkExportMode {
 }
 
 impl NetworkExportMode {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Visible => "visible",
-            Self::All => "all",
-            Self::Success => "success",
-            Self::Failed => "failed",
-        }
-    }
-
     pub(super) fn filename_suffix(self) -> &'static str {
         match self {
             Self::Visible => "-visible",
@@ -43,8 +73,7 @@ impl NetworkExportMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordOutcome {
     Success,
     Failed,
@@ -52,7 +81,7 @@ pub(super) enum RecordOutcome {
     Other,
 }
 
-/// Classifies a captured request using the user-confirmed criteria:
+/// Classifies a captured request:
 /// - `Failed`: transport/runtime failure (`NetworkState::Failed` or `error.is_some()`) or HTTP 4xx/5xx.
 /// - `Success`: HTTP 2xx/3xx with no transport failure.
 /// - `Pending`: in-flight / no status code yet (included in `All` and matching `Visible` only).
@@ -111,136 +140,211 @@ pub(super) fn select_records_for_export(
     }
 }
 
+/// Minimal 5-field exported record shared identically across JSON, TXT, and Excel (.xlsx).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct ExportFilterContext {
+pub(super) struct ExportedNetworkItem {
     pub(super) method: String,
-    pub(super) search: Option<String>,
-    pub(super) only_matches: bool,
-    pub(super) pinned: bool,
+    pub(super) url: String,
+    pub(super) curl: String,
+    pub(super) request_headers: Vec<HttpHeader>,
+    pub(super) result: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub(super) struct ExportSummary {
-    pub(super) success: usize,
-    pub(super) failed: usize,
-    pub(super) pending: usize,
-    pub(super) other: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct ExportedNetworkRecord<'a> {
-    request_id: u64,
-    started_at: String,
-    started_at_ms: i64,
-    tz_offset_ms: i32,
-    duration_ms: Option<u64>,
-    state: NetworkState,
-    outcome: RecordOutcome,
-    stack: &'a str,
-    method: &'a str,
-    url: &'a str,
-    curl: String,
-    request_headers: &'a [HttpHeader],
-    request_body: Option<&'a str>,
-    request_body_bytes: u64,
-    request_body_truncated: bool,
-    request_body_binary: bool,
-    request_content_type: Option<&'a str>,
-    status_code: Option<u16>,
-    status_message: Option<&'a str>,
-    response_headers: &'a [HttpHeader],
-    response_body: Option<&'a str>,
-    response_body_bytes: u64,
-    response_body_truncated: bool,
-    response_body_binary: bool,
-    response_content_type: Option<&'a str>,
-    error: Option<&'a str>,
-}
-
-#[derive(Debug, Serialize)]
-struct NetworkExportDocument<'a> {
-    schema_version: u32,
-    exported_at: String,
-    app_version: &'static str,
-    package_name: Option<&'a str>,
-    pid: Option<u32>,
-    export_mode: &'static str,
-    filter: Option<&'a ExportFilterContext>,
-    total_count: usize,
-    summary: ExportSummary,
-    records: Vec<ExportedNetworkRecord<'a>>,
-}
-
-pub(super) struct ExportRequest {
-    pub(super) mode: NetworkExportMode,
-    pub(super) records: Vec<Arc<NetworkRecord>>,
-    pub(super) package_name: Option<String>,
-    pub(super) pid: Option<u32>,
-    pub(super) filter: Option<ExportFilterContext>,
-    pub(super) exported_at_ms: i64,
-    pub(super) tz_offset_ms: i32,
-}
-
-pub(super) fn serialize_export_json(req: &ExportRequest) -> serde_json::Result<String> {
-    let mut summary = ExportSummary::default();
-    let mut exported = Vec::with_capacity(req.records.len());
-
-    for rec in &req.records {
-        let outcome = classify_outcome(rec);
-        match outcome {
-            RecordOutcome::Success => summary.success += 1,
-            RecordOutcome::Failed => summary.failed += 1,
-            RecordOutcome::Pending => summary.pending += 1,
-            RecordOutcome::Other => summary.other += 1,
-        }
-        exported.push(ExportedNetworkRecord {
-            request_id: rec.request_id,
-            started_at: format_iso8601_ms(rec.started_at_ms, rec.tz_offset_ms),
-            started_at_ms: rec.started_at_ms,
-            tz_offset_ms: rec.tz_offset_ms,
-            duration_ms: rec.duration_ms,
-            state: rec.state,
-            outcome,
-            stack: &rec.stack,
-            method: &rec.method,
-            url: &rec.url,
-            curl: rec.format_curl(),
-            request_headers: &rec.request_headers,
-            request_body: rec.request_body.as_deref(),
-            request_body_bytes: rec.request_body_bytes,
-            request_body_truncated: rec.request_body_truncated,
-            request_body_binary: rec.request_body_binary,
-            request_content_type: rec.request_content_type.as_deref(),
-            status_code: rec.status_code,
-            status_message: rec.status_message.as_deref(),
-            response_headers: &rec.response_headers,
-            response_body: rec.response_body.as_deref(),
-            response_body_bytes: rec.response_body_bytes,
-            response_body_truncated: rec.response_body_truncated,
-            response_body_binary: rec.response_body_binary,
-            response_content_type: rec.response_content_type.as_deref(),
-            error: rec.error.as_deref(),
+fn build_export_result(rec: &NetworkRecord) -> Option<String> {
+    if let Some(err) = rec.error.as_deref().filter(|s| !s.is_empty()) {
+        return Some(match rec.status_code {
+            Some(code) => format!("[HTTP {code}] {err}"),
+            None => err.to_string(),
         });
     }
 
-    let doc = NetworkExportDocument {
-        schema_version: EXPORT_SCHEMA_VERSION,
-        exported_at: format_iso8601_ms(req.exported_at_ms, req.tz_offset_ms),
-        app_version: env!("CARGO_PKG_VERSION"),
-        package_name: req.package_name.as_deref(),
-        pid: req.pid,
-        export_mode: req.mode.as_str(),
-        filter: req.filter.as_ref(),
-        total_count: exported.len(),
-        summary,
-        records: exported,
+    let body = if rec.response_body_binary {
+        rec.binary_response_summary()
+    } else {
+        rec.response_body.clone()
     };
-    serde_json::to_string_pretty(&doc)
+
+    if rec.state == NetworkState::Failed {
+        return Some(match (rec.status_code, body.filter(|b| !b.is_empty())) {
+            (Some(code), Some(b)) => format!("[HTTP {code}] {b}"),
+            (Some(code), None) => format!("[HTTP {code}]"),
+            (None, Some(b)) => b,
+            (None, None) => "Request failed".to_string(),
+        });
+    }
+
+    if let Some(code) = rec.status_code {
+        if code >= 400 {
+            return Some(match body.filter(|b| !b.is_empty()) {
+                Some(b) => format!("[HTTP {code}] {b}"),
+                None => format!("[HTTP {code}]"),
+            });
+        }
+        return body;
+    }
+
+    None
+}
+
+pub(super) fn build_export_items(records: &[Arc<NetworkRecord>]) -> Vec<ExportedNetworkItem> {
+    records
+        .iter()
+        .map(|rec| ExportedNetworkItem {
+            method: rec.method.clone(),
+            url: rec.url.clone(),
+            curl: rec.format_curl(),
+            request_headers: rec.request_headers.clone(),
+            result: build_export_result(rec),
+        })
+        .collect()
+}
+
+fn format_headers_multiline(headers: &[HttpHeader]) -> String {
+    headers
+        .iter()
+        .map(|h| format!("{}: {}", h.name, h.value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn serialize_export_json(records: &[Arc<NetworkRecord>]) -> serde_json::Result<String> {
+    let items = build_export_items(records);
+    serde_json::to_string_pretty(&items)
+}
+
+pub(super) fn serialize_export_txt(records: &[Arc<NetworkRecord>]) -> String {
+    let items = build_export_items(records);
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n================================================================================\n\n");
+        }
+        let _ = writeln!(out, "#{} [{}] {}", idx + 1, item.method, item.url);
+        out.push_str("\n[Request Headers]\n");
+        if item.request_headers.is_empty() {
+            out.push_str("(无)\n");
+        } else {
+            out.push_str(&format_headers_multiline(&item.request_headers));
+            out.push('\n');
+        }
+        out.push_str("\n[cURL]\n");
+        out.push_str(&item.curl);
+        out.push('\n');
+        out.push_str("\n[Result]\n");
+        match item.result.as_deref() {
+            Some(r) if !r.is_empty() => {
+                out.push_str(r);
+                out.push('\n');
+            }
+            _ => out.push_str("(无)\n"),
+        }
+    }
+    out
+}
+
+/// Strips XML 1.0 illegal control characters and enforces Excel's 32,767 UTF-16 code-unit cell cap.
+fn sanitize_excel_cell(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
+        .collect();
+    let total_units: usize = cleaned.chars().map(char::len_utf16).sum();
+    if total_units <= EXCEL_MAX_CELL_UTF16 {
+        return cleaned;
+    }
+    let suffix_units: usize = EXCEL_TRUNCATE_SUFFIX.chars().map(char::len_utf16).sum();
+    let budget = EXCEL_MAX_CELL_UTF16.saturating_sub(suffix_units);
+    let mut out = String::with_capacity(budget + EXCEL_TRUNCATE_SUFFIX.len());
+    let mut used = 0usize;
+    for ch in cleaned.chars() {
+        let len = ch.len_utf16();
+        if used + len > budget {
+            break;
+        }
+        out.push(ch);
+        used += len;
+    }
+    out.push_str(EXCEL_TRUNCATE_SUFFIX);
+    out
+}
+
+pub(super) fn write_export_xlsx(path: &Path, records: &[Arc<NetworkRecord>]) -> Result<(), String> {
+    let items = build_export_items(records);
+    let mut workbook = Workbook::new();
+    let worksheet = workbook.add_worksheet();
+    worksheet
+        .set_name("Network Requests")
+        .map_err(|e| format!("初始化工作表失败: {e}"))?;
+    worksheet
+        .set_freeze_panes(1, 0)
+        .map_err(|e| format!("冻结表头失败: {e}"))?;
+
+    let header_fmt = Format::new()
+        .set_bold()
+        .set_align(FormatAlign::VerticalCenter)
+        .set_background_color(Color::RGB(0xEEF2F7));
+    let cell_fmt = Format::new().set_text_wrap().set_align(FormatAlign::Top);
+
+    let columns: [(&str, f64); 5] = [
+        ("method", 10.0),
+        ("url", 48.0),
+        ("curl", 56.0),
+        ("request_headers", 42.0),
+        ("result", 64.0),
+    ];
+    for (col_idx, (title, width)) in columns.into_iter().enumerate() {
+        let col = col_idx as u16;
+        worksheet
+            .set_column_width(col, width)
+            .map_err(|e| format!("设置列宽失败: {e}"))?;
+        worksheet
+            .write_string_with_format(0, col, title, &header_fmt)
+            .map_err(|e| format!("写入表头失败: {e}"))?;
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        let row = (idx + 1) as u32;
+        let headers_text = format_headers_multiline(&item.request_headers);
+        let result_text = item.result.as_deref().unwrap_or("");
+        let values = [
+            sanitize_excel_cell(&item.method),
+            sanitize_excel_cell(&item.url),
+            sanitize_excel_cell(&item.curl),
+            sanitize_excel_cell(&headers_text),
+            sanitize_excel_cell(result_text),
+        ];
+        for (col_idx, val) in values.iter().enumerate() {
+            worksheet
+                .write_string_with_format(row, col_idx as u16, val, &cell_fmt)
+                .map_err(|e| format!("写入第 {row} 行失败: {e}"))?;
+        }
+    }
+
+    workbook
+        .save(path)
+        .map_err(|e| format!("保存 Excel 文件失败: {e}"))
+}
+
+pub(super) struct ExportRequest {
+    pub(super) format: NetworkExportFormat,
+    pub(super) records: Vec<Arc<NetworkRecord>>,
 }
 
 pub(super) fn write_export_file(path: &Path, req: &ExportRequest) -> Result<usize, String> {
-    let json = serialize_export_json(req).map_err(|e| format!("JSON 序列化失败: {e}"))?;
-    std::fs::write(path, json.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+    match req.format {
+        NetworkExportFormat::Json => {
+            let json =
+                serialize_export_json(&req.records).map_err(|e| format!("JSON 序列化失败: {e}"))?;
+            std::fs::write(path, json.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+        }
+        NetworkExportFormat::Txt => {
+            let txt = serialize_export_txt(&req.records);
+            std::fs::write(path, txt.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
+        }
+        NetworkExportFormat::Excel => {
+            write_export_xlsx(path, &req.records)?;
+        }
+    }
     Ok(req.records.len())
 }
 
@@ -251,8 +355,8 @@ pub(super) fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Uses the timezone offset reported by captured device records so exported timestamps and
-/// suggested filenames align with the timestamps rendered in the panel.
+/// Uses the timezone offset reported by captured device records so suggested filenames align with
+/// the timestamps rendered in the panel.
 pub(super) fn infer_tz_offset_ms(records: &[Arc<NetworkRecord>]) -> i32 {
     records
         .iter()
@@ -277,6 +381,7 @@ pub(super) fn default_export_dir() -> PathBuf {
 pub(super) fn suggested_export_filename(
     package_name: Option<&str>,
     mode: NetworkExportMode,
+    format: NetworkExportFormat,
     now_ms: i64,
     tz_offset_ms: i32,
 ) -> String {
@@ -286,7 +391,8 @@ pub(super) fn suggested_export_filename(
         .unwrap_or_else(|| "capture".to_string());
     let suffix = mode.filename_suffix();
     let ts = format_filename_timestamp(now_ms, tz_offset_ms);
-    format!("network-{pkg}{suffix}-{ts}.json")
+    let ext = format.extension();
+    format!("network-{pkg}{suffix}-{ts}.{ext}")
 }
 
 fn sanitize_filename_segment(raw: &str) -> String {
@@ -319,49 +425,96 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-fn split_local_datetime(epoch_ms: i64, tz_offset_ms: i32) -> (i64, u32, u32, u32, u32, u32, u32) {
+fn format_filename_timestamp(epoch_ms: i64, tz_offset_ms: i32) -> String {
     let local_ms = epoch_ms.saturating_add(tz_offset_ms as i64);
     let total_secs = local_ms.div_euclid(1000);
-    let millis = local_ms.rem_euclid(1000) as u32;
     let days = total_secs.div_euclid(86_400);
     let secs_of_day = total_secs.rem_euclid(86_400) as u32;
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    (year, month, day, hour, minute, second, millis)
-}
-
-pub(super) fn format_iso8601_ms(epoch_ms: i64, tz_offset_ms: i32) -> String {
-    if epoch_ms <= 0 {
-        return String::new();
-    }
-    let (y, mo, d, h, mi, s, ms) = split_local_datetime(epoch_ms, tz_offset_ms);
-    if tz_offset_ms == 0 {
-        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
-    } else {
-        let sign = if tz_offset_ms >= 0 { '+' } else { '-' };
-        let abs_mins = (tz_offset_ms as i64).abs() / 60_000;
-        let tz_h = abs_mins / 60;
-        let tz_m = abs_mins % 60;
-        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}{sign}{tz_h:02}:{tz_m:02}")
-    }
-}
-
-fn format_filename_timestamp(epoch_ms: i64, tz_offset_ms: i32) -> String {
-    let (y, mo, d, h, mi, s, _) = split_local_datetime(epoch_ms, tz_offset_ms);
+    let (y, mo, d) = civil_from_days(days);
+    let h = secs_of_day / 3600;
+    let mi = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
 pub(super) struct ExportMenuState {
     pub(super) open: bool,
     pub(super) enabled: bool,
+    pub(super) format: NetworkExportFormat,
     pub(super) show_visible: bool,
     pub(super) visible_desc: String,
     pub(super) visible_count: usize,
     pub(super) all_count: usize,
     pub(super) success_count: usize,
     pub(super) failed_count: usize,
+}
+
+fn render_format_selector_row(
+    p: GlassPalette,
+    active_format: NetworkExportFormat,
+    cx: &mut Context<NetworkWindowView>,
+) -> AnyElement {
+    div()
+        .px_2p5()
+        .py_1p5()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child("格式"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .p_0p5()
+                .rounded_full()
+                .bg(p.segment_track_bg)
+                .border_1()
+                .border_color(p.border_hairline)
+                .children(NetworkExportFormat::ALL.into_iter().map(|fmt| {
+                    let active = fmt == active_format;
+                    let id = fmt.button_id();
+                    div()
+                        .id(id)
+                        .role(Role::Button)
+                        .accessibility_id(id)
+                        .aria_label(format!("导出格式 {}", fmt.label()))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if active {
+                            p.segment_active_bg
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .text_color(if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .hover(move |s| s.text_color(p.text_primary))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.export_format = fmt;
+                            cx.notify();
+                        }))
+                        .child(fmt.label())
+                })),
+        )
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +611,7 @@ pub(super) fn render_export_control(
     let state = ExportMenuState {
         open: store.show_export_menu,
         enabled,
+        format: store.export_format,
         show_visible: store.is_view_filtered_or_pinned(),
         visible_desc: store.visible_filter_summary(),
         visible_count: shown_count,
@@ -517,11 +671,13 @@ pub(super) fn render_export_control(
             .role(Role::Group)
             .accessibility_id("net-export-menu")
             .aria_label("导出选项")
-            .w(px(268.0))
+            .w(px(276.0))
             .p_1p5()
             .flex()
             .flex_col()
-            .gap_0p5();
+            .gap_0p5()
+            .child(render_format_selector_row(p, state.format, cx))
+            .child(div().my_0p5().h(px(1.0)).w_full().bg(p.divider));
 
         if state.show_visible {
             menu = menu
@@ -535,7 +691,7 @@ pub(super) fn render_export_control(
                     NetworkExportMode::Visible,
                     cx,
                 ))
-                .child(div().my_1().h(px(1.0)).w_full().bg(p.divider));
+                .child(div().my_0p5().h(px(1.0)).w_full().bg(p.divider));
         }
 
         menu = menu
@@ -621,20 +777,15 @@ pub(super) fn render_reveal_export_btn(
 impl NetworkWindowView {
     pub(super) fn start_export(&mut self, mode: NetworkExportMode, cx: &mut Context<Self>) {
         self.store.show_export_menu = false;
-        let (live_records, package_name, pid) = {
+        let format = self.store.export_format;
+        let (live_records, package_name) = {
             let app_ref = self.app.read(cx);
-            let target = app_ref
+            let pkg = app_ref
                 .selected_process_idx
                 .and_then(|i| app_ref.processes.get(i))
-                .map(|p| (p.package_name.clone(), p.pid))
-                .or_else(|| {
-                    app_ref
-                        .snapshot
-                        .as_ref()
-                        .map(|s| (s.package_name.clone(), s.pid))
-                });
-            let (pkg, pid) = target.map_or((None, None), |(p, id)| (Some(p), Some(id)));
-            (app_ref.network_records_snapshot(), pkg, pid)
+                .map(|p| p.package_name.clone())
+                .or_else(|| app_ref.snapshot.as_ref().map(|s| s.package_name.clone()));
+            (app_ref.network_records_snapshot(), pkg)
         };
 
         let visible_records = if mode == NetworkExportMode::Visible {
@@ -651,18 +802,15 @@ impl NetworkWindowView {
 
         let exported_at_ms = now_epoch_ms();
         let tz_offset_ms = infer_tz_offset_ms(&records);
-        let suggested =
-            suggested_export_filename(package_name.as_deref(), mode, exported_at_ms, tz_offset_ms);
-        let default_dir = default_export_dir();
-        let req = ExportRequest {
+        let suggested = suggested_export_filename(
+            package_name.as_deref(),
             mode,
-            records,
-            package_name,
-            pid,
-            filter: (mode == NetworkExportMode::Visible).then(|| self.store.filter_context()),
+            format,
             exported_at_ms,
             tz_offset_ms,
-        };
+        );
+        let default_dir = default_export_dir();
+        let req = ExportRequest { format, records };
 
         cx.notify();
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
@@ -671,7 +819,7 @@ impl NetworkWindowView {
                 return;
             };
             if path.extension().is_none() {
-                path.set_extension("json");
+                path.set_extension(format.extension());
             }
             let write_path = path.clone();
             let result = cx
@@ -770,7 +918,6 @@ mod tests {
             )),
             RecordOutcome::Failed
         );
-        // Transport error overrides even a 200 status if present
         assert_eq!(
             classify_outcome(&make_record(
                 6,
@@ -792,7 +939,6 @@ mod tests {
 
     #[test]
     fn selects_records_per_mode_preserving_newest_first_order() {
-        // Panel order: newest first (id 5 -> 1)
         let r5_err = make_record(5, NetworkState::Failed, None, Some("timeout"));
         let r4_500 = make_record(4, NetworkState::Completed, Some(500), None);
         let r3_pending = make_record(3, NetworkState::Pending, None, None);
@@ -847,119 +993,128 @@ mod tests {
     }
 
     #[test]
-    fn serializes_structured_json_with_raw_string_bodies_headers_curl_and_metadata() {
-        let r2 = make_record(2, NetworkState::Failed, None, Some("ConnectException"));
-        let r1 = make_record(1, NetworkState::Completed, Some(200), None);
-        let req = ExportRequest {
-            mode: NetworkExportMode::Visible,
-            records: vec![r2, r1],
-            package_name: Some("com.vanso.music.wsdebug".into()),
-            pid: Some(25290),
-            filter: Some(ExportFilterContext {
-                method: "GET".into(),
-                search: Some("messages/unread".into()),
-                only_matches: true,
-                pinned: false,
-            }),
-            exported_at_ms: 1_700_000_010_000,
-            tz_offset_ms: 28_800_000,
-        };
+    fn builds_five_field_json_array_with_expected_result_semantics() {
+        let r4_err = make_record(4, NetworkState::Failed, None, Some("ConnectException"));
+        let r3_500 = make_record(3, NetworkState::Completed, Some(500), None);
+        let mut r2_bin = (*make_record(2, NetworkState::Completed, Some(200), None)).clone();
+        r2_bin.response_body = None;
+        r2_bin.response_body_binary = true;
+        r2_bin.response_body_bytes = 2048;
+        r2_bin.response_content_type = Some("image/png".into());
+        let r2_bin = Arc::new(r2_bin);
+        let r1_200 = make_record(1, NetworkState::Completed, Some(200), None);
 
-        let json_str = serialize_export_json(&req).expect("serialize");
+        let json_str = serialize_export_json(&[r4_err, r3_500, r2_bin, r1_200]).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        let arr = parsed.as_array().expect("top-level JSON array");
+        assert_eq!(arr.len(), 4);
 
-        assert_eq!(parsed["schema_version"], EXPORT_SCHEMA_VERSION);
-        assert_eq!(parsed["package_name"], "com.vanso.music.wsdebug");
-        assert_eq!(parsed["pid"], 25290);
-        assert_eq!(parsed["export_mode"], "visible");
-        assert_eq!(parsed["total_count"], 2);
-        assert_eq!(parsed["summary"]["failed"], 1);
-        assert_eq!(parsed["summary"]["success"], 1);
-        assert_eq!(parsed["summary"]["pending"], 0);
-        assert_eq!(parsed["filter"]["method"], "GET");
-        assert_eq!(parsed["filter"]["search"], "messages/unread");
-
-        let recs = parsed["records"].as_array().unwrap();
-        assert_eq!(recs.len(), 2);
-        // Preserves newest-first order
-        assert_eq!(recs[0]["request_id"], 2);
-        assert_eq!(recs[0]["outcome"], "failed");
-        assert_eq!(recs[0]["error"], "ConnectException");
-        assert_eq!(recs[1]["request_id"], 1);
-        assert_eq!(recs[1]["outcome"], "success");
-        // Strictly raw string bodies (not parsed nested JSON objects)
-        assert!(recs[1]["request_body"].is_string());
-        assert_eq!(recs[1]["request_body"], r#"{"k":"v"}"#);
-        assert!(recs[1]["response_body"].is_string());
-        assert_eq!(recs[1]["response_body"], r#"{"ok":true}"#);
-        // Preserves Authorization header verbatim and includes curl
+        // Exactly 5 keys per item
+        let mut keys: Vec<&str> = arr[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
         assert_eq!(
-            recs[1]["request_headers"][0]["value"],
-            "Bearer secret-token"
+            keys,
+            vec!["curl", "method", "request_headers", "result", "url"]
         );
+
+        assert_eq!(arr[0]["result"], "ConnectException");
+        assert_eq!(arr[1]["result"], r#"[HTTP 500] {"ok":true}"#);
+        assert_eq!(
+            arr[2]["result"],
+            "[binary image/png, 2.0 KB — 二进制内容不直接展开]"
+        );
+        assert_eq!(arr[3]["result"], r#"{"ok":true}"#);
+        assert_eq!(arr[3]["request_headers"][0]["value"], "Bearer secret-token");
         assert!(
-            recs[1]["curl"]
+            arr[3]["curl"]
                 .as_str()
                 .unwrap()
-                .contains("Authorization: Bearer secret-token")
+                .contains("curl --request POST")
         );
-        // Omits internal delta_update flag
-        assert!(recs[1].get("delta_update").is_none());
     }
 
     #[test]
-    fn formats_iso8601_and_sanitizes_suggested_filenames() {
-        // 2023-11-14T22:13:20.123Z == 2023-11-15T06:13:20.123+08:00
-        assert_eq!(
-            format_iso8601_ms(1_700_000_000_123, 0),
-            "2023-11-14T22:13:20.123Z"
-        );
-        assert_eq!(
-            format_iso8601_ms(1_700_000_000_123, 28_800_000),
-            "2023-11-15T06:13:20.123+08:00"
-        );
-        // Leap day: 2024-02-29T00:00:00.000Z = 1709164800000 ms
-        assert_eq!(
-            format_iso8601_ms(1_709_164_800_000, 0),
-            "2024-02-29T00:00:00.000Z"
-        );
+    fn serializes_txt_with_sections_and_sanitizes_filenames_per_format() {
+        let r2 = make_record(2, NetworkState::Failed, None, Some("ConnectException"));
+        let r1 = make_record(1, NetworkState::Completed, Some(200), None);
+        let txt = serialize_export_txt(&[r2, r1]);
+        assert!(txt.contains("#1 [POST] https://api.example.com/v1/item/2"));
+        assert!(txt.contains("[Request Headers]\nAuthorization: Bearer secret-token"));
+        assert!(txt.contains("[cURL]\ncurl --request POST"));
+        assert!(txt.contains("[Result]\nConnectException"));
+        assert!(txt.contains(
+            "================================================================================"
+        ));
+        assert!(txt.contains("#2 [POST] https://api.example.com/v1/item/1"));
+        assert!(txt.contains("[Result]\n{\"ok\":true}"));
 
         assert_eq!(
             suggested_export_filename(
                 Some("com.vanso.music/wsdebug"),
                 NetworkExportMode::Failed,
+                NetworkExportFormat::Excel,
                 1_700_000_000_123,
                 28_800_000
             ),
-            "network-com.vanso.music_wsdebug-failed-20231115-061320.json"
+            "network-com.vanso.music_wsdebug-failed-20231115-061320.xlsx"
         );
         assert_eq!(
-            suggested_export_filename(None, NetworkExportMode::All, 1_700_000_000_123, 0),
-            "network-capture-20231114-221320.json"
+            suggested_export_filename(
+                None,
+                NetworkExportMode::All,
+                NetworkExportFormat::Txt,
+                1_700_000_000_123,
+                0
+            ),
+            "network-capture-20231114-221320.txt"
         );
     }
 
     #[test]
-    fn writes_valid_json_file_to_disk() {
-        let dir = std::env::temp_dir().join(format!("aui_net_export_test_{}", std::process::id()));
+    fn writes_valid_json_txt_and_native_xlsx_including_oversized_cell_truncation() {
+        let dir = std::env::temp_dir().join(format!(
+            "aui_net_export_formats_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("export.json");
 
-        let req = ExportRequest {
-            mode: NetworkExportMode::All,
-            records: vec![make_record(1, NetworkState::Completed, Some(200), None)],
-            package_name: Some("com.example.demo".into()),
-            pid: Some(1234),
-            filter: None,
-            exported_at_ms: 1_700_000_000_000,
-            tz_offset_ms: 0,
-        };
-        let count = write_export_file(&path, &req).expect("write");
-        assert_eq!(count, 1);
+        let mut huge_rec = (*make_record(1, NetworkState::Completed, Some(200), None)).clone();
+        // Exceed Excel 32,767-char cell limit and include illegal XML control char
+        huge_rec.response_body = Some(format!("prefix\u{0000}{}", "a".repeat(40_000)));
+        let huge_rec = Arc::new(huge_rec);
 
-        let content = std::fs::read_to_string(&path).expect("read");
-        let parsed: serde_json::Value = serde_json::from_str(&content).expect("parse");
-        assert_eq!(parsed["total_count"], 1);
+        // Verify Excel sanitizer bounds UTF-16 length and removes control bytes
+        let sanitized = sanitize_excel_cell(huge_rec.response_body.as_deref().unwrap());
+        assert!(!sanitized.contains('\u{0000}'));
+        assert!(sanitized.ends_with(EXCEL_TRUNCATE_SUFFIX));
+        let utf16_len: usize = sanitized.chars().map(char::len_utf16).sum();
+        assert!(utf16_len <= EXCEL_MAX_CELL_UTF16);
+
+        for (fmt, name) in [
+            (NetworkExportFormat::Json, "out.json"),
+            (NetworkExportFormat::Txt, "out.txt"),
+            (NetworkExportFormat::Excel, "out.xlsx"),
+        ] {
+            let path = dir.join(name);
+            let req = ExportRequest {
+                format: fmt,
+                records: vec![huge_rec.clone()],
+            };
+            let count = write_export_file(&path, &req).expect("write export file");
+            assert_eq!(count, 1);
+            let bytes = std::fs::read(&path).expect("read exported file");
+            assert!(!bytes.is_empty());
+            if fmt == NetworkExportFormat::Excel {
+                // Native .xlsx is a ZIP archive starting with PK\x03\x04
+                assert!(bytes.starts_with(b"PK\x03\x04"));
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

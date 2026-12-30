@@ -321,11 +321,20 @@ describe('Network cURL standalone window E2E', () => {
     const frozenTotal = Number.parseInt(countMatch![2]!, 10);
     expect(frozenTotal).toBeGreaterThanOrEqual(1);
 
-    // Act & Assert 1: Unfiltered & unpinned -> menu shows all/success/failed and hides visible option
+    // Act & Assert 1: Unfiltered & unpinned -> menu shows format switcher (JSON/TXT/Excel) + all/success/failed and hides visible option
     const exportBtn = screen.getByTestId('btn-net-export');
     await expect(exportBtn).toBeVisible({ timeout: 10_000 });
     await exportBtn.tap();
     await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByTestId('btn-net-export-fmt-json')).toBeVisible();
+    await expect(screen.getByTestId('btn-net-export-fmt-txt')).toBeVisible();
+    await expect(screen.getByTestId('btn-net-export-fmt-xlsx')).toBeVisible();
+    // Switching export format keeps the popover open
+    await screen.getByTestId('btn-net-export-fmt-xlsx').tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeVisible();
+    await screen.getByTestId('btn-net-export-fmt-txt').tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeVisible();
+    await screen.getByTestId('btn-net-export-fmt-json').tap();
     await expect(screen.getByTestId('btn-net-export-visible')).toBeHidden();
     await expect(screen.getByTestId('btn-net-export-all')).toContainText(`${frozenTotal} 条`);
     await expect(screen.getByTestId('btn-net-export-success')).toBeVisible();

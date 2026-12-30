@@ -2,6 +2,15 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v3.4.0
+
+### 网络请求导出精简为 5 项核心字段并支持 JSON / TXT / 原生 Excel (.xlsx)（#77）
+- **精简核心 5 字段**：导出内容统一收口为 `method`、`url`、`curl`、`request_headers` 与 `result`（异常取 `error`，HTTP 4xx/5xx 标注 `[HTTP <code>]` 与响应体，2xx/3xx 直接取响应体或二进制摘要，Pending 置空），去除外层冗余元数据。
+- **多格式导出支持**：在顶栏「导出 ▾」菜单顶部新增 `JSON | TXT | Excel` 格式分段切换，联动保存框建议文件名与后缀：
+  - **JSON (`.json`)**：直接导出顶层数组 `[{ method, url, curl, request_headers, result }, ...]`；
+  - **TXT (`.txt`)**：按序号分节排版（Headers / cURL / Result），便于直接查阅与发群排查；
+  - **Excel (`.xlsx`)**：基于 `rust_xlsxwriter` 生成原生工作簿（加粗冻结首行、列宽与自动换行、非法控制符清理及 32,767 字符单单元格安全截断）。
+
 ## v3.3.0
 
 ### 网络请求窗口支持结构化 JSON 导出（全部 / 仅成功 / 仅失败 / 当前可见，#75）
