@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0001-wp00-release-baseline-and-test-isolation",
+  "executed_at": "2026-12-30T12:03:22Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Release 构建与实机基线采集通过（冷/热启、工作区切屏、20×快照与宿主 footprint/RSS 全部落盘且不含私有包名）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "adb_client.rs 直调生产 *_at 函数单测通过（含正向、FAIL 与超限负向用例，已完成字节序变异红灯反证）"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "NetworkRingBuffer 直调 upsert/clear 单测通过（500 条上限、32MB 预算淘汰与 delta 字节账，已完成移除淘汰循环变异红灯反证）"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "Host-JVM org.json shim + AgentPureSelfTest 直调生产 NetworkCaptureManager 产出契约夹具并通过 Rust 协议单测（已完成键名变异红灯反证）"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "桌面 E2E 全套通过 --config-path 隔离临时配置并在每用例 teardown 断言宿主机真实 config.json mtime 与 SHA-256 零变化"
+    }
+  ]
+}

@@ -30,10 +30,17 @@ fn connect_raw(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
 
 /// Connects to the local ADB server, spawning `adb start-server` once if the daemon is down.
 pub fn connect_server(timeout: Duration) -> io::Result<TcpStream> {
-    let addr = adb_server_addr();
+    connect_at(adb_server_addr(), timeout, true)
+}
+
+fn connect_at(
+    addr: SocketAddr,
+    timeout: Duration,
+    auto_start_server: bool,
+) -> io::Result<TcpStream> {
     match connect_raw(addr, timeout) {
         Ok(s) => Ok(s),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+        Err(e) if auto_start_server && e.kind() == io::ErrorKind::ConnectionRefused => {
             let _ = run_adb_timeout(&["start-server"], Duration::from_secs(8));
             connect_raw(addr, timeout)
         }
@@ -88,8 +95,13 @@ pub fn write_adb_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
     }
 }
 
-pub fn host_query(cmd: &str, timeout: Duration) -> io::Result<String> {
-    let mut stream = connect_server(timeout)?;
+fn host_query_at(
+    addr: SocketAddr,
+    cmd: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<String> {
+    let mut stream = connect_at(addr, timeout, auto_start)?;
     write_adb_cmd(&mut stream, cmd)?;
     let len = read_hex_len(&mut stream)?;
     if len > 16 * 1024 * 1024 {
@@ -105,14 +117,22 @@ pub fn host_query(cmd: &str, timeout: Duration) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub fn host_version(timeout: Duration) -> io::Result<u32> {
-    let hex = host_query("host:version", timeout)?;
+pub fn host_query(cmd: &str, timeout: Duration) -> io::Result<String> {
+    host_query_at(adb_server_addr(), cmd, timeout, true)
+}
+
+fn host_version_at(addr: SocketAddr, timeout: Duration, auto_start: bool) -> io::Result<u32> {
+    let hex = host_query_at(addr, "host:version", timeout, auto_start)?;
     u32::from_str_radix(hex.trim(), 16).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid host:version reply: '{hex}'"),
         )
     })
+}
+
+pub fn host_version(timeout: Duration) -> io::Result<u32> {
+    host_version_at(adb_server_addr(), timeout, true)
 }
 
 pub fn host_devices_l(timeout: Duration) -> io::Result<String> {
@@ -127,21 +147,41 @@ pub fn host_track_devices_stream() -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-/// Opens a direct tunnel to a device service (`shell:...`, `exec-out:...`, `localabstract:...`,
-/// `track-jdwp`, `sync:`) without spawning any `adb` child process or reserving a forwarded port.
-pub fn device_stream(serial: &str, service: &str, timeout: Duration) -> io::Result<TcpStream> {
-    let mut stream = connect_server(timeout)?;
+fn device_stream_at(
+    addr: SocketAddr,
+    serial: &str,
+    service: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<TcpStream> {
+    let mut stream = connect_at(addr, timeout, auto_start)?;
     let transport_cmd = format!("host:transport:{serial}");
     write_adb_cmd(&mut stream, &transport_cmd)?;
     write_adb_cmd(&mut stream, service)?;
     Ok(stream)
 }
 
-pub fn device_shell(serial: &str, cmd: &str, timeout: Duration) -> io::Result<Vec<u8>> {
-    let mut stream = device_stream(serial, &format!("shell:{cmd}"), timeout)?;
+/// Opens a direct tunnel to a device service (`shell:...`, `exec-out:...`, `localabstract:...`,
+/// `track-jdwp`, `sync:`) without spawning any `adb` child process or reserving a forwarded port.
+pub fn device_stream(serial: &str, service: &str, timeout: Duration) -> io::Result<TcpStream> {
+    device_stream_at(adb_server_addr(), serial, service, timeout, true)
+}
+
+fn device_shell_at(
+    addr: SocketAddr,
+    serial: &str,
+    cmd: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<Vec<u8>> {
+    let mut stream = device_stream_at(addr, serial, &format!("shell:{cmd}"), timeout, auto_start)?;
     let mut out = Vec::new();
     stream.read_to_end(&mut out)?;
     Ok(out)
+}
+
+pub fn device_shell(serial: &str, cmd: &str, timeout: Duration) -> io::Result<Vec<u8>> {
+    device_shell_at(adb_server_addr(), serial, cmd, timeout, true)
 }
 
 pub fn device_shell_text(serial: &str, cmd: &str, timeout: Duration) -> io::Result<String> {
@@ -162,10 +202,13 @@ pub fn device_exec_out(serial: &str, cmd: &str, timeout: Duration) -> io::Result
     }
 }
 
-/// Queries the current set of active JDWP (debuggable) PIDs from `track-jdwp` in a single frame
-/// (~2–3ms) instead of spawning `adb jdwp` with an idle cutoff sleep.
-pub fn device_track_jdwp_once(serial: &str, timeout: Duration) -> io::Result<HashSet<u32>> {
-    let mut stream = device_stream(serial, "track-jdwp", timeout)?;
+fn device_track_jdwp_once_at(
+    addr: SocketAddr,
+    serial: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<HashSet<u32>> {
+    let mut stream = device_stream_at(addr, serial, "track-jdwp", timeout, auto_start)?;
     let len = read_hex_len(&mut stream)?;
     if len > 256 * 1024 {
         return Err(io::Error::new(
@@ -187,14 +230,21 @@ pub fn device_track_jdwp_once(serial: &str, timeout: Duration) -> io::Result<Has
     Ok(pids)
 }
 
-/// Pushes bytes directly from memory to the device via ADB `sync:SEND` (zero host temp files).
-pub fn device_sync_push(
+/// Queries the current set of active JDWP (debuggable) PIDs from `track-jdwp` in a single frame
+/// (~2–3ms) instead of spawning `adb jdwp` with an idle cutoff sleep.
+pub fn device_track_jdwp_once(serial: &str, timeout: Duration) -> io::Result<HashSet<u32>> {
+    device_track_jdwp_once_at(adb_server_addr(), serial, timeout, true)
+}
+
+fn device_sync_push_at(
+    addr: SocketAddr,
     serial: &str,
     remote_path: &str,
     bytes: &[u8],
     timeout: Duration,
+    auto_start: bool,
 ) -> io::Result<()> {
-    let mut stream = device_stream(serial, "sync:", timeout)?;
+    let mut stream = device_stream_at(addr, serial, "sync:", timeout, auto_start)?;
     let spec = format!("{remote_path},{REGULAR_FILE_MODE}");
     let spec_bytes = spec.as_bytes();
     stream.write_all(b"SEND")?;
@@ -243,6 +293,16 @@ pub fn device_sync_push(
     }
 }
 
+/// Pushes bytes directly from memory to the device via ADB `sync:SEND` (zero host temp files).
+pub fn device_sync_push(
+    serial: &str,
+    remote_path: &str,
+    bytes: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    device_sync_push_at(adb_server_addr(), serial, remote_path, bytes, timeout, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,37 +339,27 @@ mod tests {
     }
 
     #[test]
-    fn mock_adb_host_version_devices_track_jdwp_shell_and_fail() {
+    fn host_version_and_query_call_production_wire_logic_including_fail_and_invalid_replies() {
         run_on_mock_addr(
             |mut sock| {
                 assert_eq!(read_cmd(&mut sock), "host:version");
                 write_hex_reply(&mut sock, "0029");
             },
             |addr| {
-                let mut s = connect_raw(addr, Duration::from_secs(2)).unwrap();
-                write_adb_cmd(&mut s, "host:version").unwrap();
-                let len = read_hex_len(&mut s).unwrap();
-                let mut buf = vec![0u8; len];
-                s.read_exact(&mut buf).unwrap();
-                assert_eq!(String::from_utf8(buf).unwrap(), "0029");
+                let ver = host_version_at(addr, Duration::from_secs(2), false).unwrap();
+                assert_eq!(ver, 0x29);
             },
         );
 
         run_on_mock_addr(
             |mut sock| {
-                assert_eq!(read_cmd(&mut sock), "host:transport:emu-1");
-                sock.write_all(b"OKAY").unwrap();
-                assert_eq!(read_cmd(&mut sock), "track-jdwp");
-                write_hex_reply(&mut sock, "1234\n5678\n");
+                assert_eq!(read_cmd(&mut sock), "host:version");
+                write_hex_reply(&mut sock, "zzzz");
             },
             |addr| {
-                let mut s = connect_raw(addr, Duration::from_secs(2)).unwrap();
-                write_adb_cmd(&mut s, "host:transport:emu-1").unwrap();
-                write_adb_cmd(&mut s, "track-jdwp").unwrap();
-                let len = read_hex_len(&mut s).unwrap();
-                let mut buf = vec![0u8; len];
-                s.read_exact(&mut buf).unwrap();
-                assert_eq!(String::from_utf8(buf).unwrap(), "1234\n5678\n");
+                let err = host_version_at(addr, Duration::from_secs(2), false).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("invalid host:version reply"));
             },
         );
 
@@ -322,15 +372,88 @@ mod tests {
                     .unwrap();
             },
             |addr| {
-                let mut s = connect_raw(addr, Duration::from_secs(2)).unwrap();
-                let err = write_adb_cmd(&mut s, "host:bad").unwrap_err();
+                let err =
+                    host_query_at(addr, "host:bad", Duration::from_secs(2), false).unwrap_err();
                 assert!(err.to_string().contains("unknown host service"));
+            },
+        );
+
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:corrupt-len");
+                sock.write_all(b"OKAYzzzz").unwrap();
+            },
+            |addr| {
+                let err = host_query_at(addr, "host:corrupt-len", Duration::from_secs(2), false)
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("invalid ADB hex length"));
+            },
+        );
+
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:weird");
+                sock.write_all(b"NOPE").unwrap();
+            },
+            |addr| {
+                let err =
+                    host_query_at(addr, "host:weird", Duration::from_secs(2), false).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("unexpected ADB status"));
             },
         );
     }
 
     #[test]
-    fn mock_adb_sync_send_streams_bytes_without_temp_files() {
+    fn device_track_jdwp_once_and_shell_call_production_functions() {
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:transport:emu-1");
+                sock.write_all(b"OKAY").unwrap();
+                assert_eq!(read_cmd(&mut sock), "track-jdwp");
+                write_hex_reply(&mut sock, "1234\nnot-a-pid\n5678\n");
+            },
+            |addr| {
+                let pids = device_track_jdwp_once_at(addr, "emu-1", Duration::from_secs(2), false)
+                    .unwrap();
+                assert_eq!(pids, HashSet::from([1234, 5678]));
+            },
+        );
+
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:transport:emu-offline");
+                let msg = "device 'emu-offline' not found";
+                sock.write_all(b"FAIL").unwrap();
+                sock.write_all(format!("{:04x}{msg}", msg.len()).as_bytes())
+                    .unwrap();
+            },
+            |addr| {
+                let err =
+                    device_track_jdwp_once_at(addr, "emu-offline", Duration::from_secs(2), false)
+                        .unwrap_err();
+                assert!(err.to_string().contains("not found"));
+            },
+        );
+
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:transport:emu-1");
+                sock.write_all(b"OKAY").unwrap();
+                assert_eq!(read_cmd(&mut sock), "shell:echo hi");
+                sock.write_all(b"OKAYhi\n").unwrap();
+            },
+            |addr| {
+                let out = device_shell_at(addr, "emu-1", "echo hi", Duration::from_secs(2), false)
+                    .unwrap();
+                assert_eq!(out, b"hi\n");
+            },
+        );
+    }
+
+    #[test]
+    fn device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors() {
         let payload = vec![0xABu8; SYNC_CHUNK_SIZE + 123];
         let payload_expected = payload.clone();
 
@@ -355,39 +478,110 @@ mod tests {
                 );
 
                 let mut received = Vec::new();
+                let mut chunk_sizes = Vec::new();
                 loop {
                     sock.read_exact(&mut tag).unwrap();
                     sock.read_exact(&mut len4).unwrap();
-                    let n = u32::from_le_bytes(len4) as usize;
                     if &tag == b"DONE" {
+                        // mtime should be a plausible non-zero unix timestamp
+                        assert!(u32::from_le_bytes(len4) > 1_000_000_000);
                         break;
                     }
                     assert_eq!(&tag, b"DATA");
+                    let n = u32::from_le_bytes(len4) as usize;
+                    assert!(n <= SYNC_CHUNK_SIZE);
+                    chunk_sizes.push(n);
                     let mut chunk = vec![0u8; n];
                     sock.read_exact(&mut chunk).unwrap();
                     received.extend_from_slice(&chunk);
                 }
+                assert_eq!(chunk_sizes, vec![SYNC_CHUNK_SIZE, 123]);
                 assert_eq!(received, payload_expected);
                 sock.write_all(b"OKAY\x00\x00\x00\x00").unwrap();
             },
             move |addr| {
-                let mut s = connect_raw(addr, Duration::from_secs(2)).unwrap();
-                write_adb_cmd(&mut s, "host:transport:emu-1").unwrap();
-                write_adb_cmd(&mut s, "sync:").unwrap();
-                let spec = format!("/data/local/tmp/test.bin,{REGULAR_FILE_MODE}");
-                s.write_all(b"SEND").unwrap();
-                s.write_all(&(spec.len() as u32).to_le_bytes()).unwrap();
-                s.write_all(spec.as_bytes()).unwrap();
-                for chunk in payload.chunks(SYNC_CHUNK_SIZE) {
-                    s.write_all(b"DATA").unwrap();
-                    s.write_all(&(chunk.len() as u32).to_le_bytes()).unwrap();
-                    s.write_all(chunk).unwrap();
+                device_sync_push_at(
+                    addr,
+                    "emu-1",
+                    "/data/local/tmp/test.bin",
+                    &payload,
+                    Duration::from_secs(2),
+                    false,
+                )
+                .unwrap();
+            },
+        );
+
+        // Negative: sync FAIL reply with oversized declared length is safely bounded and surfaces error
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:transport:emu-1");
+                sock.write_all(b"OKAY").unwrap();
+                assert_eq!(read_cmd(&mut sock), "sync:");
+                sock.write_all(b"OKAY").unwrap();
+
+                let mut hdr = [0u8; 8];
+                loop {
+                    sock.read_exact(&mut hdr).unwrap();
+                    if &hdr[0..4] == b"DONE" {
+                        break;
+                    }
+                    let n = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                    let mut skip = vec![0u8; n];
+                    sock.read_exact(&mut skip).unwrap();
                 }
-                s.write_all(b"DONE\x00\x00\x00\x00").unwrap();
-                s.flush().unwrap();
-                let mut reply = [0u8; 8];
-                s.read_exact(&mut reply).unwrap();
-                assert_eq!(&reply[0..4], b"OKAY");
+                // Declare 20 KB FAIL message; production clamps read to 8192 bytes
+                let huge_err = vec![b'E'; 8192];
+                sock.write_all(b"FAIL").unwrap();
+                sock.write_all(&(20_000u32).to_le_bytes()).unwrap();
+                sock.write_all(&huge_err).unwrap();
+            },
+            |addr| {
+                let err = device_sync_push_at(
+                    addr,
+                    "emu-1",
+                    "/data/local/tmp/denied.bin",
+                    b"hello",
+                    Duration::from_secs(2),
+                    false,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("ADB sync SEND"));
+                assert!(err.to_string().contains("EEEE"));
+            },
+        );
+
+        // Negative: unexpected sync reply status
+        run_on_mock_addr(
+            |mut sock| {
+                assert_eq!(read_cmd(&mut sock), "host:transport:emu-1");
+                sock.write_all(b"OKAY").unwrap();
+                assert_eq!(read_cmd(&mut sock), "sync:");
+                sock.write_all(b"OKAY").unwrap();
+                let mut hdr = [0u8; 8];
+                loop {
+                    sock.read_exact(&mut hdr).unwrap();
+                    if &hdr[0..4] == b"DONE" {
+                        break;
+                    }
+                    let n = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                    let mut skip = vec![0u8; n];
+                    sock.read_exact(&mut skip).unwrap();
+                }
+                sock.write_all(b"WAT?\x00\x00\x00\x00").unwrap();
+            },
+            |addr| {
+                let err = device_sync_push_at(
+                    addr,
+                    "emu-1",
+                    "/data/local/tmp/bad.bin",
+                    b"x",
+                    Duration::from_secs(2),
+                    false,
+                )
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("unexpected ADB sync reply"));
             },
         );
     }

@@ -1,0 +1,27 @@
+[e2e-project] step=release-baseline mode=desktop ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/release-baseline.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-release-baseline-51k17vwh
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c6d4-d055-7843-abe6-767c2b000f2e · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+stdout | |desktop| tests/release-baseline.e2e.ts > Release real-device baseline benchmark > records cold/warm launch, workspace switch, 20x snapshot refreshes, and host footprint RSS without touching host config
+[Release Baseline] profile=release binary_bytes=31976960 device=sdk gphone64 arm64 api=37 screen=1280x2856
+[Release Baseline] cold_open_ms=1336 warm_open_ms=467 workspace_switch_ms=179
+[Release Baseline] refresh_20x_ms: min=63 p50=113 p95=242 max=242 samples=[242,145,128,114,115,76,113,69,115,115,66,113,64,66,116,63,67,63,66,67]
+[Release Baseline] host_launcher: footprint=96MB rss=104.6MB
+[Release Baseline] host_workspace_before: footprint=129MB rss=143.6MB
+[Release Baseline] host_workspace_after_20x: footprint=137MB rss=144.7MB
+[Release Baseline] target_pss_kb: before=319037 after=318857 delta=-180
+   ✓ |desktop| tests/release-baseline.e2e.ts > Release real-device baseline benchmark > records cold/warm launch, workspace switch, 20x snapshot refreshes, and host footprint RSS without touching host config 5.24s
+ ✓ |desktop| tests/release-baseline.e2e.ts (1 test) 5.24s
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  20:02:45
+   Duration  5.40s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=1 passed=1 failed=0 flaky=0 skipped=0 interrupted=0

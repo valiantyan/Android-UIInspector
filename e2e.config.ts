@@ -1,5 +1,6 @@
 import { defineConfig } from 'e2e';
 import { desktop } from '@e2e-dev/desktop';
+import { resolveIsolatedE2eConfigPath } from './tests/isolated-config.ts';
 
 export default defineConfig({
   targets: [
@@ -10,6 +11,7 @@ export default defineConfig({
       app: {
         appPath: 'target/e2e/AndroidUIInspector.app',
         bundleId: 'dev.aui.inspector',
+        launchArguments: ['--config-path', resolveIsolatedE2eConfigPath()],
       },
     },
   ],

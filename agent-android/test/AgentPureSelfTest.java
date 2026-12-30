@@ -802,46 +802,68 @@ public final class AgentPureSelfTest {
             Path outPath,
             List<OkHttpHook.CapturedRequest> samples
     ) throws Exception {
-        WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(1024);
-        FastJsonWriter w = new FastJsonWriter(baos);
-        w.beginObject()
-                .key("msg").value("NetworkHistory")
-                .key("capturing").value(true)
-                .key("records").beginArray();
+        NetworkCaptureManager.clearHistory();
         String[] states = new String[]{"Completed", "Failed", "Failed"};
         Integer[] codes = new Integer[]{200, null, null};
         String[] errors = new String[]{null, "Read timed out", "SSLHandshakeException: Trust anchor not found"};
         for (int i = 0; i < samples.size(); i++) {
             OkHttpHook.CapturedRequest cap = samples.get(i);
-            w.beginObject()
-                    .key("request_id").value(i + 1L)
-                    .key("started_at_ms").value(1700000000000L + i)
-                    .key("tz_offset_ms").value(28800000)
-                    .key("duration_ms").value(45L)
-                    .key("state").value(states[i])
-                    .key("stack").value("OkHttp")
-                    .key("method").value(cap.method)
-                    .key("url").value(cap.url)
-                    .key("request_headers").beginArray();
-            for (String[] kv : cap.headers) {
-                w.beginObject().key("name").value(kv[0]).key("value").value(kv[1]).endObject();
-            }
-            w.endArray()
-                    .key("request_headers_stage").value(cap.headersStage);
-            if (codes[i] != null) {
-                w.key("status_code").value(codes[i]);
-            }
-            if (errors[i] != null) {
-                w.key("error").value(errors[i]);
-            }
-            w.key("response_headers").beginArray().endArray()
-                    .endObject();
+            long reqId = i + 1L;
+            org.json.JSONObject rec = NetworkCaptureManager.buildRecordJson(
+                    reqId,
+                    1700000000000L + i,
+                    45L,
+                    states[i],
+                    "OkHttp",
+                    cap.method,
+                    cap.url,
+                    cap.headers,
+                    cap.headersStage,
+                    null,
+                    null,
+                    codes[i],
+                    codes[i] != null ? "OK" : null,
+                    Collections.emptyList(),
+                    null,
+                    null,
+                    errors[i]
+            );
+            NetworkCaptureManager.emitRecord(rec, reqId, 0L);
         }
-        w.endArray().endObject();
+        WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(1024);
+        NetworkCaptureManager.writeHistoryResponseToBaos(baos);
+        String serialized = toUtf8(baos);
+        assertTrue(serialized.contains("\"msg\":\"NetworkHistory\""), "production history envelope");
+        assertTrue(serialized.contains("\"request_headers_stage\":\"Wire\""), "production Wire stage");
+        assertTrue(serialized.contains("\"request_headers_stage\":\"Application\""), "production Application stage");
+
+        // Also exercise production buildDeltaUpdateJson + FastJsonWriter.writeJsonObject via real shim
+        org.json.JSONObject delta = NetworkCaptureManager.buildDeltaUpdateJson(
+                99L,
+                1700000000099L,
+                12L,
+                "Completed",
+                "OkHttp",
+                "GET",
+                "https://api.example.com/delta",
+                samples.get(0).headers,
+                samples.get(0).headersStage,
+                200,
+                "OK",
+                Collections.emptyList(),
+                null,
+                null,
+                null
+        );
+        assertTrue(delta.optBoolean("delta_update", false), "buildDeltaUpdateJson sets delta_update=true");
+        assertEq(OkHttpHook.HEADER_STAGE_WIRE, delta.optString("request_headers_stage", ""),
+                "buildDeltaUpdateJson preserves request_headers_stage");
+
         if (outPath.getParent() != null) {
             Files.createDirectories(outPath.getParent());
         }
         Files.write(outPath, Arrays.copyOf(baos.buffer(), baos.length()));
+        NetworkCaptureManager.clearHistory();
     }
 
     public static void main(String[] args) throws Exception {

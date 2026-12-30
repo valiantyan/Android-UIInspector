@@ -1,0 +1,16 @@
+[e2e-project] step=adb-client-tests mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo test -p inspector-adb adb_client::tests -- --nocapture
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.14s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 3 tests
+test adb_client::tests::device_track_jdwp_once_and_shell_call_production_functions ... ok
+test adb_client::tests::host_version_and_query_call_production_wire_logic_including_fail_and_invalid_replies ... ok
+test adb_client::tests::device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+
+[e2e-project] exit_code=0
