@@ -23,6 +23,7 @@ pub struct CanvasOverlayGeometry {
     pub disp_h: f32,
     pub scale: f32,
     pub density: f32,
+    pub use_dp_unit: bool,
     pub selected_bounds: Option<Rect>,
 }
 
@@ -65,7 +66,9 @@ impl Render for CanvasHoverOverlay {
             });
 
         let ruler_guides = match (g.selected_bounds, hover_bounds.as_ref()) {
-            (Some(sel), Some((hov, _))) => compute_spacing_guides(sel, *hov, g.density),
+            (Some(sel), Some((hov, _))) => {
+                compute_spacing_guides(sel, *hov, g.density, g.use_dp_unit)
+            }
             _ => Vec::new(),
         };
 
@@ -264,6 +267,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         disp_h,
         scale,
         density,
+        use_dp_unit: app.use_dp_unit,
         selected_bounds: selected_bounds.as_ref().map(|(r, _)| *r),
     });
     let hover_overlay = app.canvas_hover_overlay.clone();
@@ -432,9 +436,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     app.connection_mode(),
                     Some(inspector_adb::ConnectionMode::ReadOnlyFallback { .. })
                 );
+            let hover_for_stack = app.canvas_hover.clone();
             let items: Vec<_> = ids
                 .iter()
-                .take(10)
                 .filter_map(|&nid| {
                     let n = if let Some(idx) = &app.snapshot_index {
                         idx.get_node(snap, nid)?
@@ -448,6 +452,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .as_deref()
                         .map(|id| format!("{} @id/{id}", n.simple_name))
                         .unwrap_or_else(|| n.simple_name.clone());
+                    let hover_item = hover_for_stack.clone();
                     Some(
                         div()
                             .id(gpui::SharedString::from(format!("hit-stack-item-{nid}")))
@@ -462,6 +467,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                             .justify_between()
                             .gap_2()
                             .text_xs()
+                            .on_hover(move |hovered: &bool, _window, cx| {
+                                hover_item.update(cx, |s, cx| {
+                                    if *hovered {
+                                        if s.hover_node_id != Some(nid) {
+                                            s.hover_node_id = Some(nid);
+                                            cx.notify();
+                                        }
+                                    } else if s.hover_node_id == Some(nid) {
+                                        s.hover_node_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.select_node_from_canvas(nid, window, cx);
@@ -619,6 +637,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .top_0()
     .left_0();
 
+    let zoom_pct = ((scale / fit_scale.max(0.01)) * 100.0).round() as i32;
+    let zoom_pct_text = format!("{zoom_pct}%");
+    let is_overflowing = disp_w > avail_w || disp_h > avail_h;
+
     let picked_hex = app.color_picker_active.then(|| {
         app.canvas_hover
             .read(cx)
@@ -665,17 +687,26 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .child(hex_txt)
                         }))
                         .child(
-                            glass_chip(p, "btn-color-picker", "取色", app.color_picker_active)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.color_picker_active = !this.color_picker_active;
-                                    if !this.color_picker_active {
-                                        this.canvas_hover.update(cx, |s, cx| {
-                                            s.picked_color_hex = None;
-                                            cx.notify();
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
+                            glass_chip(
+                                p,
+                                "btn-color-picker",
+                                if app.color_picker_active {
+                                    "取色中"
+                                } else {
+                                    "取色"
+                                },
+                                app.color_picker_active,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.color_picker_active = !this.color_picker_active;
+                                if !this.color_picker_active {
+                                    this.canvas_hover.update(cx, |s, cx| {
+                                        s.picked_color_hex = None;
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            })),
                         )
                         .child(
                             glass_segment_track(p)
@@ -709,6 +740,18 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                             this.canvas_zoom = Some((cur * 1.25).min(2.5));
                                             cx.notify();
                                         })),
+                                )
+                                .child(
+                                    div()
+                                        .id("canvas-zoom-pct")
+                                        .role(Role::Status)
+                                        .accessibility_id("canvas-zoom-pct")
+                                        .aria_label(zoom_pct_text.clone())
+                                        .px_1p5()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(GlassType::CAPTION))
+                                        .text_color(p.text_secondary)
+                                        .child(zoom_pct_text),
                                 ),
                         )
                         .child(
@@ -727,16 +770,20 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         ),
                 ),
         )
-        .child(
-            div()
+        .child({
+            let scroll = div()
                 .id("canvas-scroll")
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_scroll()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex();
+            let scroll = if is_overflowing {
+                scroll.items_start().justify_start().p_1p5()
+            } else {
+                scroll.items_center().justify_center()
+            };
+            scroll
                 .child(container_tracker)
                 .child(if app.snapshot.is_some() {
                     framed_stage.into_any_element()
@@ -747,8 +794,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         "连接设备并同步后将显示实时截屏与控件框。",
                     )
                     .into_any_element()
-                }),
-        )
+                })
+        })
 }
 
 fn clip_rect_to_stage(
@@ -801,10 +848,74 @@ struct RulerGuide {
     label: String,
 }
 
-fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
+fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+        && outer != inner
+}
+
+fn compute_spacing_guides(a: Rect, b: Rect, density: f32, use_dp: bool) -> Vec<RulerGuide> {
     let mut guides = Vec::new();
     let d = if density > 0.0 { density } else { 3.0 };
-    let fmt_dp = |px_dist: i32| format!("{}dp", (px_dist.abs() as f32 / d).round() as i32);
+    let fmt_dist = |px_dist: i32| {
+        if use_dp {
+            format!("{}dp", (px_dist.abs() as f32 / d).round() as i32)
+        } else {
+            format!("{}px", px_dist.abs())
+        }
+    };
+
+    // Parent-child containment: measure all 4 non-zero inner insets from outer edges to inner box
+    let containment = if rect_contains_rect(a, b) {
+        Some((a, b))
+    } else if rect_contains_rect(b, a) {
+        Some((b, a))
+    } else {
+        None
+    };
+    if let Some((outer, inner)) = containment {
+        let mid_x = ((inner.left + inner.right) / 2) as f32;
+        let mid_y = ((inner.top + inner.bottom) / 2) as f32;
+        if inner.left > outer.left {
+            guides.push(RulerGuide {
+                x1: outer.left as f32,
+                y1: mid_y,
+                x2: inner.left as f32,
+                y2: mid_y,
+                label: fmt_dist(inner.left - outer.left),
+            });
+        }
+        if outer.right > inner.right {
+            guides.push(RulerGuide {
+                x1: inner.right as f32,
+                y1: mid_y,
+                x2: outer.right as f32,
+                y2: mid_y,
+                label: fmt_dist(outer.right - inner.right),
+            });
+        }
+        if inner.top > outer.top {
+            guides.push(RulerGuide {
+                x1: mid_x,
+                y1: outer.top as f32,
+                x2: mid_x,
+                y2: inner.top as f32,
+                label: fmt_dist(inner.top - outer.top),
+            });
+        }
+        if outer.bottom > inner.bottom {
+            guides.push(RulerGuide {
+                x1: mid_x,
+                y1: inner.bottom as f32,
+                x2: mid_x,
+                y2: outer.bottom as f32,
+                label: fmt_dist(outer.bottom - inner.bottom),
+            });
+        }
+        return guides;
+    }
 
     if a.right < b.left {
         let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
@@ -813,7 +924,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: mid_y,
             x2: b.left as f32,
             y2: mid_y,
-            label: fmt_dp(b.left - a.right),
+            label: fmt_dist(b.left - a.right),
         });
     } else if b.right < a.left {
         let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
@@ -822,7 +933,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: mid_y,
             x2: a.left as f32,
             y2: mid_y,
-            label: fmt_dp(a.left - b.right),
+            label: fmt_dist(a.left - b.right),
         });
     }
 
@@ -833,7 +944,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: a.bottom as f32,
             x2: mid_x,
             y2: b.top as f32,
-            label: fmt_dp(b.top - a.bottom),
+            label: fmt_dist(b.top - a.bottom),
         });
     } else if b.bottom < a.top {
         let mid_x = ((a.left.max(b.left) + a.right.min(b.right)) / 2) as f32;
@@ -842,7 +953,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: b.bottom as f32,
             x2: mid_x,
             y2: a.top as f32,
-            label: fmt_dp(a.top - b.bottom),
+            label: fmt_dist(a.top - b.bottom),
         });
     }
     guides
@@ -924,14 +1035,18 @@ mod tests {
             right: 248,
             bottom: 80,
         };
-        let g_r = compute_spacing_guides(a, b_right, 3.0);
+        let g_r = compute_spacing_guides(a, b_right, 3.0, true);
         assert_eq!(g_r.len(), 1);
         assert_eq!(g_r[0].x1, 100.0);
         assert_eq!(g_r[0].x2, 148.0);
         assert_eq!(g_r[0].label, "16dp");
+        assert_eq!(
+            compute_spacing_guides(a, b_right, 3.0, false)[0].label,
+            "48px"
+        );
 
         // Symmetric reversed order (b left of a)
-        let g_l = compute_spacing_guides(b_right, a, 3.0);
+        let g_l = compute_spacing_guides(b_right, a, 3.0, true);
         assert_eq!(g_l.len(), 1);
         assert_eq!(g_l[0].x1, 100.0);
         assert_eq!(g_l[0].x2, 148.0);
@@ -944,20 +1059,47 @@ mod tests {
             right: 230,
             bottom: 260,
         };
-        let g_diag = compute_spacing_guides(a, b_diag, 3.0);
+        let g_diag = compute_spacing_guides(a, b_diag, 3.0, true);
         assert_eq!(g_diag.len(), 2);
         assert_eq!(g_diag[0].label, "10dp");
         assert_eq!(g_diag[1].label, "20dp");
 
-        // Overlapping rects produce 0 guides; non-positive density falls back to 3.0
+        // Parent-child containment measures all 4 inner insets in both dp and px modes
+        let parent = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 200,
+        };
+        let child = Rect {
+            left: 30,
+            top: 15,
+            right: 240,
+            bottom: 140,
+        };
+        let insets_dp: Vec<String> = compute_spacing_guides(parent, child, 3.0, true)
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(insets_dp, vec!["10dp", "20dp", "5dp", "20dp"]);
+        let insets_px: Vec<String> = compute_spacing_guides(child, parent, 3.0, false)
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(insets_px, vec!["30px", "60px", "15px", "60px"]);
+
+        // Partially overlapping (non-contained) rects produce 0 guides; density <= 0 falls back to 3.0
         let overlap = Rect {
             left: 50,
             top: 50,
             right: 150,
             bottom: 150,
         };
-        assert!(compute_spacing_guides(a, overlap, 3.0).is_empty());
-        assert_eq!(compute_spacing_guides(a, b_right, 0.0)[0].label, "16dp");
+        assert!(compute_spacing_guides(a, overlap, 3.0, true).is_empty());
+        assert_eq!(
+            compute_spacing_guides(a, b_right, 0.0, true)[0].label,
+            "16dp"
+        );
     }
 
     #[test]

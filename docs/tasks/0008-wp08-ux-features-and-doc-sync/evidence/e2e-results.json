@@ -1,0 +1,43 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0008-wp08-ux-features-and-doc-sync",
+  "executed_at": "2026-12-30T15:34:22Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "属性自然单位/短 Hex 解析、Compose Modifier.graphicsLayer 5 项 Transform、XML scaleType/转义、画布父子内边距与 dp/px 标尺、is_tree_filtering 统一状态及日志筛选复制单测全绿"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "探针三架构 .so/.dex 构建、Snapshot.truncated 与 hooked_okhttp_count 向后兼容、fallback 补提 interaction_state/content_desc/package、Compose 祖先回溯与惰性 .kt testTag 索引及新 IDE 自动发现全部通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "网络窗仅失败/PATCH/JSON 值复制、ADB 多词目录搜索/控制台过滤/离线防护、无线连接校验单测及全部 7 处审计文档/文案零漂移校验全绿通过"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "tests/wp08-ux-features.e2e.ts 3/3 在线模拟器实测通过：覆盖缩放百分比/Esc 退出取色/Enter 首条定位/只读复制/Compose+XML Diff 导出、网络窗仅失败(500)/PATCH/OkHttp 重扫/展开 cURL 顶栏收起/⌘F+Esc+⌘W、启动页无线连机与重启 ADB/ADB 窗多词搜索+Downloads 默认+控制台过滤及多窗关闭主窗保活子窗"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "既有 6 套桌面 E2E 回归套件（desktop-inspector 12 + network-curl-window 3 + adb-command-center 4 + coverage-gaps 2 + wp02-desktop-fixes 3 + wp07-ui-chrome 3 = 27 条）在线模拟器全绿零回归"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "./scripts/check-project.sh 全绿通过（版本 3.4.1 一致、70+ 文件 LOC 基线、8 个冻结任务 e2e-plan.json、三架构 ELF、8 套 TS E2E 反作弊与 tsc、C sanitizer、Java AgentPureSelfTest、fmt、clippy -D warnings 与 cargo test --workspace）"
+    }
+  ]
+}

@@ -28,14 +28,43 @@ fn category_accent(p: GlassPalette, cat: AdbCategory) -> Rgba {
     }
 }
 
-fn spec_matches_query(spec: &AdbCommandSpec, query: &str) -> bool {
-    spec.id.to_ascii_lowercase().contains(query)
-        || spec.title.to_ascii_lowercase().contains(query)
-        || spec.summary.to_ascii_lowercase().contains(query)
-        || spec
-            .base_args
-            .iter()
-            .any(|a| a.to_ascii_lowercase().contains(query))
+pub(super) fn spec_matches_query(spec: &AdbCommandSpec, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let id_l = spec.id.to_ascii_lowercase();
+    let title_l = spec.title.to_ascii_lowercase();
+    let summary_l = spec.summary.to_ascii_lowercase();
+    tokens.iter().all(|tok| {
+        id_l.contains(tok)
+            || title_l.contains(tok)
+            || summary_l.contains(tok)
+            || spec
+                .base_args
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains(tok))
+    })
+}
+
+fn custom_favorite_matches_query(fav: &AdbFavoriteCommand, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let title_l = fav.title.to_ascii_lowercase();
+    let raw_l = fav.raw_args.to_ascii_lowercase();
+    tokens
+        .iter()
+        .all(|tok| title_l.contains(tok) || raw_l.contains(tok))
 }
 
 impl AdbWindowView {
@@ -622,10 +651,7 @@ impl AdbWindowView {
 
         let matched_custom: Vec<&AdbFavoriteCommand> = custom_favs
             .iter()
-            .filter(|f| {
-                f.title.to_ascii_lowercase().contains(query)
-                    || f.raw_args.to_ascii_lowercase().contains(query)
-            })
+            .filter(|f| custom_favorite_matches_query(f, query))
             .collect();
         if !matched_custom.is_empty() {
             total += matched_custom.len();
@@ -826,5 +852,23 @@ impl AdbWindowView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_matches_query_supports_multi_word_and_search_across_fields() {
+        let pm_clear = find_command("pm_clear").expect("pm_clear spec");
+        assert!(spec_matches_query(pm_clear, "pm clear"));
+        assert!(spec_matches_query(pm_clear, "SHELL pm"));
+        assert!(spec_matches_query(pm_clear, "clear 缓存"));
+        assert!(!spec_matches_query(pm_clear, "pm nonexistent_word"));
+
+        let screencap = find_command("screencap").expect("screencap spec");
+        assert!(spec_matches_query(screencap, "exec-out png"));
+        assert!(!spec_matches_query(screencap, "exec-out mp4"));
     }
 }

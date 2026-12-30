@@ -387,6 +387,61 @@ pub fn run_adb_text_timeout(args: &[&str], timeout: Duration) -> io::Result<Stri
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Validates a wireless ADB `host:port` (or bare host) endpoint before passing it to `adb connect`.
+pub fn validate_wireless_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入无线调试地址，例如 192.168.1.100:5555".into());
+    }
+    if trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '&' | '|' | '$'))
+    {
+        return Err("地址格式无效，请仅输入 host:port（不含空格或特殊字符）".into());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() {
+            return Err("缺少主机地址，例如 192.168.1.100:5555".into());
+        }
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("无效端口号: {port_str}（范围 1–65535）"))?;
+        return Ok(format!("{host}:{port}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Connects to a wireless ADB endpoint (`adb connect <host:port>`).
+pub fn connect_wireless_device(endpoint: &str) -> io::Result<String> {
+    let clean = validate_wireless_endpoint(endpoint)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    let out = run_adb_text_timeout(&["connect", &clean], Duration::from_secs(10))?;
+    let trimmed = out.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("failed to connect")
+        || lower.contains("unable to connect")
+        || lower.contains("cannot connect")
+        || lower.contains("cannot resolve")
+    {
+        return Err(io::Error::other(trimmed));
+    }
+    Ok(if trimmed.is_empty() {
+        format!("connected to {clean}")
+    } else {
+        trimmed
+    })
+}
+
+/// Restarts the local ADB daemon (`adb kill-server` followed by `adb start-server`).
+pub fn restart_adb_server() -> io::Result<String> {
+    let _ = run_adb_text_timeout(&["kill-server"], Duration::from_secs(5));
+    let out = run_adb_text_timeout(&["start-server"], Duration::from_secs(10))?;
+    Ok(out.trim().to_string())
+}
+
 pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
     let output = adb_client::host_devices_l(Duration::from_secs(6))
         .or_else(|_| run_adb_text_timeout(&["devices", "-l"], Duration::from_secs(6)))?;
@@ -763,5 +818,25 @@ mod tests {
             ..ready
         };
         assert!(!dead_server.is_ready());
+    }
+
+    #[test]
+    fn validates_wireless_adb_endpoints_and_rejects_malformed_or_flag_inputs() {
+        assert_eq!(
+            validate_wireless_endpoint(" 192.168.1.25:5555 ").unwrap(),
+            "192.168.1.25:5555"
+        );
+        assert_eq!(
+            validate_wireless_endpoint("pixel.local").unwrap(),
+            "pixel.local"
+        );
+        assert!(validate_wireless_endpoint("").is_err());
+        assert!(validate_wireless_endpoint("   ").is_err());
+        assert!(validate_wireless_endpoint("-s 127.0.0.1:5555").is_err());
+        assert!(validate_wireless_endpoint("192.168.1.25:0").is_err());
+        assert!(validate_wireless_endpoint("192.168.1.25:99999").is_err());
+        assert!(validate_wireless_endpoint("192.168.1.25:abc").is_err());
+        assert!(validate_wireless_endpoint(":5555").is_err());
+        assert!(validate_wireless_endpoint("192.168.1.25:5555;id").is_err());
     }
 }

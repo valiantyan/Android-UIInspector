@@ -310,20 +310,32 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
     });
 
     let pre_wire_notice = pre_wire_headers_notice(rec);
-    let curl_body = if let Some(preview) = ctx.curl_preview {
+    let curl_section: AnyElement = if let Some(preview) = ctx.curl_preview {
         let header_count_label = if pre_wire_notice.is_some() {
             format!("{req_header_count} 应用层头")
         } else {
             format!("{req_header_count} Headers")
         };
         div()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(GlassRadius::MD))
+            .bg(p.input_bg)
+            .border_1()
+            .border_color(p.border_accent)
             .flex()
             .flex_col()
             .gap_1p5()
             .child(
                 div()
+                    .id(SharedString::from(format!("net-curl-trigger-{req_id}")))
+                    .role(Role::Button)
+                    .accessibility_id(SharedString::from(format!("net-curl-trigger-{req_id}")))
+                    .aria_label(format!("{} {}", rec.method, rec.url))
+                    .aria_expanded(true)
                     .w_full()
                     .pb_1()
                     .border_b_1()
@@ -332,9 +344,14 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .cursor_pointer()
                     .text_size(px(GlassType::CAPTION))
                     .text_color(p.text_tertiary)
-                    .child("▾ 完整 cURL（点击收起为 URL）")
+                    .hover(move |s| s.text_color(p.text_primary))
+                    .on_click(move |_, _, cx| {
+                        view_curl_toggle.update(cx, |this, cx| this.toggle_curl(req_id, cx));
+                    })
+                    .child("▾ 完整 cURL（点击此栏收起）")
                     .child(header_count_label),
             )
             .children(pre_wire_notice.map(|notice| {
@@ -410,12 +427,29 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                 .into_any_element()
         };
         div()
+            .id(SharedString::from(format!("net-curl-trigger-{req_id}")))
+            .role(Role::Button)
+            .accessibility_id(SharedString::from(format!("net-curl-trigger-{req_id}")))
+            .aria_label(format!("{} {}", rec.method, rec.url))
+            .aria_expanded(false)
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded(px(GlassRadius::MD))
+            .bg(p.input_bg)
+            .border_1()
+            .border_color(p.border_hairline)
+            .hover(move |s| s.border_color(p.border_accent))
+            .cursor_pointer()
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
+            .on_click(move |_, _, cx| {
+                view_curl_toggle.update(cx, |this, cx| this.toggle_curl(req_id, cx));
+            })
             .child(
                 div()
                     .flex_1()
@@ -596,44 +630,50 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                                         .px_2p5()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(if is_resp_open {
+                                        .bg(if !has_resp {
+                                            gpui::Background::from(p.pill_disabled_bg)
+                                        } else if is_resp_open {
                                             gpui::Background::from(p.accent_soft_bg)
                                         } else {
                                             p.pill_bg()
                                         })
                                         .border_1()
-                                        .border_color(if is_resp_open {
+                                        .border_color(if !has_resp {
+                                            p.divider
+                                        } else if is_resp_open {
                                             p.accent_soft_border
                                         } else {
                                             p.border_hairline
                                         })
                                         .text_color(if !has_resp {
-                                            p.text_tertiary
+                                            p.text_disabled
                                         } else if is_resp_open {
                                             p.accent_text
                                         } else {
                                             p.text_primary
                                         })
                                         .font_weight(FontWeight::MEDIUM)
-                                        .cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(if is_resp_open {
-                                                gpui::Background::from(p.accent_hover_bg)
-                                            } else {
-                                                p.pill_hover_bg()
-                                            })
-                                            .border_color(if is_resp_open {
-                                                p.accent_hover_border
-                                            } else {
-                                                p.border_strong
-                                            })
-                                        })
-                                        .active(|s| s.opacity(0.84))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            view_resp.update(cx, |this, cx| {
-                                                this.toggle_response(req_id, cx);
-                                            });
+                                        .when(has_resp, |d| {
+                                            d.cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(if is_resp_open {
+                                                        gpui::Background::from(p.accent_hover_bg)
+                                                    } else {
+                                                        p.pill_hover_bg()
+                                                    })
+                                                    .border_color(if is_resp_open {
+                                                        p.accent_hover_border
+                                                    } else {
+                                                        p.border_strong
+                                                    })
+                                                })
+                                                .active(|s| s.opacity(0.84))
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    view_resp.update(cx, |this, cx| {
+                                                        this.toggle_response(req_id, cx);
+                                                    });
+                                                })
                                         })
                                         .child(resp_btn_label),
                                 )
@@ -669,36 +709,7 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                                 ),
                         ),
                 )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("net-curl-trigger-{req_id}")))
-                        .role(Role::Button)
-                        .accessibility_id(SharedString::from(format!("net-curl-trigger-{req_id}")))
-                        .aria_label(format!("{} {}", rec.method, rec.url))
-                        .aria_expanded(is_curl_open)
-                        .flex_shrink_0()
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(GlassRadius::MD))
-                        .bg(p.input_bg)
-                        .border_1()
-                        .border_color(if is_curl_open {
-                            p.border_accent
-                        } else {
-                            p.border_hairline
-                        })
-                        .hover(move |s| s.border_color(p.border_accent))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .on_click(move |_, _, cx| {
-                            view_curl_toggle.update(cx, |this, cx| this.toggle_curl(req_id, cx));
-                        })
-                        .child(curl_body),
-                ),
+                .child(curl_section),
         )
         .children(drawer);
 

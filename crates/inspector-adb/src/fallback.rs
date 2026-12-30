@@ -145,6 +145,7 @@ pub fn capture_fallback_snapshot(
             screen_height: screen_h,
             density,
             read_only_mode: true,
+            truncated: false,
             dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
@@ -221,6 +222,7 @@ pub fn parse_uiautomator_xml(
         screen_height: screen_h,
         density: 3.0,
         read_only_mode: true,
+        truncated: false,
         dirty_node_ids: Vec::new(),
         windows,
     })
@@ -258,7 +260,60 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
 
     let visible = elem.attribute("visible-to-user").unwrap_or("true") != "false";
 
+    let content_desc = elem
+        .attribute("content-desc")
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let package = elem
+        .attribute("package")
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut state_flags = Vec::new();
+    if elem.attribute("clickable") == Some("true") {
+        state_flags.push("clickable");
+    }
+    if elem.attribute("long-clickable") == Some("true") {
+        state_flags.push("longClick");
+    }
+    if elem.attribute("enabled") == Some("false") {
+        state_flags.push("disabled");
+    }
+    if elem.attribute("selected") == Some("true") {
+        state_flags.push("selected");
+    }
+    if elem.attribute("focusable") == Some("true") {
+        state_flags.push("focusable");
+    }
+    if elem.attribute("checked") == Some("true") {
+        state_flags.push("checked");
+    }
+
     let mut properties = Vec::new();
+    if !state_flags.is_empty() {
+        properties.push(ro_prop(
+            "interaction_state",
+            "State",
+            PropertyGroup::Identity,
+            PropertyValue::String(state_flags.join(" ")),
+        ));
+    }
+    if let Some(ref desc) = content_desc {
+        properties.push(ro_prop(
+            "content_desc",
+            "ContentDesc",
+            PropertyGroup::Identity,
+            PropertyValue::String(desc.clone()),
+        ));
+    }
+    if let Some(ref pkg) = package {
+        properties.push(ro_prop(
+            "package",
+            "Package",
+            PropertyGroup::Identity,
+            PropertyValue::String(pkg.clone()),
+        ));
+    }
     properties.push(ro_prop(
         "width",
         "Width (px)",
@@ -296,10 +351,7 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
         fragment_name: None,
         compose_source: None,
         text_preview: text,
-        content_desc: elem
-            .attribute("content-desc")
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        content_desc,
         transparent_bg: false,
         bounds,
         visible,
@@ -496,9 +548,42 @@ mod tests {
         assert_eq!(parse_png_dimensions(&valid_png[..20]), None);
         assert_eq!(parse_png_dimensions(b"not a png header at all!!"), None);
 
-        let mut zero_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
-        zero_png.extend_from_slice(&0u32.to_be_bytes());
-        zero_png.extend_from_slice(&2400u32.to_be_bytes());
+        let zero_png = [
+            &b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..],
+            &0u32.to_be_bytes()[..],
+            &2400u32.to_be_bytes()[..],
+        ]
+        .concat();
         assert_eq!(parse_png_dimensions(&zero_png), None);
+    }
+
+    #[test]
+    fn extracts_interaction_state_content_desc_and_package_from_uiautomator_xml() {
+        let xml = concat!(
+            "<hierarchy rotation=\"0\">",
+            "<node class=\"android.widget.FrameLayout\" package=\"com.demo.release\" bounds=\"[0,0][1080,2400]\">",
+            "<node class=\"android.widget.CheckBox\" package=\"com.demo.release\" text=\"Accept\" ",
+            "content-desc=\"Terms checkbox\" clickable=\"true\" long-clickable=\"true\" ",
+            "enabled=\"false\" selected=\"true\" focusable=\"true\" checked=\"true\" ",
+            "bounds=\"[20,40][220,120]\" />",
+            "</node>",
+            "</hierarchy>"
+        );
+        let snap = parse_uiautomator_xml(xml, "com.demo.release", 55, 1080, 2400).unwrap();
+        assert!(!snap.truncated);
+        let cb = &snap.windows[0].root.children[0];
+        let prop_val = |key: &str| {
+            cb.properties
+                .iter()
+                .find(|p| p.key == key)
+                .map(|p| p.value.display_text())
+        };
+        assert_eq!(
+            prop_val("interaction_state").as_deref(),
+            Some("clickable longClick disabled selected focusable checked")
+        );
+        assert_eq!(prop_val("content_desc").as_deref(), Some("Terms checkbox"));
+        assert_eq!(prop_val("package").as_deref(), Some("com.demo.release"));
+        assert!(cb.properties.iter().all(|p| !p.editable));
     }
 }

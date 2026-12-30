@@ -270,6 +270,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub read_only_mode: bool,
     #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
     pub dirty_node_ids: Vec<u64>,
     pub windows: Vec<WindowNode>,
 }
@@ -553,6 +555,7 @@ pub enum AgentRequest {
         enabled: bool,
     },
     GetNetworkHistory,
+    RescanNetworkClients,
     ClearNetworkHistory,
 }
 
@@ -600,6 +603,8 @@ pub enum AgentMessage {
     NetworkHistory {
         records: Vec<NetworkRecord>,
         capturing: bool,
+        #[serde(default)]
+        hooked_okhttp_count: u32,
     },
     Error {
         message: String,
@@ -869,6 +874,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: vec![],
             windows: vec![
                 WindowNode {
@@ -942,6 +948,35 @@ mod tests {
         let raw = r#"{"package_name":"p","pid":1,"screen_width":10,"screen_height":20,"density":2.0,"windows":[]}"#;
         let snap: Snapshot = serde_json::from_str(raw).unwrap();
         assert!(snap.dirty_node_ids.is_empty());
+        assert!(!snap.truncated);
+
+        let raw_trunc = r#"{"package_name":"p","pid":1,"screen_width":10,"screen_height":20,"density":2.0,"windows":[],"truncated":true}"#;
+        let snap_trunc: Snapshot = serde_json::from_str(raw_trunc).unwrap();
+        assert!(snap_trunc.truncated);
+
+        let legacy_hist: AgentMessage =
+            serde_json::from_str(r#"{"msg":"NetworkHistory","capturing":true,"records":[]}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy_hist,
+            AgentMessage::NetworkHistory {
+                capturing: true,
+                hooked_okhttp_count: 0,
+                ..
+            }
+        ));
+        let new_hist: AgentMessage = serde_json::from_str(
+            r#"{"msg":"NetworkHistory","capturing":true,"hooked_okhttp_count":3,"records":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            new_hist,
+            AgentMessage::NetworkHistory {
+                capturing: true,
+                hooked_okhttp_count: 3,
+                ..
+            }
+        ));
 
         let req = AgentRequest::SetAutoSync { enabled: false };
         let mut buf = Vec::new();
@@ -1050,6 +1085,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: vec![],
             windows: vec![WindowNode {
                 window_id: 1,
@@ -1129,6 +1165,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: vec![],
             windows: vec![WindowNode {
                 window_id: 1,
@@ -1204,7 +1241,10 @@ mod tests {
         };
         let msg: AgentMessage = decode_json_payload(FRAME_JSON, raw.as_bytes())
             .expect("Java OkHttpHook NetworkHistory fixture must deserialize into AgentMessage");
-        let AgentMessage::NetworkHistory { records, capturing } = msg else {
+        let AgentMessage::NetworkHistory {
+            records, capturing, ..
+        } = msg
+        else {
             panic!("expected AgentMessage::NetworkHistory");
         };
         assert!(capturing);

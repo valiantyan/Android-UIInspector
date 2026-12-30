@@ -334,7 +334,7 @@ pub fn render(
                         .id("hint-no-source-jump")
                         .text_xs()
                         .text_color(p.text_tertiary)
-                        .child("未关联源码，无法跳转代码（可在顶栏「源码 ▾」中按需关联）")
+                        .child("未关联源码，无法跳转代码（可在顶部页面条右侧「关联源码目录…」中按需关联）")
                 })),
         );
 
@@ -639,6 +639,9 @@ fn render_property_row(
     if !item.editable {
         let display_val =
             format_readonly_property_value(&item.key, &item.value, density, app.use_dp_unit);
+        let copy_val = display_val.clone();
+        let copy_label = item.label.clone();
+        let ro_id = SharedString::from(format!("copy-ro-prop-{}", item.key));
         return div()
             .flex()
             .flex_col()
@@ -660,9 +663,18 @@ fn render_property_row(
                             .children(color_preview)
                             .child(
                                 div()
+                                    .id(ro_id.clone())
+                                    .role(Role::Button)
+                                    .accessibility_id(ro_id)
+                                    .aria_label(format!("复制 {}: {}", item.label, display_val))
                                     .min_w_0()
                                     .truncate()
+                                    .cursor_pointer()
                                     .text_color(p.text_secondary)
+                                    .hover(move |s| s.text_color(p.accent_text))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_to_clipboard(&copy_val, &copy_label, cx);
+                                    }))
                                     .child(display_val),
                             )
                             .child(

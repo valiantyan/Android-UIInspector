@@ -997,8 +997,8 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Clear active tree search if the canvas-picked node would otherwise be hidden
-        if !self.tree_filter_text.trim().is_empty()
+        // Clear active tree search/quick filter if the canvas-picked node would otherwise be hidden
+        if self.is_tree_filtering()
             && !crate::views::hierarchy_tree::visible_node_ids(self).contains(&node_id)
         {
             self.clear_tree_filter(window, cx);
@@ -1073,6 +1073,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
@@ -1098,6 +1099,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,

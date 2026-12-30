@@ -140,6 +140,7 @@ impl InspectorApp {
             version: self.network_version,
             capturing: self.network_capturing,
             total_count: self.network_buffer.len(),
+            hooked_okhttp_count: self.network_hooked_okhttp_count,
         };
         let sig = self.network_signal.clone();
         sig.update(cx, |s, cx| {
@@ -153,6 +154,7 @@ impl InspectorApp {
     pub fn reset_network_state(&mut self, cx: &mut Context<Self>) {
         self.network_buffer.clear();
         self.network_capturing = true;
+        self.network_hooked_okhttp_count = 0;
         self.network_session_epoch = self.network_session_epoch.wrapping_add(1);
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
@@ -177,12 +179,13 @@ impl InspectorApp {
             session.fetch_network_history()
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((records, capturing)) = task.await {
+            if let Ok((records, capturing, hooked_okhttp_count)) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     if this.session_gen != epoch {
                         return;
                     }
                     this.network_capturing = capturing;
+                    this.network_hooked_okhttp_count = hooked_okhttp_count;
                     this.network_version = this.network_version.wrapping_add(1);
                     for rec in records {
                         this.upsert_network_record(rec);
@@ -191,6 +194,49 @@ impl InspectorApp {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    pub fn rescan_network_clients(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if !matches!(session.mode(), ConnectionMode::AgentAttached) {
+            return;
+        }
+        let epoch = self.session_gen;
+        self.set_status(StatusLevel::Info, "正在重扫目标进程 OkHttp 客户端...");
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { session.rescan_network_clients() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.session_gen != epoch {
+                    return;
+                }
+                match res {
+                    Ok((records, capturing, hooked_okhttp_count)) => {
+                        this.network_capturing = capturing;
+                        this.network_hooked_okhttp_count = hooked_okhttp_count;
+                        this.network_version = this.network_version.wrapping_add(1);
+                        for rec in records {
+                            this.upsert_network_record(rec);
+                        }
+                        this.notify_network_signal(cx);
+                        this.set_status(
+                            StatusLevel::Success,
+                            format!("重扫完成：已挂载 {hooked_okhttp_count} 个 OkHttp 客户端"),
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(StatusLevel::Warn, format!("重扫 OkHttp 客户端失败：{e}"));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

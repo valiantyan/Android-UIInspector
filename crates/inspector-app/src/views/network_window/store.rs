@@ -1,4 +1,4 @@
-use super::export::NetworkExportFormat;
+use super::export::{NetworkExportFormat, RecordOutcome, classify_outcome};
 use super::json_tree::{
     JsonTreeRow, ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
     MethodFilter, PLAIN_LINE_WRAP_CHARS, collect_expandable_json_paths, compute_list_sync_action,
@@ -297,6 +297,7 @@ pub(super) struct NetworkWindowStore {
     last_network_epoch: Option<u64>,
     pub(super) search_text: String,
     pub(super) method_filter: MethodFilter,
+    pub(super) only_failed: bool,
     pub(super) only_matches: bool,
     pub(super) active_match_cursor: usize,
     pub(super) pending_scroll_to_match: bool,
@@ -330,6 +331,7 @@ impl Default for NetworkWindowStore {
             last_network_epoch: None,
             search_text: String::new(),
             method_filter: MethodFilter::All,
+            only_failed: false,
             only_matches: false,
             active_match_cursor: 0,
             pending_scroll_to_match: false,
@@ -404,6 +406,7 @@ impl NetworkWindowStore {
     pub(super) fn is_view_filtered_or_pinned(&self) -> bool {
         let search_active = !self.search_text.trim().is_empty();
         self.method_filter != MethodFilter::All
+            || self.only_failed
             || (search_active && self.only_matches)
             || self.pinned_request_id.is_some()
     }
@@ -415,6 +418,9 @@ impl NetworkWindowStore {
         }
         if self.method_filter != MethodFilter::All {
             parts.push(self.method_filter.label().to_string());
+        }
+        if self.only_failed {
+            parts.push("仅失败".to_string());
         }
         let query = self.search_text.trim();
         if !query.is_empty() && self.only_matches {
@@ -449,6 +455,9 @@ impl NetworkWindowStore {
             .into_iter()
             .filter(|rec| {
                 if !self.method_filter.matches(&rec.method) {
+                    return false;
+                }
+                if self.only_failed && classify_outcome(rec) != RecordOutcome::Failed {
                     return false;
                 }
                 if search_active
@@ -534,6 +543,9 @@ impl NetworkWindowStore {
         let mut match_row_indices = Vec::new();
         for rec in source_records {
             if !self.method_filter.matches(&rec.method) {
+                continue;
+            }
+            if self.only_failed && classify_outcome(&rec) != RecordOutcome::Failed {
                 continue;
             }
             let matched = search_active && matches_network_url_tokens(&rec, &query_tokens);
@@ -1247,5 +1259,48 @@ mod tests {
             elapsed_ms < 1.0,
             "2MB POST cURL preview took {elapsed_ms:.3} ms (>= 1.0 ms)"
         );
+    }
+
+    #[test]
+    fn only_failed_and_patch_filters_narrow_display_and_export_rows() {
+        let mut store = NetworkWindowStore::default();
+        let ok_get = sample_rec(1, "https://api.example.com/ok");
+
+        let mut patch_500 = (*sample_rec(2, "https://api.example.com/profile")).clone();
+        patch_500.method = "PATCH".into();
+        patch_500.status_code = Some(500);
+        let patch_500 = Arc::new(patch_500);
+
+        let mut err_post = (*sample_rec(3, "https://api.example.com/fail")).clone();
+        err_post.method = "POST".into();
+        err_post.state = NetworkState::Failed;
+        err_post.status_code = None;
+        err_post.error = Some("SocketTimeoutException".into());
+        let err_post = Arc::new(err_post);
+
+        let mut pending = (*sample_rec(4, "https://api.example.com/pending")).clone();
+        pending.state = NetworkState::Pending;
+        pending.status_code = None;
+        let pending = Arc::new(pending);
+
+        let live = vec![pending, err_post, patch_500, ok_get];
+
+        store.only_failed = true;
+        assert!(store.is_view_filtered_or_pinned());
+        assert_eq!(store.visible_filter_summary(), "仅失败");
+        let out = store.sync(1, &live);
+        let ids: Vec<u64> = out.display_rows.iter().map(|r| r.rec.request_id).collect();
+        assert_eq!(ids, vec![3, 2]);
+        assert_eq!(store.current_visible_records(&live).len(), 2);
+
+        store.method_filter = MethodFilter::Patch;
+        assert_eq!(store.visible_filter_summary(), "PATCH · 仅失败");
+        let out_patch = store.sync(1, &live);
+        let patch_ids: Vec<u64> = out_patch
+            .display_rows
+            .iter()
+            .map(|r| r.rec.request_id)
+            .collect();
+        assert_eq!(patch_ids, vec![2]);
     }
 }

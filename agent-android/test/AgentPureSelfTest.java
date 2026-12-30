@@ -1636,9 +1636,15 @@ public final class AgentPureSelfTest {
             NetworkCaptureManager.emitRecord(rec, reqId, 0L);
         }
         WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(1024);
-        NetworkCaptureManager.writeHistoryResponseToBaos(baos);
+        NetworkCaptureManager.setHookedOkHttpCountForTest(2);
+        try {
+            NetworkCaptureManager.writeHistoryResponseToBaos(baos);
+        } finally {
+            NetworkCaptureManager.setHookedOkHttpCountForTest(0);
+        }
         String serialized = toUtf8(baos);
         assertTrue(serialized.contains("\"msg\":\"NetworkHistory\""), "production history envelope");
+        assertTrue(serialized.contains("\"hooked_okhttp_count\":2"), "production hooked_okhttp_count");
         assertTrue(serialized.contains("\"request_headers_stage\":\"Wire\""), "production Wire stage");
         assertTrue(serialized.contains("\"request_headers_stage\":\"Application\""), "production Application stage");
 
@@ -2229,6 +2235,75 @@ public final class AgentPureSelfTest {
         }
     }
 
+    private static void testWp08OverlayBudgetConstraintIdsAndNetworkDebounce() {
+        // 1. WindowCollector floating-window guaranteed budget + rollover + truncated flag
+        assertEq(0, WindowCollector.computePerOverlayReserve(1, 1500, 250), "single window needs no overlay reserve");
+        assertEq(250, WindowCollector.computePerOverlayReserve(2, 1500, 250), "2 windows reserve 250 for overlay");
+        assertEq(150, WindowCollector.computePerOverlayReserve(10, 1500, 250), "many windows clamp reserve to total/N");
+
+        // Large bottom Activity (3000 nodes) + Dialog (120 nodes): Activity capped at 1250, Dialog gets full 120, truncated=1
+        int[] starved = WindowCollector.allocateWindowBudgets(new int[]{3000, 120}, 1500, 250);
+        assertEq(1250, starved[0], "bottom Activity capped leaving 250 reserve");
+        assertEq(120, starved[1], "top Dialog preserves all 120 nodes");
+        assertEq(1, starved[2], "truncated=1 when bottom Activity exceeded cap");
+
+        // Unused Activity budget rolls forward to large Dialog (400 + 800 <= 1500, truncated=0)
+        int[] rollover = WindowCollector.allocateWindowBudgets(new int[]{400, 800}, 1500, 250);
+        assertEq(400, rollover[0], "Activity uses 400");
+        assertEq(800, rollover[1], "Dialog receives unused rollover budget");
+        assertEq(0, rollover[2], "no truncation when combined <= 1500");
+
+        // 3 windows: Activity(2000) + Dialog(200) + PopupWindow(180)
+        int[] threeWin = WindowCollector.allocateWindowBudgets(new int[]{2000, 200, 180}, 1500, 250);
+        assertEq(1000, threeWin[0], "Activity leaves 2x250 reserve for 2 overlays");
+        assertEq(200, threeWin[1], "Dialog keeps full 200");
+        assertEq(180, threeWin[2], "PopupWindow keeps full 180");
+        assertEq(1, threeWin[3], "truncated=1 because Activity truncated");
+
+        // Single window under vs over budget
+        int[] singleOk = WindowCollector.allocateWindowBudgets(new int[]{900}, 1500, 250);
+        assertEq(900, singleOk[0], "single window under cap");
+        assertEq(0, singleOk[1], "single window under cap not truncated");
+        int[] singleOver = WindowCollector.allocateWindowBudgets(new int[]{1600}, 1500, 250);
+        assertEq(1500, singleOver[0], "single window capped at 1500");
+        assertEq(1, singleOver[1], "single window over cap sets truncated=1");
+
+        // 2. ViewInspector.extractConstraintSummary resolves @id/ via RES_ENTRY_CACHE with hex fallback
+        int cachedId = 0x7f0a0012;
+        ViewInspector.cacheResourceEntryNameForTest(cachedId, "toolbar_title");
+        try {
+            String summary = ViewInspector.extractConstraintSummaryFromObject(new FakeConstraintLp());
+            assertEq("startToStart=parent, topToBottom=@id/toolbar_title", summary,
+                    "constraint summary resolves cached @id/ name");
+        } finally {
+            ViewInspector.cacheResourceEntryNameForTest(cachedId, null);
+        }
+        String fallbackHex = ViewInspector.extractConstraintSummaryFromObject(new FakeConstraintLp());
+        assertEq("startToStart=parent, topToBottom=0x7f0a0012", fallbackHex,
+                "uncached constraint ID safely falls back to hex");
+
+        // 3. NetworkCaptureManager debounced rescan & hooked_okhttp_count serialization
+        NetworkCaptureManager.resetRescanTimestampForTest(0L);
+        assertTrue(NetworkCaptureManager.tryAcquireRescanSlot(10_000L), "initial rescan slot acquired");
+        assertFalse(NetworkCaptureManager.tryAcquireRescanSlot(10_000L + NetworkCaptureManager.RESCAN_MIN_INTERVAL_MS - 1L),
+                "rapid rescan suppressed within 5s debounce window");
+        assertTrue(NetworkCaptureManager.tryAcquireRescanSlot(10_000L + NetworkCaptureManager.RESCAN_MIN_INTERVAL_MS),
+                "rescan allowed once 5s debounce interval elapses");
+        NetworkCaptureManager.resetRescanTimestampForTest(0L);
+
+        NetworkCaptureManager.clearHistory();
+        NetworkCaptureManager.setHookedOkHttpCountForTest(4);
+        try {
+            assertEq(4, NetworkCaptureManager.getHookedOkHttpCount(), "getHookedOkHttpCount returns 4");
+            WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(256);
+            NetworkCaptureManager.writeHistoryResponseToBaos(baos);
+            String json = toUtf8(baos);
+            assertTrue(json.contains("\"hooked_okhttp_count\":4"), "history JSON embeds hooked_okhttp_count");
+        } finally {
+            NetworkCaptureManager.setHookedOkHttpCountForTest(0);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testFastJsonWriterDeepNestingAndExposedBaos();
@@ -2236,6 +2311,7 @@ public final class AgentPureSelfTest {
         testNetworkCapturePureHelpers();
         testNetworkHostSafetyAndExactAccounting();
         testNetworkCaptureManagerEvictionAndSuppression();
+        testWp08OverlayBudgetConstraintIdsAndNetworkDebounce();
         testUrlConnectionHookDefaultPortAndLoopback();
         testComposeInspectorHelpers();
         testComposeBindingsDirectVectorAndNoModifierToString();

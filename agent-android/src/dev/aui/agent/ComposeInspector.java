@@ -10,8 +10,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -28,6 +30,7 @@ public final class ComposeInspector {
     private static final ConcurrentHashMap<ClassLoader, Object> POSITION_METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, ComposeBindings> LAYOUT_NODE_BINDINGS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, MutableVectorBindings> MV_BINDINGS = new ConcurrentHashMap<>();
+    private static final Map<Object, String> LAST_COMPOSE_SOURCES = Collections.synchronizedMap(new WeakHashMap<>());
 
     /** Per-LayoutNode-class pre-resolved reflection handles eliminating per-node string key lookups. */
     static final class ComposeBindings {
@@ -180,7 +183,8 @@ public final class ComposeInspector {
         int[] bounds = extractBounds(layoutNode, b, 0, 0);
         SemanticsInfo sem = extractSemanticsInfo(layoutNode, b);
         ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, b, true);
-        return collectComposeProperties(layoutNode, bounds, sem, modHints.sourceHint, modHints.summary);
+        String sourceHint = modHints.sourceHint != null ? modHints.sourceHint : LAST_COMPOSE_SOURCES.get(layoutNode);
+        return collectComposeProperties(layoutNode, bounds, sem, sourceHint, modHints.summary);
     }
 
     public static void writeComposeChildren(
@@ -192,6 +196,7 @@ public final class ComposeInspector {
             java.util.Set<View> embeddedInteropViews,
             int viewDepth,
             int[] budget,
+            boolean[] truncated,
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
@@ -207,8 +212,8 @@ public final class ComposeInspector {
             Map<Object, ComposeNodeNamer.ComposableOrigin> origins = ComposeNodeNamer.extractComposableOrigins(composeView);
             writeLayoutNode(
                     w, rootLayoutNode, b, origins, hostLeft, hostTop, 0, fragmentMap, embeddedInteropViews,
-                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    screenArea, fastPathStats);
+                    viewDepth, budget, truncated, includeProperties, propertyNodeId, scratchLoc, verifyLoc,
+                    scratchRect, screenArea, fastPathStats);
         } catch (Throwable ignored) {}
     }
 
@@ -224,6 +229,7 @@ public final class ComposeInspector {
             java.util.Set<View> embeddedInteropViews,
             int viewDepth,
             int[] budget,
+            boolean[] truncated,
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
@@ -232,7 +238,11 @@ public final class ComposeInspector {
             long screenArea,
             int[] fastPathStats
     ) throws IOException, JSONException {
-        if (layoutNode == null || depth > 48 || budget[0] <= 0) return;
+        if (layoutNode == null) return;
+        if (depth > 48 || budget[0] <= 0) {
+            if (truncated != null) truncated[0] = true;
+            return;
+        }
         budget[0]--;
         if (b == null) {
             b = bindingsFor(layoutNode.getClass());
@@ -246,6 +256,9 @@ public final class ComposeInspector {
         boolean needProps = includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId);
         ComposeNodeNamer.ModifierHints modHints = ComposeNodeNamer.inspectModifiers(layoutNode, b, needProps);
         String sourceHint = (origin != null && origin.source != null) ? origin.source : modHints.sourceHint;
+        if (sourceHint != null) {
+            LAST_COMPOSE_SOURCES.put(layoutNode, sourceHint);
+        }
         String mpName = ComposeNodeNamer.inferMeasurePolicyName(layoutNode, b);
         String simpleName = ComposeNodeNamer.formatSimpleName(
                 origin != null ? origin.name : null,
@@ -294,25 +307,33 @@ public final class ComposeInspector {
         }
 
         w.key(K_CHILDREN).beginArray();
-        if (interopHolder instanceof View && viewDepth < 64 && budget[0] > 0) {
-            View holderView = (View) interopHolder;
-            if (embeddedInteropViews != null) {
-                embeddedInteropViews.add(holderView);
+        if (interopHolder instanceof View) {
+            if (viewDepth < 64 && budget[0] > 0) {
+                View holderView = (View) interopHolder;
+                if (embeddedInteropViews != null) {
+                    embeddedInteropViews.add(holderView);
+                }
+                WindowCollector.writeViewNode(
+                        w, holderView, fragmentMap, viewDepth + 1, budget, truncated,
+                        includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                        0, 0, 0, 0, true, true, 0, 0, 0, 0, screenArea, fastPathStats);
+            } else if (truncated != null) {
+                truncated[0] = true;
             }
-            WindowCollector.writeViewNode(
-                    w, holderView, fragmentMap, viewDepth + 1, budget,
-                    includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    0, 0, 0, 0, true, true, 0, 0, 0, 0, screenArea, fastPathStats);
         }
         ChildSeq children = extractChildren(layoutNode, b);
-        for (int i = 0; i < children.size && budget[0] > 0; i++) {
+        for (int i = 0; i < children.size; i++) {
             Object child = children.get(i);
             if (child == null) continue;
+            if (budget[0] <= 0) {
+                if (truncated != null) truncated[0] = true;
+                break;
+            }
             ComposeBindings childB = (child.getClass() == layoutNode.getClass()) ? b : bindingsFor(child.getClass());
             writeLayoutNode(
                     w, child, childB, origins, hostLeft, hostTop, depth + 1, fragmentMap, embeddedInteropViews,
-                    viewDepth, budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    screenArea, fastPathStats);
+                    viewDepth, budget, truncated, includeProperties, propertyNodeId, scratchLoc, verifyLoc,
+                    scratchRect, screenArea, fastPathStats);
         }
         w.endArray();
         w.endObject();

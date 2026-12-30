@@ -63,17 +63,35 @@ impl SourceIndex {
     ) -> Option<SourceLocation> {
         let module_hint = owner_fqcn.and_then(|fqcn| self.module_prefix_for_fqcn(fqcn));
 
-        // 1. Compose nodes skip XML layout scanning and look up compose source / testTag / owner
+        // 1. Compose nodes resolve direct compose_source / testTag, then backtrack ancestors
+        // (nearest Compose parent or enclosing ComposeView XML), finally falling back to owner page.
         if node.kind == NodeKind::ComposeNode {
-            if let Some(src) = node.compose_source.as_deref()
-                && let Some(loc) = self.resolve_compose_source(src, module_hint.as_deref())
+            if let Some(loc) =
+                self.resolve_compose_node_direct(node, module_hint.as_deref(), owner_fqcn)
             {
                 return Some(loc);
             }
-            if let Some(tag) = node.res_id_name.as_deref()
-                && let Some(loc) = self.resolve_compose_test_tag(tag, owner_fqcn)
-            {
-                return Some(loc);
+            for anc in ancestors {
+                if anc.kind == NodeKind::ComposeNode {
+                    if let Some(mut loc) =
+                        self.resolve_compose_node_direct(anc, module_hint.as_deref(), owner_fqcn)
+                    {
+                        loc.reason = format!("祖先 {}", loc.reason);
+                        return Some(loc);
+                    }
+                } else if let Some(mut loc) =
+                    self.resolve_view_node_direct(anc, module_hint.as_deref(), None)
+                {
+                    loc.reason = format!(
+                        "外层 View {} ({})",
+                        anc.res_id_name
+                            .as_deref()
+                            .map(|id| format!("@id/{id}"))
+                            .unwrap_or_else(|| anc.simple_name.clone()),
+                        loc.reason
+                    );
+                    return Some(loc);
+                }
             }
             if let Some(owner) = owner_fqcn
                 && !is_framework_class(&normalize_fqcn(owner))
@@ -325,19 +343,40 @@ impl SourceIndex {
         })
     }
 
+    fn resolve_compose_node_direct(
+        &self,
+        node: &UiNode,
+        module_hint: Option<&Path>,
+        owner_fqcn: Option<&str>,
+    ) -> Option<SourceLocation> {
+        if let Some(src) = node.compose_source.as_deref()
+            && let Some(loc) = self.resolve_compose_source(src, module_hint)
+        {
+            return Some(loc);
+        }
+        if let Some(tag) = node.res_id_name.as_deref()
+            && let Some(loc) = self.resolve_compose_test_tag(tag, owner_fqcn, module_hint)
+        {
+            return Some(loc);
+        }
+        None
+    }
+
     fn resolve_compose_test_tag(
         &self,
         tag: &str,
         owner_fqcn: Option<&str>,
+        module_hint: Option<&Path>,
     ) -> Option<SourceLocation> {
         let needle = format!("testTag(\"{tag}\")");
+        let named_needle = format!("testTag(tag = \"{tag}\")");
         if let Some(owner) = owner_fqcn
             && let Some(loc) = self.resolve_class_fqcn(owner, "Page")
             && let Ok(content) = fs::read_to_string(&loc.path)
             && let Some((idx, _)) = content
                 .lines()
                 .enumerate()
-                .find(|(_, l)| l.contains(&needle))
+                .find(|(_, l)| l.contains(&needle) || l.contains(&named_needle))
         {
             return Some(SourceLocation {
                 path: loc.path,
@@ -345,7 +384,29 @@ impl SourceIndex {
                 reason: format!("Compose testTag(\"{tag}\")"),
             });
         }
-        None
+
+        let hits = self.kt_test_tag_index().get(tag)?;
+        let mut best: Option<(i32, &PathBuf, usize)> = None;
+        for &(file_idx, line) in hits {
+            let path = &self.code_files[file_idx];
+            let mut score = 0;
+            if is_main_source_set(path) {
+                score += 4;
+            }
+            if let Some(mod_dir) = module_hint
+                && path.starts_with(mod_dir)
+            {
+                score += 10;
+            }
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, path, line));
+            }
+        }
+        best.map(|(_, path, line)| SourceLocation {
+            path: path.clone(),
+            line,
+            reason: format!("Compose testTag(\"{tag}\")"),
+        })
     }
 
     fn resolve_xml_layout(

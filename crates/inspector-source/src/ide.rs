@@ -17,48 +17,84 @@ pub fn detect_default_ide() -> Option<PathBuf> {
     detect_installed_ides().into_iter().next()
 }
 
-pub fn detect_installed_ides() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
-        for candidate in [
-            "/Applications/Android Studio.app",
-            "/Applications/Visual Studio Code.app",
-            "/Applications/Cursor.app",
-            "/Applications/Zed.app",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.exists() {
-                found.push(p);
+const MACOS_IDE_PREFIXES: &[&str] = &[
+    "Android Studio",
+    "IntelliJ IDEA",
+    "Visual Studio Code",
+    "Cursor",
+    "Windsurf",
+    "Trae",
+    "Antigravity",
+    "Zed",
+];
+
+pub(crate) fn discover_macos_ides_in_dirs(app_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut matches: Vec<(usize, PathBuf)> = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for dir in app_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut dir_paths: Vec<PathBuf> =
+            entries.filter_map(Result::ok).map(|e| e.path()).collect();
+        dir_paths.sort();
+        for p in dir_paths {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".app") {
+                continue;
             }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let user_apps = PathBuf::from(home).join("Applications");
-            for dir in [user_apps.clone(), user_apps.join("JetBrains Toolbox")] {
-                if let Ok(entries) = fs::read_dir(dir) {
-                    for entry in entries.filter_map(Result::ok) {
-                        let p = entry.path();
-                        if let Some(name) = p.file_name().and_then(|s| s.to_str())
-                            && (name.starts_with("Android Studio")
-                                || name.starts_with("IntelliJ IDEA")
-                                || name.starts_with("Cursor")
-                                || name.starts_with("Visual Studio Code"))
-                            && name.ends_with(".app")
-                            && !found.contains(&p)
-                        {
-                            found.push(p);
-                        }
-                    }
-                }
+            if let Some(priority) = MACOS_IDE_PREFIXES
+                .iter()
+                .position(|prefix| name.starts_with(prefix))
+                && !seen.contains(&p)
+            {
+                seen.push(p.clone());
+                matches.push((priority, p));
             }
         }
     }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().map(|(_, p)| p).collect()
+}
+
+pub fn detect_installed_ides() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut app_dirs = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            let user_apps = PathBuf::from(home).join("Applications");
+            app_dirs.push(user_apps.clone());
+            app_dirs.push(user_apps.join("JetBrains Toolbox"));
+        }
+        discover_macos_ides_in_dirs(&app_dirs)
+    }
     #[cfg(not(target_os = "macos"))]
     {
+        let mut found = Vec::new();
         let names: &[&str] = if cfg!(windows) {
-            &["studio64.exe", "idea64.exe", "code.cmd", "cursor.cmd"]
+            &[
+                "studio64.exe",
+                "idea64.exe",
+                "code.cmd",
+                "cursor.cmd",
+                "windsurf.cmd",
+                "trae.cmd",
+                "antigravity.cmd",
+            ]
         } else {
-            &["studio", "android-studio", "idea", "code", "cursor", "zed"]
+            &[
+                "studio",
+                "android-studio",
+                "idea",
+                "code",
+                "cursor",
+                "windsurf",
+                "trae",
+                "antigravity",
+                "zed",
+            ]
         };
         if let Some(path_env) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_env) {
@@ -70,8 +106,8 @@ pub fn detect_installed_ides() -> Vec<PathBuf> {
                 }
             }
         }
+        found
     }
-    found
 }
 
 /// Constructs the pure OS process invocation for opening `loc` in `ide_path` without spawning.
@@ -448,6 +484,52 @@ mod tests {
         let nv_spec = build_ide_launch_spec(&custom_cli, &loc).unwrap();
         assert_eq!(nv_spec.args, vec![OsString::from(&expected_file_with_line)]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_intellij_windsurf_trae_and_antigravity_in_priority_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "aui_ide_discover_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sys_apps = dir.join("Applications");
+        let toolbox = dir.join("Toolbox");
+        fs::create_dir_all(&sys_apps).unwrap();
+        fs::create_dir_all(&toolbox).unwrap();
+
+        for name in [
+            "Notes.app",
+            "Trae.app",
+            "Antigravity.app",
+            "Windsurf.app",
+            "IntelliJ IDEA CE.app",
+            "Android Studio.app",
+        ] {
+            fs::create_dir_all(sys_apps.join(name)).unwrap();
+        }
+        fs::create_dir_all(toolbox.join("IntelliJ IDEA Ultimate.app")).unwrap();
+
+        let found = discover_macos_ides_in_dirs(&[sys_apps.clone(), toolbox.clone()]);
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "Android Studio.app",
+                "IntelliJ IDEA CE.app",
+                "IntelliJ IDEA Ultimate.app",
+                "Windsurf.app",
+                "Trae.app",
+                "Antigravity.app",
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

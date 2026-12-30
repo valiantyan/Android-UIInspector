@@ -1,5 +1,7 @@
 use crate::state::InspectorApp;
-use crate::state::properties::{format_diff_as_compose, format_diff_as_xml};
+use crate::state::properties::{
+    format_diff_as_compose, format_diff_as_xml, format_editor_value, is_pixel_dimension_key,
+};
 use crate::views::action_btn;
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType};
@@ -28,8 +30,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .map(|(i, rec)| {
             let nid = rec.node_id;
             let key_owned = rec.key.clone();
-            let orig_s = rec.original_raw.display_text();
-            let cur_s = rec.current_raw.display_text();
+            let fmt_diff_val = |v: &inspector_protocol::PropertyValue| {
+                if is_pixel_dimension_key(&rec.key) {
+                    let unit = if app.use_dp_unit { "dp" } else { "px" };
+                    format!(
+                        "{}{unit}",
+                        format_editor_value(&rec.key, v, density, app.use_dp_unit)
+                    )
+                } else {
+                    v.display_text()
+                }
+            };
+            let orig_s = fmt_diff_val(&rec.original_raw);
+            let cur_s = fmt_diff_val(&rec.current_raw);
             div()
                 .id(SharedString::from(format!("diff-row-{i}")))
                 .px_2p5()

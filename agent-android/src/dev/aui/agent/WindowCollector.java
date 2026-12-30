@@ -31,7 +31,8 @@ import java.util.Map;
 
 public final class WindowCollector {
     private static final String TAG = "AuiAgent";
-    private static final int MAX_TOTAL_NODES = 1500;
+    static final int MAX_TOTAL_NODES = 1500;
+    static final int MIN_OVERLAY_WINDOW_BUDGET = 250;
     private static volatile int lastTotalViewNodes = 0;
     private static volatile int lastFastPathHits = 0;
     private static volatile int lastFastPathVerifyMismatches = 0;
@@ -42,6 +43,7 @@ public final class WindowCollector {
     private static final byte[] K_SH = FastJsonWriter.keyBytes("screen_height");
     private static final byte[] K_DENSITY = FastJsonWriter.keyBytes("density");
     private static final byte[] K_RO = FastJsonWriter.keyBytes("read_only_mode");
+    private static final byte[] K_TRUNCATED = FastJsonWriter.keyBytes("truncated");
     private static final byte[] K_DIRTY = FastJsonWriter.keyBytes("dirty_node_ids");
     private static final byte[] K_WINDOWS = FastJsonWriter.keyBytes("windows");
     private static final byte[] K_WIN_ID = FastJsonWriter.keyBytes("window_id");
@@ -198,6 +200,33 @@ public final class WindowCollector {
         int visR = Math.min(locX + width, clipR);
         int visB = Math.min(locY + height, clipB);
         return visR > visL && visB > visT;
+    }
+
+    /** Reserves guaranteed node budget for each non-bottom floating window (Dialog/PopupWindow). */
+    static int computePerOverlayReserve(int windowCount, int totalBudget, int minOverlayBudget) {
+        if (windowCount <= 1 || totalBudget <= 0) return 0;
+        return Math.min(minOverlayBudget, Math.max(1, totalBudget / windowCount));
+    }
+
+    /** Simulates bottom-to-top budget rollover; returns {@code [alloc_0..alloc_{n-1}, truncated(0|1)]}. */
+    static int[] allocateWindowBudgets(int[] windowNodeCounts, int totalBudget, int minOverlayBudget) {
+        int n = windowNodeCounts.length;
+        int[] out = new int[n + 1];
+        int remaining = Math.max(0, totalBudget);
+        int perOverlay = computePerOverlayReserve(n, remaining, minOverlayBudget);
+        boolean anyTruncated = false;
+        for (int i = 0; i < n; i++) {
+            int overlaysAbove = (n - 1) - i;
+            int cap = Math.max(0, remaining - overlaysAbove * perOverlay);
+            if (cap == 0 && remaining > 0) cap = 1;
+            int actual = Math.max(0, windowNodeCounts[i]);
+            int used = Math.min(actual, cap);
+            if (actual > cap) anyTruncated = true;
+            out[i] = used;
+            remaining -= used;
+        }
+        out[n] = anyTruncated ? 1 : 0;
+        return out;
     }
 
     private WindowCollector() {}
@@ -434,7 +463,11 @@ public final class WindowCollector {
         int[] scratchLoc = new int[2];
         int[] verifyLoc = firstFastPathVerified ? null : new int[2];
         Rect scratchRect = new Rect();
-        int[] budget = new int[]{MAX_TOTAL_NODES};
+        int winCount = ctx.roots.size();
+        int remainingBudget = MAX_TOTAL_NODES;
+        int perOverlay = computePerOverlayReserve(winCount, remainingBudget, MIN_OVERLAY_WINDOW_BUDGET);
+        boolean[] truncated = new boolean[]{false};
+        int[] winBudget = new int[1];
         // [0]=totalViewNodes, [1]=fastPathHits, [2]=verifyMismatches
         int[] fastPathStats = new int[3];
         long screenArea = (long) ctx.realSize[0] * (long) ctx.realSize[1];
@@ -450,14 +483,24 @@ public final class WindowCollector {
         w.key(K_DIRTY).writeJsonArray(PropertyMutator.getAliveDirtyNodeIds());
 
         w.key(K_WINDOWS).beginArray();
-        for (View root : ctx.roots) {
-            if (budget[0] <= 0) break;
+        for (int i = 0; i < winCount; i++) {
+            int overlaysAbove = (winCount - 1) - i;
+            int cap = Math.max(0, remainingBudget - overlaysAbove * perOverlay);
+            if (cap == 0 && remainingBudget > 0) cap = 1;
+            if (cap <= 0) {
+                truncated[0] = true;
+                break;
+            }
+            winBudget[0] = cap;
             writeWindowNode(
-                    w, root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap,
-                    budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    screenArea, fastPathStats);
+                    w, ctx.roots.get(i), ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap,
+                    winBudget, truncated, includeProperties, propertyNodeId, scratchLoc, verifyLoc,
+                    scratchRect, screenArea, fastPathStats);
+            int used = cap - Math.max(0, winBudget[0]);
+            remainingBudget = Math.max(0, remainingBudget - used);
         }
         w.endArray();
+        w.key(K_TRUNCATED).value(truncated[0]);
         w.endObject();
 
         lastTotalViewNodes = fastPathStats[0];
@@ -480,6 +523,7 @@ public final class WindowCollector {
             Map<View, String> dialogDecorToClass,
             Map<View, String> fragmentMap,
             int[] budget,
+            boolean[] truncated,
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
@@ -513,7 +557,7 @@ public final class WindowCollector {
         w.endObject();
         w.key(K_ROOT);
         writeViewNode(
-                w, root, fragmentMap, 0, budget, includeProperties, propertyNodeId,
+                w, root, fragmentMap, 0, budget, truncated, includeProperties, propertyNodeId,
                 scratchLoc, verifyLoc, scratchRect, left, top, 0, 0, false, true,
                 clipL, clipT, clipR, clipB, screenArea, fastPathStats);
         w.endObject();
@@ -536,6 +580,7 @@ public final class WindowCollector {
             Map<View, String> fragmentMap,
             int depth,
             int[] budget,
+            boolean[] truncated,
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
@@ -676,12 +721,16 @@ public final class WindowCollector {
         }
 
         w.key(K_CHILDREN).beginArray();
-        if (depth < 64 && budget[0] > 0) {
+        if (depth >= 64 || budget[0] <= 0) {
+            if (truncated != null && (childCount > 0 || meta.isComposeHost)) {
+                truncated[0] = true;
+            }
+        } else {
             java.util.Set<View> embeddedInterop = null;
             if (meta.isComposeHost) {
                 embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
                 ComposeInspector.writeComposeChildren(
-                        w, view, locX, locY, fragmentMap, embeddedInterop, depth, budget,
+                        w, view, locX, locY, fragmentMap, embeddedInterop, depth, budget, truncated,
                         includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect, screenArea, fastPathStats);
             }
             if (childCount > 0) {
@@ -730,18 +779,26 @@ public final class WindowCollector {
                         if (child != null) sorted[n++] = child;
                     }
                     Arrays.sort(sorted, 0, n, Comparator.comparingDouble(View::getZ));
-                    for (int i = 0; i < n && budget[0] > 0; i++) {
+                    for (int i = 0; i < n; i++) {
                         if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
-                        writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget,
+                        if (budget[0] <= 0) {
+                            if (truncated != null) truncated[0] = true;
+                            break;
+                        }
+                        writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget, truncated,
                                 includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
                                 locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
                                 childClipL, childClipT, childClipR, childClipB, screenArea, fastPathStats);
                     }
                 } else {
-                    for (int i = 0; i < childCount && budget[0] > 0; i++) {
+                    for (int i = 0; i < childCount; i++) {
                         View child = vg.getChildAt(i);
                         if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
-                            writeViewNode(w, child, fragmentMap, depth + 1, budget,
+                            if (budget[0] <= 0) {
+                                if (truncated != null) truncated[0] = true;
+                                break;
+                            }
+                            writeViewNode(w, child, fragmentMap, depth + 1, budget, truncated,
                                     includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
                                     locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
                                     childClipL, childClipT, childClipR, childClipB, screenArea, fastPathStats);

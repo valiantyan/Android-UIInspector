@@ -8,20 +8,40 @@ use gpui::{
 };
 use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::{AdbLogEntry, LogLevel};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 const LOG_ROW_HEIGHT: f32 = 20.0;
+
+fn matches_log_filter(entry: &AdbLogEntry, filter: LogFilter) -> bool {
+    match filter {
+        LogFilter::All => true,
+        LogFilter::Error => entry.level == LogLevel::Error,
+        LogFilter::Agent => entry.source != "logcat" || entry.message.contains("AuiAgent"),
+    }
+}
+
+pub(crate) fn format_filtered_logs(logs: &VecDeque<Arc<AdbLogEntry>>, filter: LogFilter) -> String {
+    logs.iter()
+        .filter(|e| matches_log_filter(e, filter))
+        .map(|e| {
+            let tag = match e.level {
+                LogLevel::Error => "ERR",
+                LogLevel::Warn => "WRN",
+                LogLevel::Info => "INF",
+            };
+            format!("[{tag}][{}] {}", e.source, e.message)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
     let filtered: Vec<Arc<AdbLogEntry>> = app
         .adb_logs
         .iter()
-        .filter(|e| match app.log_filter {
-            LogFilter::All => true,
-            LogFilter::Error => e.level == LogLevel::Error,
-            LogFilter::Agent => e.source != "logcat" || e.message.contains("AuiAgent"),
-        })
+        .filter(|e| matches_log_filter(e, app.log_filter))
         .cloned()
         .collect();
     let total = filtered.len();
@@ -128,6 +148,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
     };
 
     let has_logs = !app.adb_logs.is_empty();
+    let has_filtered_logs = total > 0;
 
     div()
         .h(px(192.0))
@@ -200,25 +221,18 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             "btn-copy-all-logs",
                             "复制全部",
                             GlassBtnKind::Secondary,
-                            has_logs,
+                            has_filtered_logs,
                             cx.listener(move |this, _, _, cx| {
-                                if this.adb_logs.is_empty() {
+                                let all = format_filtered_logs(&this.adb_logs, this.log_filter);
+                                if all.is_empty() {
                                     return;
                                 }
-                                let all = this
-                                    .adb_logs
-                                    .iter()
-                                    .map(|e| {
-                                        let tag = match e.level {
-                                            LogLevel::Error => "ERR",
-                                            LogLevel::Warn => "WRN",
-                                            LogLevel::Info => "INF",
-                                        };
-                                        format!("[{tag}][{}] {}", e.source, e.message)
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                this.copy_to_clipboard(&all, "全部日志", cx);
+                                let label = match this.log_filter {
+                                    LogFilter::All => "全部日志",
+                                    LogFilter::Error => "错误日志",
+                                    LogFilter::Agent => "探针/ADB 日志",
+                                };
+                                this.copy_to_clipboard(&all, label, cx);
                             }),
                         ))
                         .child(action_btn(
@@ -257,4 +271,40 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                 .child(log_list)
                 .vertical_scrollbar(&app.log_uniform_scroll),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_log(level: LogLevel, source: &str, msg: &str) -> Arc<AdbLogEntry> {
+        Arc::new(AdbLogEntry {
+            level,
+            source: source.into(),
+            pid: Some(100),
+            message: msg.into(),
+            stack_fqcn: None,
+        })
+    }
+
+    #[test]
+    fn copy_all_logs_respects_active_log_filter() {
+        let mut logs = VecDeque::new();
+        logs.push_back(mk_log(LogLevel::Info, "logcat", "regular info line"));
+        logs.push_back(mk_log(LogLevel::Error, "logcat", "FATAL crash line"));
+        logs.push_back(mk_log(LogLevel::Info, "logcat", "AuiAgent attached"));
+        logs.push_back(mk_log(LogLevel::Warn, "ADB", "adb reconnect hint"));
+
+        let all = format_filtered_logs(&logs, LogFilter::All);
+        assert_eq!(all.lines().count(), 4);
+
+        let err_only = format_filtered_logs(&logs, LogFilter::Error);
+        assert_eq!(err_only, "[ERR][logcat] FATAL crash line");
+
+        let agent_only = format_filtered_logs(&logs, LogFilter::Agent);
+        assert_eq!(
+            agent_only,
+            "[INF][logcat] AuiAgent attached\n[WRN][ADB] adb reconnect hint"
+        );
+    }
 }

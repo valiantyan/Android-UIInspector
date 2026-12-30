@@ -401,6 +401,20 @@ pub fn render(
                                         .w_full(),
                                     ),
                                 )
+                                .child(action_btn(
+                                    p,
+                                    "setup-restart-adb",
+                                    if app.adb_restarting {
+                                        "正在重启 ADB..."
+                                    } else {
+                                        "重启 ADB 服务"
+                                    },
+                                    GlassBtnKind::Secondary,
+                                    !app.adb_restarting && !is_checking,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.restart_adb_service(window, cx);
+                                    }),
+                                ))
                                 .children(is_ready.then(|| {
                                     action_btn(
                                         p,

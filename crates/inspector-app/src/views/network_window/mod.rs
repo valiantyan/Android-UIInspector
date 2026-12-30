@@ -22,10 +22,10 @@ use crate::views::theme::{
     theme_toggle_pill,
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, list,
-    px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, div, list, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -43,6 +43,7 @@ const LIST_OVERDRAW_PX: f32 = 240.0;
 struct ObservedAppState {
     network_version: u64,
     network_capturing: bool,
+    hooked_okhttp_count: u32,
     is_connected: bool,
     is_read_only: bool,
     network_session_epoch: u64,
@@ -56,6 +57,7 @@ impl ObservedAppState {
         Self {
             network_version: app.network_version,
             network_capturing: app.network_capturing,
+            hooked_okhttp_count: app.network_hooked_okhttp_count,
             is_connected: app.session.is_some(),
             is_read_only: matches!(
                 app.connection_mode(),
@@ -76,6 +78,7 @@ struct AppSnapshot {
     is_read_only: bool,
     is_connected: bool,
     capturing: bool,
+    hooked_okhttp_count: u32,
     total_records: usize,
     total_body_bytes: usize,
     target_label: String,
@@ -87,17 +90,27 @@ pub struct NetworkWindowView {
     _app_obs: Subscription,
     _net_sig_obs: Subscription,
     observed_app: ObservedAppState,
+    focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     _search_sub: Subscription,
+    last_match_count: usize,
     store: NetworkWindowStore,
     list_state: ListState,
     resp_scroll_handles: HashMap<u64, UniformListScrollHandle>,
     curl_scroll_handles: HashMap<u64, UniformListScrollHandle>,
 }
 
+impl Focusable for NetworkWindowView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_observed = ObservedAppState::from_app(app.read(cx));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let net_sig = app.read(cx).network_signal.clone();
         let net_sig_obs = cx.observe(&net_sig, |this, _, cx| {
             let next = ObservedAppState::from_app(this.app.read(cx));
@@ -123,10 +136,8 @@ impl NetworkWindowView {
                 this.store.pending_scroll_to_match = !this.store.search_text.trim().is_empty();
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } if !this.store.search_text.trim().is_empty() => {
-                this.store.active_match_cursor = this.store.active_match_cursor.saturating_add(1);
-                this.store.pending_scroll_to_match = true;
-                cx.notify();
+            InputEvent::PressEnter { shift, .. } if !this.store.search_text.trim().is_empty() => {
+                this.step_match(!shift, cx);
             }
             _ => {}
         });
@@ -136,12 +147,79 @@ impl NetworkWindowView {
             _app_obs: app_obs,
             _net_sig_obs: net_sig_obs,
             observed_app: initial_observed,
+            focus_handle,
             search_input,
             _search_sub: search_sub,
+            last_match_count: 0,
             store: NetworkWindowStore::default(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             resp_scroll_handles: HashMap::new(),
             curl_scroll_handles: HashMap::new(),
+        }
+    }
+
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.last_match_count > 0 {
+            let step = if forward {
+                1
+            } else {
+                self.last_match_count - 1
+            };
+            self.store.active_match_cursor =
+                (self.store.active_match_cursor + step) % self.last_match_count;
+            self.store.pending_scroll_to_match = true;
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let primary = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+        if primary && key.eq_ignore_ascii_case("f") {
+            self.search_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("g") {
+            self.step_match(!ev.keystroke.modifiers.shift, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("w") {
+            self.app.update(cx, |app, cx| {
+                app.network_window = None;
+                cx.notify();
+            });
+            window.remove_window();
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" {
+            if self.store.show_export_menu {
+                self.store.show_export_menu = false;
+                cx.notify();
+            } else if !self.store.search_text.is_empty() {
+                self.store.search_text.clear();
+                self.store.active_match_cursor = 0;
+                self.store.pending_scroll_to_match = false;
+                self.search_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            } else if self.store.only_failed
+                || self.store.only_matches
+                || self.store.method_filter != MethodFilter::All
+            {
+                self.store.only_failed = false;
+                self.store.only_matches = false;
+                self.store.method_filter = MethodFilter::All;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.stop_propagation();
         }
     }
 
@@ -258,6 +336,7 @@ impl NetworkWindowView {
             is_read_only,
             is_connected: app_ref.session.is_some(),
             capturing: app_ref.network_capturing,
+            hooked_okhttp_count: app_ref.network_hooked_okhttp_count,
             total_records: app_ref.network_record_count(),
             total_body_bytes: app_ref.network_buffer.total_body_bytes(),
             target_label,
@@ -339,6 +418,7 @@ impl NetworkWindowView {
             )
         };
         let capturing = snap.capturing;
+        let app_for_rescan = self.app.clone();
         let app_for_pause = self.app.clone();
         let app_for_clear = self.app.clone();
         let app_for_theme = self.app.clone();
@@ -410,6 +490,21 @@ impl NetworkWindowView {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .child(action_btn(
+                        p,
+                        "btn-net-rescan",
+                        "重扫客户端",
+                        GlassBtnKind::Secondary,
+                        snap.is_connected && !snap.is_read_only,
+                        cx.listener(move |this, _, _, cx| {
+                            app_for_rescan.update(cx, |app, cx| app.rescan_network_clients(cx));
+                            this.show_toast(
+                                "已触发重扫目标进程 OkHttp 客户端",
+                                ToastTone::Info,
+                                cx,
+                            );
+                        }),
+                    ))
                     .child(action_btn(
                         p,
                         "btn-net-pause",
@@ -588,6 +683,14 @@ impl NetworkWindowView {
             )
             .children(search_controls)
             .child(
+                glass_chip(p, "btn-net-only-failed", "仅失败", self.store.only_failed).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.store.only_failed = !this.store.only_failed;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
                 glass_segment_track(p).children(MethodFilter::ALL.into_iter().map(|mf| {
                     let active = self.store.method_filter == mf;
                     let id = SharedString::from(format!("net-filter-{}", mf.label()));
@@ -654,19 +757,18 @@ impl NetworkWindowView {
 
     fn render_status_bar(
         &self,
-        p: GlassPalette,
+        snap: &AppSnapshot,
         shown_count: usize,
-        total_records: usize,
         hidden_new_count: usize,
-        total_body_bytes: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = snap.p;
         let status_label = self
             .store
             .toast
             .text()
             .unwrap_or(
-                "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「固定」冻结防跳动",
+                "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · ⌘F 搜索 / ⌘G 下一条 / Esc 清筛选",
             )
             .to_string();
         let status_color = if self.store.toast.text().is_some() {
@@ -679,15 +781,22 @@ impl NetworkWindowView {
             .last_export_path
             .clone()
             .map(|export_path| render_reveal_export_btn(p, export_path, cx));
+        let okhttp_suffix = if snap.is_connected && !snap.is_read_only {
+            format!(" · OkHttp {}", snap.hooked_okhttp_count)
+        } else {
+            String::new()
+        };
         let counter_str = if hidden_new_count > 0 {
             format!(
-                "{shown_count} / {total_records} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB",
-                format_byte_size(total_body_bytes as u64)
+                "{shown_count} / {} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB{okhttp_suffix}",
+                snap.total_records,
+                format_byte_size(snap.total_body_bytes as u64)
             )
         } else {
             format!(
-                "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
-                format_byte_size(total_body_bytes as u64)
+                "{shown_count} / {} 条 · 缓冲 {} / 32 MB{okhttp_suffix}",
+                snap.total_records,
+                format_byte_size(snap.total_body_bytes as u64)
             )
         };
         window_status_bar(
@@ -780,6 +889,7 @@ impl Render for NetworkWindowView {
         let p = snap.p;
         let shown_count = outcome.display_rows.len();
         let match_count = outcome.match_count;
+        self.last_match_count = match_count;
         let active_row_idx = outcome.active_row_idx;
         let pinned_request_id = self.store.pinned_request_id;
 
@@ -799,14 +909,7 @@ impl Render for NetworkWindowView {
         });
         let filter_bar = self.render_filter_bar(p, match_count, outcome.current_match_pos, cx);
         let pin_banner = self.render_pin_banner(p, outcome.hidden_new_count, cx);
-        let status_bar = self.render_status_bar(
-            p,
-            shown_count,
-            snap.total_records,
-            outcome.hidden_new_count,
-            snap.total_body_bytes,
-            cx,
-        );
+        let status_bar = self.render_status_bar(&snap, shown_count, outcome.hidden_new_count, cx);
 
         let list_content = if outcome.display_rows.is_empty() {
             render_empty_list(p, snap.total_records == 0)
@@ -858,6 +961,8 @@ impl Render for NetworkWindowView {
 
         div()
             .id("network-window-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
             .flex_col()

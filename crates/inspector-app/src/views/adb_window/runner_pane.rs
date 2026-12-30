@@ -593,18 +593,19 @@ impl AdbWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = snap.p;
-        let line_count = self.output.len();
-        if self.pending_scroll_bottom && self.bottom_tab == BottomTab::Output {
-            self.pending_scroll_bottom = false;
-            if line_count > 0 {
-                self.output_scroll
-                    .scroll_to_item(line_count - 1, ScrollStrategy::Bottom);
-            }
-        }
+        let view_entity = cx.entity();
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::Output => {
-                let (rows, widest_idx) = self.output.ensure_cache();
+                let (rows, widest_idx) = self.output.filtered_rows(&self.console_filter_text);
+                let line_count = rows.len();
+                if self.pending_scroll_bottom {
+                    self.pending_scroll_bottom = false;
+                    if line_count > 0 {
+                        self.output_scroll
+                            .scroll_to_item(line_count - 1, ScrollStrategy::Bottom);
+                    }
+                }
                 div()
                     .id("adb-console-output-wrap")
                     .role(Role::Region)
@@ -632,10 +633,21 @@ impl AdbWindowView {
                                         OutputStreamKind::Stderr => p.red_text,
                                         OutputStreamKind::System => p.text_tertiary,
                                     };
+                                    let line_copy = line.text.clone();
+                                    let view_row = view_entity.clone();
                                     div()
                                         .id(SharedString::from(format!("adb-out-row-{i}")))
                                         .h(px(CONSOLE_ROW_HEIGHT))
                                         .min_w_full()
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(p.row_hover_bg))
+                                        .on_click(move |_, _, cx| {
+                                            let txt = line_copy.clone();
+                                            view_row.update(cx, |this, cx| {
+                                                this.copy_text(txt, "输出行", cx);
+                                            });
+                                        })
                                         .flex()
                                         .items_center()
                                         .whitespace_nowrap()
@@ -828,8 +840,9 @@ impl AdbWindowView {
             .gap_1p5()
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_1p5()
@@ -838,6 +851,8 @@ impl AdbWindowView {
                     .border_color(p.divider)
                     .child(
                         div()
+                            .min_w(px(0.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -877,6 +892,8 @@ impl AdbWindowView {
                                     .role(Role::Status)
                                     .accessibility_id("adb-console-status")
                                     .aria_label(self.last_status_badge.clone())
+                                    .truncate()
+                                    .max_w(px(110.0))
                                     .text_xs()
                                     .text_color(p.text_secondary)
                                     .child(self.last_status_badge.clone()),
@@ -888,28 +905,49 @@ impl AdbWindowView {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .justify_end()
+                            .gap_1()
+                            .children((self.bottom_tab == BottomTab::Output).then(|| {
+                                div()
+                                    .id("adb-console-filter-wrap")
+                                    .accessibility_id("adb-console-filter-wrap")
+                                    .flex_1()
+                                    .min_w(px(56.0))
+                                    .max_w(px(160.0))
+                                    .child(
+                                        Input::new(&self.console_filter_input)
+                                            .small()
+                                            .cleanable(true),
+                                    )
+                            }))
                             .child(action_btn(
                                 p,
                                 "btn-adb-copy-output",
-                                "复制输出",
+                                "复制",
                                 GlassBtnKind::Secondary,
                                 !self.output.is_empty(),
                                 cx.listener(|this, _, _, cx| {
-                                    let txt = this.output.join_text();
+                                    let txt = if this.console_filter_text.trim().is_empty() {
+                                        this.output.join_text()
+                                    } else {
+                                        let (rows, _) =
+                                            this.output.filtered_rows(&this.console_filter_text);
+                                        rows.iter()
+                                            .map(|l| l.text.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    };
                                     this.copy_text(txt, "控制台输出", cx);
                                 }),
                             ))
                             .child(action_btn(
                                 p,
                                 "btn-adb-clear-console",
-                                if self.bottom_tab == BottomTab::History {
-                                    "清空历史"
-                                } else {
-                                    "清空输出"
-                                },
+                                "清空",
                                 GlassBtnKind::Secondary,
                                 true,
                                 cx.listener(|this, _, _, cx| {

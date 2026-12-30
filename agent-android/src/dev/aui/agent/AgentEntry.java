@@ -488,7 +488,19 @@ public final class AgentEntry {
                     break;
                 }
                 case "GetNetworkHistory": {
-                    NetworkCaptureManager.rescanOkHttpIfNoneAsync();
+                    NetworkCaptureManager.rescanOkHttpDebouncedAsync();
+                    try {
+                        NetworkCaptureManager.writeHistoryResponseToBaos(frameBaos);
+                        synchronized (writeLock) {
+                            FrameIo.writeJsonBytesLocked(out, frameBaos.buffer(), 0, frameBaos.length());
+                        }
+                    } finally {
+                        frameBaos.shrinkIfOversized(MAX_RETAINED_BAOS_BYTES, DEFAULT_BAOS_BYTES);
+                    }
+                    break;
+                }
+                case "RescanNetworkClients": {
+                    NetworkCaptureManager.rescanOkHttpDebouncedSync();
                     try {
                         NetworkCaptureManager.writeHistoryResponseToBaos(frameBaos);
                         synchronized (writeLock) {

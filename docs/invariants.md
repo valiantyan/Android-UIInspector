@@ -3,12 +3,12 @@
 修改 ADB 会话、JVMTI 探针、属性热重载、源码跳转或桌面 UI 时，必须严格遵守以下不变量。
 
 ## 1. 主线程零阻塞 I/O
-- 所有 `adb` 子进程调用（设备扫描、进程枚举、`forward`、`push`、`shell`、降级 `screencap`/`uiautomator`）、探针 Socket RPC 与 logcat 监听，必须在 `cx.background_executor()` 或独立后台线程执行，严禁阻塞 GPUI 主线程渲染。
+- 所有 `adb` 子进程与 ADB Smart Socket 调用（设备扫描、进程枚举、无线连接、重启 ADB 服务、`sync:SEND`、`shell`、降级 `screencap`/`uiautomator`）、探针 Socket RPC、外部终端拉起与 logcat 监听，必须在 `cx.background_executor()` 或独立后台线程执行，严禁阻塞 GPUI 主线程渲染。
 - 快照刷新并发保护：当已有刷新请求在飞时，新的页面变更事件必须合并记录到 `pending_refresh_reason` 并在当前请求结束后触发最新一次同步，避免丢事件或并发重入。
 
 ## 2. 零侵入与 JVMTI 探针部署安全
 - **禁止就地覆盖已映射 `.so`**：推送到设备的文件名必须包含内容哈希（`short_hash`），并在目标 App `code_cache` 内执行「不存在才 `cp -> chmod -> mv`」原子部署（`.so` 设 `chmod 555`、`.dex` 设 `chmod 444`，满足 Android 14+ Safer DCL），防止目标进程发生 `SIGBUS`（详见 [`docs/adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md`](./adr/0001-zero-plt-jvmti-loader-and-readonly-atomic-deploy.md)）。
-- **复用已有探针连接**：挂载前优先尝试连接 `localabstract:aui_<pid>`；已挂载进程直接复用连接，绝不重复触发 `am attach-agent`。排查线上问题时，禁止在桌面端会话活跃期间另起第二条 Socket 连接探测 `localabstract:aui_<pid>`（`AgentEntry.handleClient` 握手后会覆盖 `OBSERVER` 与 `NetworkCaptureManager` 的单实例 `activeListener`，导致原桌面端失去实时推送），应优先使用 `adb logcat` 与源码只读查证。
+- **复用已有探针连接与版本握手**：挂载前优先尝试连接 `localabstract:aui_<pid>` 并经 `Ping`/`Pong` 校验探针协议版本与产物哈希（版本漂移时在顶栏告警提示重启目标进程）；已挂载进程直接复用连接，绝不重复触发 `am attach-agent`。排查线上问题时，禁止在桌面端会话活跃期间另起第二条 Socket 连接探测 `localabstract:aui_<pid>`（`AgentEntry.handleClient` 握手后会主动抢占旧客户端并覆盖 `OBSERVER` 与 `NetworkCaptureManager` 的单实例 `activeListener`，导致原桌面端失去实时推送），应优先使用 `adb logcat` 与源码只读查证。
 - **兼容现代 Android 页大小与符号解析**：Native 加载器必须保持 `-fPIC -fno-builtin -fno-stack-protector` 及 16KB 最大页对齐（`-Wl,-z,max-page-size=16384`），支持 `arm64-v8a`、`armeabi-v7a`、`x86_64`。
 - **仅暴露可调试目标**：启动页默认过滤 Release 包、系统应用与 HAL 噪声进程，只对具备 JDWP 调试能力的进程执行探针挂载。
 
@@ -18,7 +18,7 @@
 - 只读边界不可破坏：控件 ID（`res_id`）及不可变 Compose 私有状态必须明确标记 `editable = false` 并提供只读说明。
 
 ## 4. 纯 ADB 只读降级安全
-- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（`screencap` + `uiautomator`），并在 UI 状态栏与日志面板明确提示降级原因，禁止静默失败或崩溃。
+- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（`screencap` + `uiautomator`），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
 
 ## 5. 源码跳转与配置向后兼容
 - 源码索引必须跳过 `build/`、`.git/` 等构建/忽略目录（依赖 `ignore::WalkBuilder`），防止误跳转到生成的中间文件。

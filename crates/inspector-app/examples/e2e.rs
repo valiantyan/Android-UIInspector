@@ -379,7 +379,7 @@ fn main() {
         .set_network_capture(true)
         .expect("set_network_capture(true) failed");
     let t_net = Instant::now();
-    let (net_history, capturing) = session
+    let (net_history, capturing, hooked_okhttp_count) = session
         .fetch_network_history()
         .expect("fetch_network_history failed");
     let net_ms = t_net.elapsed().as_secs_f64() * 1000.0;
@@ -389,7 +389,7 @@ fn main() {
         .filter(|r| r.response_body.as_ref().is_some_and(|b| !b.is_empty()))
         .count();
     println!(
-        "[6b] Network RPC OK in {net_ms:.1}ms: capturing={capturing}, buffered_records={}, with_text_body={completed_with_body}",
+        "[6b] Network RPC OK in {net_ms:.1}ms: capturing={capturing}, hooked_okhttp={hooked_okhttp_count}, buffered_records={}, with_text_body={completed_with_body}",
         net_history.len()
     );
     if let Some(first) = net_history

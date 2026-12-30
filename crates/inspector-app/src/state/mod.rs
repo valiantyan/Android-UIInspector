@@ -1,11 +1,12 @@
 mod adb_commands;
+mod connection_ops;
 mod events;
 mod network;
 pub mod properties;
 mod session;
 mod source;
 
-pub use adb_commands::{AdbHistoryEntry, AdbOutputBuffer, AdbRunState};
+pub use adb_commands::{AdbHistoryEntry, AdbOutputBuffer, AdbRunState, default_downloads_dir};
 pub use network::NetworkRingBuffer;
 
 use crate::views;
@@ -47,6 +48,7 @@ pub struct NetworkSignal {
     pub version: u64,
     pub capturing: bool,
     pub total_count: usize,
+    pub hooked_okhttp_count: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +68,11 @@ pub enum TreeQuickFilter {
     Custom,
     Compose,
     ZeroSize,
+}
+
+/// Unified tree-filter predicate coordinating search empty state, `Esc` reset, and `←`/`→` collapse guards.
+pub fn is_tree_filtering_state(query: &str, quick_filter: TreeQuickFilter) -> bool {
+    !query.trim().is_empty() || quick_filter != TreeQuickFilter::All
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +173,7 @@ pub struct InspectorApp {
 
     pub network_buffer: NetworkRingBuffer,
     pub network_capturing: bool,
+    pub network_hooked_okhttp_count: u32,
     pub network_version: u64,
     pub(crate) network_session_epoch: u64,
     pub network_signal: Entity<NetworkSignal>,
@@ -213,6 +221,7 @@ pub struct InspectorApp {
     pub show_process_switcher: bool,
     pub show_source_menu: bool,
     pub show_ide_menu: bool,
+    pub show_readonly_reason_popover: bool,
     pub installed_ides: Vec<PathBuf>,
     pub busy_op: BusyOp,
     pub(crate) pending_refresh: Option<PendingRefresh>,
@@ -229,6 +238,10 @@ pub struct InspectorApp {
     pub tree_search_input: Entity<InputState>,
     pub(crate) _tree_search_sub: Subscription,
     pub tree_filter_text: String,
+    pub wireless_connect_input: Entity<InputState>,
+    pub(crate) _wireless_connect_sub: Subscription,
+    pub wireless_connecting: bool,
+    pub adb_restarting: bool,
 
     pub source_config: SourceConfig,
     pub(crate) source_root_cache: source::SourceRootValidityCache,
@@ -332,6 +345,11 @@ impl InspectorApp {
         self.show_process_switcher = false;
         self.show_source_menu = false;
         self.show_ide_menu = false;
+        self.show_readonly_reason_popover = false;
+    }
+
+    pub fn is_tree_filtering(&self) -> bool {
+        is_tree_filtering_state(&self.tree_filter_text, self.tree_quick_filter)
     }
 
     pub fn palette(&self) -> GlassPalette {
@@ -363,6 +381,7 @@ impl InspectorApp {
     pub fn clear_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_non_empty = !self.tree_filter_text.is_empty();
         self.tree_filter_text.clear();
+        self.tree_quick_filter = TreeQuickFilter::All;
         if was_non_empty {
             self.tree_search_input
                 .update(cx, |inp, cx| inp.set_value("", window, cx));
@@ -377,6 +396,11 @@ impl InspectorApp {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+            || self
+                .wireless_connect_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -443,10 +467,24 @@ impl InspectorApp {
         }
 
         if key == "escape" {
+            if self.color_picker_active {
+                self.color_picker_active = false;
+                self.canvas_hover.update(cx, |s, cx| {
+                    if s.picked_color_hex.is_some() {
+                        s.picked_color_hex = None;
+                        cx.notify();
+                    }
+                });
+                self.set_status(StatusLevel::Info, "已退出取色模式");
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.canvas_hit_menu.is_some()
                 || self.show_process_switcher
                 || self.show_source_menu
                 || self.show_ide_menu
+                || self.show_readonly_reason_popover
                 || self.show_diff_drawer
             {
                 self.close_popovers();
@@ -455,7 +493,7 @@ impl InspectorApp {
                 cx.stop_propagation();
                 return;
             }
-            if !self.tree_filter_text.is_empty() {
+            if self.is_tree_filtering() {
                 self.clear_tree_filter(window, cx);
                 cx.stop_propagation();
                 return;
@@ -465,6 +503,11 @@ impl InspectorApp {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+                || self
+                    .wireless_connect_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
             {
                 self.root_focus_handle.focus(window, cx);
                 cx.stop_propagation();
@@ -483,7 +526,7 @@ impl InspectorApp {
             }
         }
 
-        // Pressing Enter / Down in the tree search box returns focus to the first hit for arrow nav
+        // Pressing Enter / Down in the tree search box jumps to the first matching hit (not root container)
         if self.screen == AppScreen::Workspace
             && (key == "enter" || key == "down")
             && self
@@ -492,8 +535,16 @@ impl InspectorApp {
                 .focus_handle(cx)
                 .is_focused(window)
         {
-            let ids = views::hierarchy_tree::visible_node_ids(self);
-            if let Some(&first_id) = ids.first() {
+            let first_hit = if self.is_tree_filtering() {
+                views::hierarchy_tree::matching_node_ids(self)
+                    .first()
+                    .copied()
+            } else {
+                views::hierarchy_tree::visible_node_ids(self)
+                    .first()
+                    .copied()
+            };
+            if let Some(first_id) = first_hit {
                 self.select_node(first_id, window, cx);
             } else {
                 self.root_focus_handle.focus(window, cx);
@@ -536,7 +587,7 @@ impl InspectorApp {
             return;
         }
 
-        let searching = !self.tree_filter_text.trim().is_empty();
+        let filtering = self.is_tree_filtering();
         match key {
             "up" | "down" => {
                 let ids = views::hierarchy_tree::visible_node_ids(self);
@@ -554,7 +605,7 @@ impl InspectorApp {
                 self.select_node(next_id, window, cx);
                 cx.stop_propagation();
             }
-            "left" if !searching => {
+            "left" if !filtering => {
                 if let Some(id) = self.selected_node_id {
                     let has_vis_children = self.selected_node().is_some_and(|n| {
                         views::hierarchy_tree::has_visible_children(n, self.hide_invisible_nodes)
@@ -571,7 +622,7 @@ impl InspectorApp {
                     cx.stop_propagation();
                 }
             }
-            "right" if !searching => {
+            "right" if !filtering => {
                 if let Some(id) = self.selected_node_id {
                     if self.collapsed_nodes.remove(&id) {
                         self.collapsed_gen = self.collapsed_gen.wrapping_add(1);
@@ -624,6 +675,7 @@ impl InspectorApp {
             version: 0,
             capturing: true,
             total_count: 0,
+            hooked_okhttp_count: 0,
         });
 
         let tree_search_input =
@@ -632,6 +684,14 @@ impl InspectorApp {
             if matches!(ev, InputEvent::Change) {
                 this.tree_filter_text = state.read(cx).value().to_string();
                 cx.notify();
+            }
+        });
+        let wireless_connect_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("无线调试 host:port（如 192.168.1.100:5555）")
+        });
+        let wireless_connect_sub = cx.subscribe(&wireless_connect_input, |this, _, ev, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.connect_wireless_adb(cx);
             }
         });
 
@@ -670,6 +730,7 @@ impl InspectorApp {
             pending_log_scroll_bottom: false,
             network_buffer: NetworkRingBuffer::new(),
             network_capturing: true,
+            network_hooked_okhttp_count: 0,
             network_version: 0,
             network_session_epoch: 0,
             network_signal,
@@ -715,6 +776,7 @@ impl InspectorApp {
             show_process_switcher: false,
             show_source_menu: false,
             show_ide_menu: false,
+            show_readonly_reason_popover: false,
             installed_ides: Vec::new(),
             busy_op: BusyOp::Idle,
             pending_refresh: None,
@@ -729,6 +791,10 @@ impl InspectorApp {
             tree_search_input,
             _tree_search_sub: tree_search_sub,
             tree_filter_text: String::new(),
+            wireless_connect_input,
+            _wireless_connect_sub: wireless_connect_sub,
+            wireless_connecting: false,
+            adb_restarting: false,
             source_config,
             source_root_cache: source::SourceRootValidityCache::default(),
             source_root_validate_gen: 0,
@@ -941,6 +1007,17 @@ mod tests {
         assert_eq!(status_color_for(StatusLevel::Success, p), p.green_text);
         assert_eq!(status_color_for(StatusLevel::Warn, p), p.amber_text);
         assert_eq!(status_color_for(StatusLevel::Error, p), p.red_text);
+    }
+
+    #[test]
+    fn is_tree_filtering_unifies_text_query_and_quick_filters() {
+        assert!(!is_tree_filtering_state("", TreeQuickFilter::All));
+        assert!(!is_tree_filtering_state("   \t ", TreeQuickFilter::All));
+        assert!(is_tree_filtering_state("btn", TreeQuickFilter::All));
+        assert!(is_tree_filtering_state("", TreeQuickFilter::Custom));
+        assert!(is_tree_filtering_state("", TreeQuickFilter::Compose));
+        assert!(is_tree_filtering_state("", TreeQuickFilter::ZeroSize));
+        assert!(is_tree_filtering_state("card", TreeQuickFilter::Compose));
     }
 
     #[test]

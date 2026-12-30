@@ -142,6 +142,9 @@ pub fn render(
                                     let next = !was_open;
                                     this.close_popovers();
                                     this.show_process_switcher = next;
+                                    if next {
+                                        this.refresh_workspace_processes(cx);
+                                    }
                                     cx.notify();
                                 }
                             }),
@@ -151,6 +154,9 @@ pub fn render(
                                 let next = !this.show_process_switcher;
                                 this.close_popovers();
                                 this.show_process_switcher = next;
+                                if next {
+                                    this.refresh_workspace_processes(cx);
+                                }
                                 cx.notify();
                             }
                         }))
@@ -628,28 +634,156 @@ pub fn render(
                 .flex_wrap()
                 .items_center()
                 .gap_1p5()
-                .child(
-                    div()
-                        .id("workspace-mode-badge")
-                        .role(Role::Status)
-                        .accessibility_id("workspace-mode-badge")
-                        .aria_label(mode_text)
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(mode_bg)
-                        .border_1()
-                        .border_color(mode_border)
-                        .text_color(mode_fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(GlassType::CAPTION))
-                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(mode_dot))
-                        .child(mode_text),
-                )
+                .child({
+                    if let Some(ConnectionMode::ReadOnlyFallback { reason }) = app.connection_mode()
+                    {
+                        let was_open = app.show_readonly_reason_popover;
+                        let reason_owned = reason.clone();
+                        let reason_for_copy = reason.clone();
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("workspace-mode-badge")
+                                    .role(Role::Button)
+                                    .accessibility_id("workspace-mode-badge")
+                                    .aria_label("只读降级模式 · 原因")
+                                    .aria_expanded(was_open)
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(mode_bg)
+                                    .border_1()
+                                    .border_color(mode_border)
+                                    .hover(move |s| s.border_color(p.amber_hover_border))
+                                    .cursor_pointer()
+                                    .text_color(mode_fg)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(GlassType::CAPTION))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.show_readonly_reason_popover == was_open {
+                                                let next = !was_open;
+                                                this.close_popovers();
+                                                this.show_readonly_reason_popover = next;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                                        if !matches!(ev, ClickEvent::Mouse(_)) {
+                                            let next = !this.show_readonly_reason_popover;
+                                            this.close_popovers();
+                                            this.show_readonly_reason_popover = next;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(mode_dot))
+                                    .child("只读降级模式 · 原因 ▾"),
+                            )
+                            .children(app.show_readonly_reason_popover.then(|| {
+                                let body = div()
+                                    .id("popover-readonly-reason")
+                                    .role(Role::Dialog)
+                                    .accessibility_id("popover-readonly-reason")
+                                    .w(px(360.0))
+                                    .p_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.amber_text)
+                                            .child("只读降级原因"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_primary)
+                                            .child(reason_owned),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child("提示：如需属性热修改、实时自动同步与网络抓包，请切换至 Android 8+ 可调试 Debug 版应用。"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_1p5()
+                                            .child(action_btn(
+                                                p,
+                                                "btn-copy-readonly-reason",
+                                                "复制原因",
+                                                GlassBtnKind::Secondary,
+                                                true,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.copy_to_clipboard(
+                                                        &reason_for_copy,
+                                                        "降级原因",
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .child(action_btn(
+                                                p,
+                                                "btn-close-readonly-reason",
+                                                "关闭",
+                                                GlassBtnKind::Secondary,
+                                                true,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.show_readonly_reason_popover = false;
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    );
+                                div().absolute().left_0().top_full().child(popover_surface(
+                                    p,
+                                    Anchor::TopLeft,
+                                    point(px(0.0), px(6.0)),
+                                    body,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_readonly_reason_popover = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("workspace-mode-badge")
+                            .role(Role::Status)
+                            .accessibility_id("workspace-mode-badge")
+                            .aria_label(mode_text)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(mode_bg)
+                            .border_1()
+                            .border_color(mode_border)
+                            .text_color(mode_fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(GlassType::CAPTION))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(mode_dot))
+                            .child(mode_text)
+                            .into_any_element()
+                    }
+                })
                 .child(
                     div()
                         .text_size(px(GlassType::CAPTION))

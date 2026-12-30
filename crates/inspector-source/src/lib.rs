@@ -319,6 +319,71 @@ mod tests {
         );
         assert!(!idx.is_xml_id_index_initialized());
 
+        // 5. Lazy cross-file same-module .kt testTag index + Compose ancestor backtracking
+        fs::write(
+            root.join("app/src/main/java/com/demo/shop/ShopTags.kt"),
+            "package com.demo.shop\n// Modifier.testTag(\"shared_cta\")\nval a = Modifier.testTag(\"shared_cta\")\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("feature-player/src/main/java/com/demo/player/PlayerControls.kt"),
+            "package com.demo.player\n@Composable\nfun PlayerControls() {\n  Box(Modifier.testTag(tag = \"shared_cta\"))\n}\n",
+        )
+        .unwrap();
+        let idx2 = SourceIndex::build(&root);
+        assert!(!idx2.is_kt_test_tag_index_initialized());
+
+        // Direct testTag in another .kt file resolves lazily and prefers owner's module (feature-player)
+        let mut child_tag = base_node();
+        child_tag.kind = NodeKind::ComposeNode;
+        child_tag.res_id_name = Some("shared_cta".into());
+        let loc_tag = idx2
+            .resolve_node_source_with_ancestors(
+                &child_tag,
+                &[],
+                Some("com.demo.player.PlayerFragment"),
+            )
+            .expect("cross-file testTag should resolve via lazy .kt index");
+        assert!(idx2.is_kt_test_tag_index_initialized());
+        assert!(
+            loc_tag
+                .path
+                .ends_with("feature-player/src/main/java/com/demo/player/PlayerControls.kt")
+        );
+        assert_eq!(loc_tag.line, 4);
+
+        // Leaf ComposeNode with neither compose_source nor testTag backtracks to Compose parent!
+        let mut leaf_compose = base_node();
+        leaf_compose.kind = NodeKind::ComposeNode;
+        let loc_anc_compose = idx2
+            .resolve_node_source_with_ancestors(
+                &leaf_compose,
+                &[&child_tag],
+                Some("com.demo.player.PlayerFragment"),
+            )
+            .expect("should backtrack to Compose ancestor testTag");
+        assert!(loc_anc_compose.path.ends_with("PlayerControls.kt"));
+        assert!(loc_anc_compose.reason.contains("祖先"));
+
+        // ComposeNode with no Compose ancestor match backtracks to outer ComposeView XML layout
+        let mut compose_host = base_node();
+        compose_host.kind = NodeKind::XmlView;
+        compose_host.source_layout_res = Some("item_row".into());
+        compose_host.res_id_name = Some("tv_row".into());
+        let loc_outer_xml = idx2
+            .resolve_node_source_with_ancestors(
+                &leaf_compose,
+                &[&compose_host],
+                Some("com.demo.player.PlayerFragment"),
+            )
+            .expect("should backtrack to outer ComposeView XML layout");
+        assert!(
+            loc_outer_xml
+                .path
+                .ends_with("feature-player/src/main/res/layout/item_row.xml")
+        );
+        assert!(loc_outer_xml.reason.contains("外层 View"));
+
         let _ = fs::remove_dir_all(&root);
     }
 

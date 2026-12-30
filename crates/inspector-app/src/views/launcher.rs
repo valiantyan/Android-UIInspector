@@ -8,6 +8,8 @@ use gpui::{
     ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::Sizable as _;
+use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement as _;
 
 pub fn render(
@@ -44,17 +46,61 @@ pub fn render(
                         .text_color(p.text_secondary)
                         .child("1. 选择设备"),
                 )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(action_btn(
+                            p,
+                            "launcher-restart-adb",
+                            if app.adb_restarting {
+                                "重启中..."
+                            } else {
+                                "重启 ADB"
+                            },
+                            GlassBtnKind::Secondary,
+                            !app.adb_restarting,
+                            cx.listener(|this, _, window, cx| this.restart_adb_service(window, cx)),
+                        ))
+                        .child(action_btn(
+                            p,
+                            "launcher-rescan",
+                            if is_scanning {
+                                "扫描中..."
+                            } else {
+                                "重新扫描"
+                            },
+                            GlassBtnKind::Secondary,
+                            !app.is_busy(),
+                            cx.listener(|this, _, _, cx| this.refresh_devices(cx)),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("launcher-wireless-input-wrap")
+                        .accessibility_id("launcher-wireless-input-wrap")
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .child(Input::new(&app.wireless_connect_input).small()),
+                )
                 .child(action_btn(
                     p,
-                    "launcher-rescan",
-                    if is_scanning {
-                        "扫描中..."
+                    "launcher-wireless-connect",
+                    if app.wireless_connecting {
+                        "连接中..."
                     } else {
-                        "重新扫描"
+                        "无线连接"
                     },
                     GlassBtnKind::Secondary,
-                    !app.is_busy(),
-                    cx.listener(|this, _, _, cx| this.refresh_devices(cx)),
+                    !app.wireless_connecting,
+                    cx.listener(|this, _, _, cx| this.connect_wireless_adb(cx)),
                 )),
         )
         .child(if let Some(err) = &app.last_scan_error {

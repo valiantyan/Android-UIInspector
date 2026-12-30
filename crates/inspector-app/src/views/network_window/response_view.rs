@@ -292,6 +292,17 @@ fn render_json_key_prefix(p: GlassPalette, key: &str) -> gpui::Div {
         )
 }
 
+pub(super) fn json_primitive_copy_value(prim: &JsonPrimitive) -> String {
+    match prim {
+        JsonPrimitive::Null => "null".to_string(),
+        JsonPrimitive::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonPrimitive::Number(n) => n.clone(),
+        JsonPrimitive::StringLiteral(s) => {
+            serde_json::from_str::<String>(s).unwrap_or_else(|_| s.clone())
+        }
+    }
+}
+
 fn render_json_tree_row(
     p: GlassPalette,
     req_id: u64,
@@ -452,6 +463,8 @@ fn render_json_tree_row(
             .children(comma_el)
             .into_any_element(),
         JsonRowKind::Primitive(prim) => {
+            let copy_val = json_primitive_copy_value(prim);
+            let leaf_id = SharedString::from(format!("net-json-leaf-{req_id}-{row_idx}"));
             let val_el = match prim {
                 JsonPrimitive::Null => div()
                     .flex_shrink_0()
@@ -475,9 +488,22 @@ fn render_json_tree_row(
                     .into_any_element(),
             };
             div()
+                .id(leaf_id.clone())
+                .role(Role::Button)
+                .accessibility_id(leaf_id)
+                .aria_label(format!("复制字段值 {copy_val}"))
                 .h(px(JSON_ROW_HEIGHT))
                 .min_w_full()
                 .pl(indent_px + px(16.0))
+                .pr_1()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.row_hover_bg))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let v = copy_val.clone();
+                    view.update(cx, |this, cx| this.copy_text(v, " JSON 值", cx));
+                })
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
@@ -583,10 +609,13 @@ pub(super) fn render_response_drawer(
     let view_expand_all = view_entity.clone();
     let view_collapse_all = view_entity.clone();
     let view_copy_resp = view_entity.clone();
+    let view_copy_err = view_entity.clone();
+    let view_copy_headers = view_entity.clone();
     let rec_for_expand_all = rec.clone();
     let rec_for_copy_resp = rec.clone();
 
     let body_el = if let Some(err_msg) = &rec.error {
+        let err_for_copy = err_msg.clone();
         div()
             .w_full()
             .p_2p5()
@@ -594,8 +623,42 @@ pub(super) fn render_response_drawer(
             .bg(p.red_soft_bg)
             .border_1()
             .border_color(p.red_soft_border)
-            .text_color(p.red_text)
-            .child(format!("请求失败: {err_msg}"))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(p.red_text)
+                    .child(format!("请求失败: {err_msg}")),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .role(Role::Button)
+                    .accessibility_id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .aria_label("复制错误")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(p.pill_bg())
+                    .border_1()
+                    .border_color(p.red_soft_border)
+                    .hover(move |s| s.border_color(p.border_accent))
+                    .text_xs()
+                    .text_color(p.red_text)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_copy_err.update(cx, |this, cx| {
+                            this.copy_text(err_for_copy.clone(), "错误信息", cx);
+                        });
+                    })
+                    .child("复制错误"),
+            )
             .into_any_element()
     } else if !has_resp {
         div()
@@ -830,6 +893,7 @@ pub(super) fn render_response_drawer(
                 })),
         )
         .children((headers_open && !headers_text.is_empty()).then(|| {
+            let headers_for_copy = headers_text.clone();
             div()
                 .flex_shrink_0()
                 .w_full()
@@ -838,9 +902,45 @@ pub(super) fn render_response_drawer(
                 .bg(p.subcard_bg)
                 .border_1()
                 .border_color(p.border_hairline)
-                .font_family(MONO_FONT)
-                .text_color(p.text_secondary)
-                .child(headers_text)
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(MONO_FONT)
+                        .text_color(p.text_secondary)
+                        .child(headers_text),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("btn-copy-net-headers-{req_id}")))
+                        .role(Role::Button)
+                        .accessibility_id(SharedString::from(format!(
+                            "btn-copy-net-headers-{req_id}"
+                        )))
+                        .aria_label("复制 Headers")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(p.pill_bg())
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .hover(move |s| s.border_color(p.border_accent))
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_copy_headers.update(cx, |this, cx| {
+                                this.copy_text(headers_for_copy.clone(), "响应 Headers", cx);
+                            });
+                        })
+                        .child("复制 Headers"),
+                )
         }))
         .child(body_el)
         .into_any_element()
@@ -867,5 +967,22 @@ mod tests {
             format_json_container_aria(None, "{", Some(("4 keys", "}"))),
             "JSON 节点 { 4 keys }"
         );
+    }
+
+    #[test]
+    fn json_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::StringLiteral(r#""hello \"world\"""#.into())),
+            "hello \"world\""
+        );
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::Number("42.5".into())),
+            "42.5"
+        );
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::Bool(true)),
+            "true"
+        );
+        assert_eq!(json_primitive_copy_value(&JsonPrimitive::Null), "null");
     }
 }
