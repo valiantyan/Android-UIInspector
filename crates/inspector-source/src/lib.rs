@@ -254,4 +254,130 @@ mod tests {
         assert_eq!(loaded.theme_mode.as_deref(), Some("light"));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resolves_compose_source_test_tag_owner_fallback_and_multimodule_disambiguation() {
+        let root = make_temp_project("compose_resolve");
+        // Duplicate filename Card.kt across two modules to verify module_hint disambiguation
+        fs::write(
+            root.join("app/src/main/java/com/demo/shop/Card.kt"),
+            "package com.demo.shop\n@Composable\nfun Card() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("feature-player/src/main/java/com/demo/player/Card.kt"),
+            "package com.demo.player\n// line 2\n// line 3\n@Composable\nfun Card() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("feature-player/src/main/java/com/demo/player/PlayerScreen.kt"),
+            "package com.demo.player\nclass PlayerScreen {\n  fun body() {\n    val m = Modifier.testTag(\"play_cta\")\n  }\n}\n",
+        )
+        .unwrap();
+
+        let idx = SourceIndex::build(&root);
+
+        // 1. ComposeNode with compose_source resolves to exact line and prefers owner's module
+        let mut c1 = base_node();
+        c1.kind = NodeKind::ComposeNode;
+        c1.compose_source = Some("Card.kt:4".into());
+        let loc1 = idx
+            .resolve_node_source(&c1, Some("com.demo.player.PlayerFragment"))
+            .expect("compose_source should resolve in feature-player");
+        assert!(
+            loc1.path
+                .ends_with("feature-player/src/main/java/com/demo/player/Card.kt")
+        );
+        assert_eq!(loc1.line, 4);
+        assert!(loc1.reason.contains("Compose: Card.kt:4"));
+
+        // 2. Missing compose_source falls back to Modifier.testTag(...) inside owner_fqcn file
+        let mut c2 = base_node();
+        c2.kind = NodeKind::ComposeNode;
+        c2.res_id_name = Some("play_cta".into());
+        let loc2 = idx
+            .resolve_node_source(&c2, Some("com.demo.player.PlayerScreen"))
+            .expect("compose testTag should resolve");
+        assert!(loc2.path.ends_with("PlayerScreen.kt"));
+        assert_eq!(loc2.line, 4);
+        assert!(loc2.reason.contains("testTag(\"play_cta\")"));
+
+        // 3. Missing compose_source and unmatched testTag falls back to non-framework owner class
+        let mut c3 = base_node();
+        c3.kind = NodeKind::ComposeNode;
+        c3.res_id_name = Some("unmatched_tag".into());
+        let loc3 = idx
+            .resolve_node_source(&c3, Some("com.demo.player.PlayerFragment"))
+            .expect("owner fallback should resolve");
+        assert!(loc3.path.ends_with("PlayerFragment.kt"));
+        assert_eq!(loc3.line, 2);
+
+        // 4. Framework owner returns None and Compose resolution NEVER eagerly scans XML layouts
+        assert!(
+            idx.resolve_node_source(&c3, Some("androidx.activity.ComponentActivity"))
+                .is_none()
+        );
+        assert!(!idx.is_xml_id_index_initialized());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_xml_id_index_builds_cleanly_for_40_layout_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "aui_source_parallel_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let primary_dir = dir.join("app/src/main/res/layout");
+        let land_dir = dir.join("app/src/main/res/layout-land");
+        fs::create_dir_all(&primary_dir).unwrap();
+        fs::create_dir_all(&land_dir).unwrap();
+
+        // Create 40 layout files (>= 32 threshold) to exercise multi-threaded build_xml_id_index_parallel
+        for i in 0..40usize {
+            fs::write(
+                primary_dir.join(format!("screen_{i:02}.xml")),
+                format!(
+                    "<LinearLayout>\n  <!-- android:id=\"@+id/commented_{i:02}\" -->\n  <TextView android:id=\"@+id/item_{i:02}\" />\n</LinearLayout>\n"
+                ),
+            )
+            .unwrap();
+        }
+        // Also put a competing layout-land file for item_00 to verify canonical layout/ still wins
+        fs::write(
+            land_dir.join("screen_00.xml"),
+            "<FrameLayout><TextView android:id=\"@+id/item_00\" /></FrameLayout>\n",
+        )
+        .unwrap();
+
+        let idx = SourceIndex::build(&dir);
+        assert!(!idx.is_xml_id_index_initialized());
+
+        for target_i in [0usize, 19, 39] {
+            let mut node = base_node();
+            node.res_id_name = Some(format!("item_{target_i:02}"));
+            let loc = idx
+                .resolve_node_source(&node, None)
+                .unwrap_or_else(|| panic!("expected parallel index to find item_{target_i:02}"));
+            assert!(
+                loc.path
+                    .ends_with(format!("res/layout/screen_{target_i:02}.xml")),
+                "unexpected path: {}",
+                loc.path.display()
+            );
+            assert_eq!(loc.line, 3);
+        }
+        assert!(idx.is_xml_id_index_initialized());
+
+        // Commented-out ID must not be indexed
+        let mut commented = base_node();
+        commented.res_id_name = Some("commented_12".into());
+        assert!(idx.resolve_node_source(&commented, None).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

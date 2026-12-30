@@ -5,7 +5,7 @@ pub mod properties;
 mod session;
 mod source;
 
-pub use adb_commands::{AdbHistoryEntry, AdbRunState, widest_output_line_index};
+pub use adb_commands::{AdbHistoryEntry, AdbOutputBuffer, AdbRunState};
 pub use network::NetworkRingBuffer;
 
 use crate::views;
@@ -104,6 +104,21 @@ pub enum BusyOp {
 pub enum PendingRefresh {
     Manual,
     Auto(String),
+}
+
+impl PendingRefresh {
+    /// Merges an incoming refresh request into any pending slot:
+    /// `Manual` (`reason == None`) always upgrades and is never downgraded by subsequent `Auto` triggers;
+    /// newer `Auto` reasons replace older `Auto` reasons.
+    pub fn merge(current: Option<Self>, reason: Option<String>) -> Self {
+        match reason {
+            None => Self::Manual,
+            Some(r) => match current {
+                Some(Self::Manual) => Self::Manual,
+                _ => Self::Auto(r),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -938,5 +953,29 @@ mod tests {
         assert_eq!(status_color_for(StatusLevel::Success, p), p.green_text);
         assert_eq!(status_color_for(StatusLevel::Warn, p), p.amber_text);
         assert_eq!(status_color_for(StatusLevel::Error, p), p.red_text);
+    }
+
+    #[test]
+    fn pending_refresh_merge_preserves_manual_priority_and_updates_auto_reason() {
+        assert_eq!(
+            PendingRefresh::merge(None, Some("window_changed".into())),
+            PendingRefresh::Auto("window_changed".into())
+        );
+        assert_eq!(
+            PendingRefresh::merge(
+                Some(PendingRefresh::Auto("first".into())),
+                Some("second".into()),
+            ),
+            PendingRefresh::Auto("second".into())
+        );
+        assert_eq!(
+            PendingRefresh::merge(Some(PendingRefresh::Auto("first".into())), None),
+            PendingRefresh::Manual
+        );
+        assert_eq!(
+            PendingRefresh::merge(Some(PendingRefresh::Manual), Some("auto_late".into())),
+            PendingRefresh::Manual
+        );
+        assert_eq!(PendingRefresh::merge(None, None), PendingRefresh::Manual);
     }
 }

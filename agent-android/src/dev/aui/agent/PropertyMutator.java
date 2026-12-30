@@ -199,6 +199,23 @@ public final class PropertyMutator {
         return restored;
     }
 
+    private static SavedHorizontalMargin buildHorizontalBaseline(
+            long nodeId, String key, int value, boolean wasRel, int origStart, int origEnd) {
+        if (!wasRel) {
+            String other = "margin_left".equals(key) ? "margin_right" : "margin_left";
+            synchronized (ORIGINALS) {
+                SavedProp otherProp = ORIGINALS.get(nodeId + "|" + other);
+                if (otherProp != null && otherProp.originalValue instanceof SavedHorizontalMargin) {
+                    SavedHorizontalMargin prev = (SavedHorizontalMargin) otherProp.originalValue;
+                    if (prev.wasRelative) {
+                        return new SavedHorizontalMargin(value, true, prev.origStart, prev.origEnd);
+                    }
+                }
+            }
+        }
+        return new SavedHorizontalMargin(value, wasRel, origStart, origEnd);
+    }
+
     private static boolean hasOtherDirtyHorizontalMargin(long nodeId, String restoredKey) {
         String other = "margin_left".equals(restoredKey) ? "margin_right" : "margin_left";
         synchronized (ORIGINALS) {
@@ -357,10 +374,10 @@ public final class PropertyMutator {
                 int l = a.getMarginLeft();
                 int r = a.getMarginRight();
                 if ("margin_left".equals(key)) {
-                    if (recordUndo) saveOnce(nodeId, key, new SavedHorizontalMargin(l, wasRel, origStart, origEnd));
+                    if (recordUndo) saveOnce(nodeId, key, buildHorizontalBaseline(nodeId, key, l, wasRel, origStart, origEnd));
                     l = v;
                 } else {
-                    if (recordUndo) saveOnce(nodeId, key, new SavedHorizontalMargin(r, wasRel, origStart, origEnd));
+                    if (recordUndo) saveOnce(nodeId, key, buildHorizontalBaseline(nodeId, key, r, wasRel, origStart, origEnd));
                     r = v;
                 }
                 a.setMargins(l, a.getMarginTop(), r, a.getMarginBottom());
@@ -566,10 +583,10 @@ public final class PropertyMutator {
                 int l = mlp.leftMargin;
                 int r = mlp.rightMargin;
                 if ("margin_left".equals(key)) {
-                    if (recordUndo) saveOnce(nodeId, key, new SavedHorizontalMargin(l, wasRel, origStart, origEnd));
+                    if (recordUndo) saveOnce(nodeId, key, buildHorizontalBaseline(nodeId, key, l, wasRel, origStart, origEnd));
                     l = v;
                 } else {
-                    if (recordUndo) saveOnce(nodeId, key, new SavedHorizontalMargin(r, wasRel, origStart, origEnd));
+                    if (recordUndo) saveOnce(nodeId, key, buildHorizontalBaseline(nodeId, key, r, wasRel, origStart, origEnd));
                     r = v;
                 }
                 // setMargins() clears relative start/end override so live edit applies immediately; baseline keeps RTL state

@@ -60,8 +60,14 @@ enum ResponseItem {
     Error(String),
 }
 
+const MAX_PACKAGE_NAME_LEN: usize = 255;
+
 fn validate_package_name(pkg: &str) -> io::Result<()> {
     if pkg.is_empty()
+        || pkg.len() > MAX_PACKAGE_NAME_LEN
+        || pkg.starts_with('.')
+        || pkg.ends_with('.')
+        || pkg.contains("..")
         || !pkg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -76,6 +82,12 @@ fn validate_package_name(pkg: &str) -> io::Result<()> {
 
 /// Validates full Android process name (package plus optional `:suffix` segments) against shell injection.
 fn validate_process_name(proc_name: &str) -> io::Result<()> {
+    if proc_name.len() > MAX_PACKAGE_NAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Android process name exceeds {MAX_PACKAGE_NAME_LEN} bytes"),
+        ));
+    }
     let mut parts = proc_name.split(':');
     let Some(base) = parts.next() else {
         return Err(io::Error::new(
@@ -111,6 +123,54 @@ fn shell_single_quote(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+fn build_run_as_prefix(base_pkg: &str, user_id: u32) -> io::Result<String> {
+    validate_package_name(base_pkg)?;
+    let quoted_base_pkg = shell_single_quote(base_pkg);
+    if user_id > 0 {
+        Ok(format!("run-as --user {user_id} {quoted_base_pkg}"))
+    } else {
+        Ok(format!("run-as {quoted_base_pkg}"))
+    }
+}
+
+fn build_fast_attach_cmd(
+    run_as_prefix: &str,
+    so_name: &str,
+    dex_name: &str,
+    socket_name: &str,
+    attach_invocation: &str,
+) -> String {
+    format!(
+        "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
+         if [ -n \"$APP_DIR\" ]; then \
+           ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+           {attach_invocation} && echo __AUI_ATTACHED__; \
+         else \
+           echo __AUI_NEED_PUSH__; \
+         fi"
+    )
+}
+
+fn build_atomic_deploy_and_attach_cmd(
+    run_as_prefix: &str,
+    so_name: &str,
+    dex_name: &str,
+    tmp_so: &str,
+    tmp_dex: &str,
+    socket_name: &str,
+    attach_invocation: &str,
+) -> String {
+    format!(
+        "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
+         ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
+         ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
+         rm -f {tmp_so} {tmp_dex}; \
+         if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
+         ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+         {attach_invocation} && echo __AUI_ATTACHED__"
+    )
 }
 
 fn format_attach_agent_invocation(pid: u32, proc_name: &str) -> io::Result<String> {
@@ -222,24 +282,17 @@ impl AgentClient {
         let so_name = format!("libaui_loader_{abi_name}_{so_hash}.so");
         let dex_name = format!("aui_agent_{dex_hash}.dex");
 
-        let quoted_base_pkg = shell_single_quote(base_pkg);
-        let run_as_prefix = if proc.user_id > 0 {
-            format!("run-as --user {} {quoted_base_pkg}", proc.user_id)
-        } else {
-            format!("run-as {quoted_base_pkg}")
-        };
+        let run_as_prefix = build_run_as_prefix(base_pkg, proc.user_id)?;
         let attach_invocation = format_attach_agent_invocation(proc.pid, &proc.package_name)?;
 
         // Combined single-shell fast path: if matching-hash .so and .dex are already in code_cache,
         // attach immediately in the same shell roundtrip (no extra push or attach subprocess).
-        let fast_cmd = format!(
-            "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
-             if [ -n \"$APP_DIR\" ]; then \
-               ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-               {attach_invocation} && echo __AUI_ATTACHED__; \
-             else \
-               echo __AUI_NEED_PUSH__; \
-             fi"
+        let fast_cmd = build_fast_attach_cmd(
+            &run_as_prefix,
+            &so_name,
+            &dex_name,
+            socket_name,
+            &attach_invocation,
         );
         let fast_out =
             adb_client::device_shell_text(&device.serial, &fast_cmd, Duration::from_secs(10))
@@ -261,14 +314,14 @@ impl AgentClient {
 
         // Single combined shell: atomic copy-if-missing (`chmod 555` .so, `chmod 444` .dex for
         // Android 14+ Safer DCL), cleanup `/data/local/tmp`, and attach agent.
-        let deploy_and_attach_cmd = format!(
-            "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
-             ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
-             ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
-             rm -f {tmp_so} {tmp_dex}; \
-             if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
-             ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-             {attach_invocation} && echo __AUI_ATTACHED__"
+        let deploy_and_attach_cmd = build_atomic_deploy_and_attach_cmd(
+            &run_as_prefix,
+            &so_name,
+            &dex_name,
+            &tmp_so,
+            &tmp_dex,
+            socket_name,
+            &attach_invocation,
         );
         let out = adb_client::device_shell_text(
             &device.serial,
@@ -1138,5 +1191,124 @@ mod tests {
         );
         drop(session);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_overlong_and_traversal_package_and_process_names() {
+        let max_valid = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 4));
+        assert_eq!(max_valid.len(), MAX_PACKAGE_NAME_LEN);
+        assert!(validate_package_name(&max_valid).is_ok());
+
+        let too_long = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
+        assert_eq!(too_long.len(), MAX_PACKAGE_NAME_LEN + 1);
+        assert!(validate_package_name(&too_long).is_err());
+
+        let too_long_proc = format!("{}:remote", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
+        assert!(validate_process_name(&too_long_proc).is_err());
+
+        for bad in [
+            "..",
+            ".leading",
+            "trailing.",
+            "com..double",
+            "com/slash",
+            "com.app name",
+            "com.app\nrm",
+        ] {
+            assert!(
+                validate_package_name(bad).is_err(),
+                "expected invalid package name: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generates_atomic_deploy_and_fast_attach_scripts_with_safer_dcl_and_multiuser() {
+        let run_as_primary = build_run_as_prefix("com.demo.app", 0).unwrap();
+        assert_eq!(run_as_primary, "run-as 'com.demo.app'");
+        let run_as_work = build_run_as_prefix("com.demo.app", 10).unwrap();
+        assert_eq!(run_as_work, "run-as --user 10 'com.demo.app'");
+        assert!(build_run_as_prefix("com.demo;id", 0).is_err());
+
+        let attach = format_attach_agent_invocation(4321, "com.demo.app:push").unwrap();
+        let fast = build_fast_attach_cmd(
+            &run_as_primary,
+            "libaui_loader_arm64-v8a_deadbeef.so",
+            "aui_agent_cafebabe.dex",
+            "aui_4321",
+            &attach,
+        );
+        assert!(fast.contains("if [ -f code_cache/libaui_loader_arm64-v8a_deadbeef.so ] && [ -f code_cache/aui_agent_cafebabe.dex ]"));
+        assert!(fast.contains("__AUI_ATTACHED__"));
+        assert!(fast.contains("__AUI_NEED_PUSH__"));
+
+        let deploy = build_atomic_deploy_and_attach_cmd(
+            &run_as_work,
+            "libaui_loader_arm64-v8a_deadbeef.so",
+            "aui_agent_cafebabe.dex",
+            "/data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so",
+            "/data/local/tmp/aui_agent_cafebabe.dex",
+            "aui_4321",
+            &attach,
+        );
+        // Atomic copy-chmod-mv for both .so (555) and .dex (444 for Android 14+ Safer DCL) + tmp cleanup
+        assert!(deploy.contains("run-as --user 10 'com.demo.app' sh -c 'mkdir -p code_cache"));
+        assert!(deploy.contains(
+            "cp /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && chmod 555 code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && mv code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ code_cache/libaui_loader_arm64-v8a_deadbeef.so"
+        ));
+        assert!(deploy.contains(
+            "cp /data/local/tmp/aui_agent_cafebabe.dex code_cache/aui_agent_cafebabe.dex.$$ && chmod 444 code_cache/aui_agent_cafebabe.dex.$$ && mv code_cache/aui_agent_cafebabe.dex.$$ code_cache/aui_agent_cafebabe.dex"
+        ));
+        assert!(deploy.contains("rm -f /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so /data/local/tmp/aui_agent_cafebabe.dex"));
+        assert!(deploy.contains("__AUI_DEPLOY_ERR__"));
+        assert!(deploy.contains("cmd activity attach-agent 4321 \"$ARG\" || am attach-agent 'com.demo.app:push' \"$ARG\""));
+    }
+
+    #[test]
+    fn connect_auto_degrades_offline_for_api_below_26_and_release_apps() {
+        let old_device = DeviceInfo {
+            serial: "offline-api25".into(),
+            state: "device".into(),
+            model: "Pixel".into(),
+            abi: "arm64-v8a".into(),
+            sdk_int: 25,
+        };
+        let debug_proc = ProcessInfo {
+            pid: 1234,
+            package_name: "com.demo.debug".into(),
+            debuggable: true,
+            user_id: 0,
+        };
+        let (sess_old, _rx1) = InspectorSession::connect_auto(&old_device, &debug_proc).unwrap();
+        assert!(matches!(
+            sess_old.mode(),
+            ConnectionMode::ReadOnlyFallback { reason } if reason.contains("API 25") && reason.contains("26")
+        ));
+        assert_eq!(
+            sess_old
+                .set_property(1, "alpha", PropertyValue::Float(0.5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(sess_old.fetch_node_properties(1).unwrap().is_empty());
+
+        let modern_device = DeviceInfo {
+            sdk_int: 34,
+            ..old_device
+        };
+        let release_proc = ProcessInfo {
+            debuggable: false,
+            package_name: "com.demo.release".into(),
+            ..debug_proc
+        };
+        let (sess_rel, _rx2) =
+            InspectorSession::connect_auto(&modern_device, &release_proc).unwrap();
+        assert!(matches!(
+            sess_rel.mode(),
+            ConnectionMode::ReadOnlyFallback { reason } if reason.contains("非 Debug 包")
+        ));
+        assert!(sess_rel.probe_handshake().is_none());
+        assert!(sess_rel.probe_mismatch().is_none());
     }
 }

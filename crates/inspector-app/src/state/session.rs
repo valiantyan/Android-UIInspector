@@ -750,14 +750,7 @@ impl InspectorApp {
             return;
         };
         if self.is_busy() {
-            let next = match reason {
-                None => PendingRefresh::Manual,
-                Some(r) => match self.pending_refresh {
-                    Some(PendingRefresh::Manual) => PendingRefresh::Manual,
-                    _ => PendingRefresh::Auto(r),
-                },
-            };
-            self.pending_refresh = Some(next);
+            self.pending_refresh = Some(PendingRefresh::merge(self.pending_refresh.take(), reason));
             return;
         }
         let epoch = self.session_gen;

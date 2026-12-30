@@ -317,9 +317,17 @@ static int load_and_start(JavaVM *vm, const char *options) {
     int attached = 0;
     jint env_res = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
     if (env_res == JNI_EDETACHED) {
+#ifdef __ANDROID__
         if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK || env == NULL) {
             return -1;
         }
+#else
+        void *attached_env = NULL;
+        if ((*vm)->AttachCurrentThread(vm, &attached_env, NULL) != JNI_OK || attached_env == NULL) {
+            return -1;
+        }
+        env = (JNIEnv *)attached_env;
+#endif
         attached = 1;
     } else if (env_res != JNI_OK || env == NULL) {
         return -1;

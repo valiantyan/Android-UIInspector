@@ -440,4 +440,55 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8() {
+        let cfg: SourceConfig = serde_json::from_str("{}").unwrap();
+        let def = SourceConfig::default();
+        assert_eq!(cfg.ide_path, def.ide_path);
+        assert!(cfg.package_roots.is_empty());
+        assert!(cfg.recent_roots.is_empty());
+        assert_eq!(cfg.custom_adb_path, None);
+        assert_eq!(cfg.last_device_serial, None);
+        assert_eq!(cfg.last_package_name, None);
+        assert!(cfg.auto_refresh);
+        assert!(cfg.compact_system_tree);
+        assert!(!cfg.hide_invisible_nodes);
+        assert!(!cfg.show_all_bounds);
+        assert!(cfg.use_dp_unit);
+        assert_eq!(cfg.theme_mode, None);
+        assert_eq!(cfg.window_width, None);
+        assert_eq!(cfg.window_height, None);
+        assert!(cfg.adb_favorites.is_empty());
+        assert!(cfg.adb_favorite_cmd_ids.is_empty());
+
+        // ide_display_name
+        assert_eq!(cfg.ide_display_name(), "未选择 IDE");
+        let mut with_ide = cfg;
+        with_ide.ide_path = Some(PathBuf::from("/Applications/Android Studio.app"));
+        assert_eq!(with_ide.ide_display_name(), "Android Studio");
+
+        // push_recent_root deduplicates and caps at 8 entries
+        for i in 0..12 {
+            with_ide.push_recent_root(PathBuf::from(format!("/repo/proj_{i}")));
+        }
+        assert_eq!(with_ide.recent_roots.len(), 8);
+        assert_eq!(with_ide.recent_roots[0], PathBuf::from("/repo/proj_11"));
+        with_ide.push_recent_root(PathBuf::from("/repo/proj_6"));
+        assert_eq!(with_ide.recent_roots.len(), 8);
+        assert_eq!(with_ide.recent_roots[0], PathBuf::from("/repo/proj_6"));
+
+        // load_from missing or corrupted JSON safely falls back to defaults
+        let dir = std::env::temp_dir().join(format!("aui_cfg_corrupt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("bad.json");
+        fs::write(&bad_path, "{broken json").unwrap();
+        let loaded_bad = SourceConfig::load_from(&bad_path);
+        assert!(
+            loaded_bad.auto_refresh && loaded_bad.compact_system_tree && loaded_bad.use_dp_unit
+        );
+        let loaded_missing = SourceConfig::load_from(&dir.join("missing.json"));
+        assert!(loaded_missing.auto_refresh && loaded_missing.use_dp_unit);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

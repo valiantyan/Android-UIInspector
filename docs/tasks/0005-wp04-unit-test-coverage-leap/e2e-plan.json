@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "java-host-jvm-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ANDROID_SDK=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}\"; ANDROID_JAR=\"$(ls -d \"$ANDROID_SDK\"/platforms/android-*/android.jar | sort -V | tail -n 1)\"; DIR=target/agent-test-classes; SHIM=target/agent-test-shim-classes; rm -rf \"$DIR\" \"$SHIM\"; mkdir -p \"$DIR\" \"$SHIM\"; javac --release 11 -Xlint:unchecked -Werror -cp \"$ANDROID_JAR\" -d \"$DIR\" $(find agent-android/src agent-android/test -name '*.java' ! -path 'agent-android/test/org/*'); javac --release 11 -Xlint:unchecked -Werror -d \"$SHIM\" $(find agent-android/test/org -name '*.java'); java -cp \"$SHIM:$DIR:$ANDROID_JAR\" dev.aui.agent.AgentPureSelfTest \"$DIR/snapshot_contract.json\" \"$DIR/network_contract.json\" \"$DIR/frame_contract.bin\"; ls -lh \"$DIR/snapshot_contract.json\" \"$DIR/network_contract.json\" \"$DIR/frame_contract.bin\""
+      ],
+      "pass_pattern": "(?=[\\s\\S]*AgentPureSelfTest passed \\([4-9]\\d\\d assertions\\))(?=[\\s\\S]*snapshot_contract\\.json)(?=[\\s\\S]*network_contract\\.json)(?=[\\s\\S]*frame_contract\\.bin)",
+      "summary": "Java Host-JVM AgentPureSelfTest 407 条断言全通过，产出快照/网络/二进制 FrameIo 3 份契约夹具"
+    },
+    {
+      "id": "rust-workspace-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ROOT=\"$(pwd)\"; AUI_JAVA_CONTRACT_JSON=\"$ROOT/target/agent-test-classes/snapshot_contract.json\" AUI_JAVA_NETWORK_CONTRACT_JSON=\"$ROOT/target/agent-test-classes/network_contract.json\" AUI_JAVA_FRAME_CONTRACT_BIN=\"$ROOT/target/agent-test-classes/frame_contract.bin\" cargo test --workspace -- --nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds \\.\\.\\. ok)(?=[\\s\\S]*java_frame_io_binary_interop_fixture_decodes_cleanly \\.\\.\\. ok)(?=[\\s\\S]*shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes \\.\\.\\. ok)(?=[\\s\\S]*classifies_all_v_time_log_levels_crash_keywords_and_pid_edges \\.\\.\\. ok)(?=[\\s\\S]*extracts_stack_fqcn_for_app_frames_and_filters_framework_frames \\.\\.\\. ok)(?=[\\s\\S]*rejects_overlong_and_traversal_package_and_process_names \\.\\.\\. ok)(?=[\\s\\S]*generates_atomic_deploy_and_fast_attach_scripts_with_safer_dcl_and_multiuser \\.\\.\\. ok)(?=[\\s\\S]*connect_auto_degrades_offline_for_api_below_26_and_release_apps \\.\\.\\. ok)(?=[\\s\\S]*rejects_malformed_xml_and_handles_bounds_and_escaped_attributes \\.\\.\\. ok)(?=[\\s\\S]*empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8 \\.\\.\\. ok)(?=[\\s\\S]*resolves_compose_source_test_tag_owner_fallback_and_multimodule_disambiguation \\.\\.\\. ok)(?=[\\s\\S]*parallel_xml_id_index_builds_cleanly_for_40_layout_files \\.\\.\\. ok)(?=[\\s\\S]*builds_pure_launch_commands_across_ide_families_and_paths_with_spaces \\.\\.\\. ok)(?=[\\s\\S]*pending_refresh_merge_preserves_manual_priority_and_updates_auto_reason \\.\\.\\. ok)(?=[\\s\\S]*adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line \\.\\.\\. ok)(?=[\\s\\S]*format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback \\.\\.\\. ok)(?=[\\s\\S]*clip_rect_to_stage_scales_clamps_and_rejects_offscreen_or_empty \\.\\.\\. ok)(?=[\\s\\S]*quick_filters_collapse_and_hide_invisible_nodes_accurately \\.\\.\\. ok)",
+      "summary": "Rust 全工作区离线单测（118 条测试含 Java→Rust 二进制帧互操作反向解码与全部 WP-04 高危模块）100% 通过"
+    },
+    {
+      "id": "native-c-sanitizer-and-elf-verify",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ./scripts/build-agent.sh; NDK_DIR=\"$(ls -d \"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}\"/ndk/* | sort -V | tail -n 1)\"; TOOLCHAIN=\"$(ls -d \"$NDK_DIR\"/toolchains/llvm/prebuilt/*/bin | head -n 1)\"; for so in assets/agent/libaui_loader_*.so; do echo \"VERIFY $so\"; \"$TOOLCHAIN/llvm-readelf\" -l \"$so\" | grep 'LOAD' | grep -q '0x4000'; \"$TOOLCHAIN/llvm-readelf\" --dyn-syms \"$so\" | grep -q 'Agent_OnAttach'; PLT=\"$(\"$TOOLCHAIN/llvm-objdump\" -d \"$so\" | awk '/<(Agent_OnAttach|load_and_start|init_jvmti|native_find_instances_of_class|native_get_static_object_field|tag_instance_callback|register_native_bridge|get_app_class_loader)>:/{in_fn=1} /^$/{in_fn=0} in_fn && /@plt/{print}')\"; test -z \"$PLT\"; echo \"ELF_OK $so\"; done; JDK_INC=\"$(/usr/libexec/java_home)/include\"; clang -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -I\"$JDK_INC\" -I\"$JDK_INC/darwin\" agent-native/test_jvmti_loader_host.c -o target/agent-native-host-asan; echo 'ASAN_UBSAN_COMPILE_OK'; clang -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=undefined -fstack-protector-strong -pthread -I\"$JDK_INC\" -I\"$JDK_INC/darwin\" agent-native/test_jvmti_loader_host.c -o target/agent-native-host-run; DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib MallocScribble=1 MallocPreScribble=1 ./target/agent-native-host-run"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*ELF_OK assets/agent/libaui_loader_arm64-v8a\\.so)(?=[\\s\\S]*ELF_OK assets/agent/libaui_loader_armeabi-v7a\\.so)(?=[\\s\\S]*ELF_OK assets/agent/libaui_loader_x86_64\\.so)(?=[\\s\\S]*ASAN_UBSAN_COMPILE_OK)(?=[\\s\\S]*test_jvmti_loader_host passed \\(5 test suites,)",
+      "summary": "Host C test_jvmti_loader_host.c 在 ASan+UBSan 严格编译与 UBSan+GuardMalloc 运行零错误通过，三架构 .so 均保持 16KB 页对齐与零业务 @plt"
+    },
+    {
+      "id": "full-project-gate",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "(?=[\\s\\S]*test_jvmti_loader_host passed)(?=[\\s\\S]*AgentPureSelfTest passed)(?=[\\s\\S]*All checks passed)",
+      "summary": "全量项目质量门禁 ./scripts/check-project.sh（Host C 消毒器、Host-JVM、Rust 全工作区单测、LOC 基线、版本同步、rustfmt、clippy）一次全绿通过"
+    }
+  ]
+}

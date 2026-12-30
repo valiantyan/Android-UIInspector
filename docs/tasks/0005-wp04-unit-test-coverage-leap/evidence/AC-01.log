@@ -1,0 +1,11 @@
+[e2e-project] step=java-host-jvm-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"; ANDROID_JAR="$(ls -d "$ANDROID_SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)"; DIR=target/agent-test-classes; SHIM=target/agent-test-shim-classes; rm -rf "$DIR" "$SHIM"; mkdir -p "$DIR" "$SHIM"; javac --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$DIR" $(find agent-android/src agent-android/test -name '"'"'*.java'"'"' ! -path '"'"'agent-android/test/org/*'"'"'); javac --release 11 -Xlint:unchecked -Werror -d "$SHIM" $(find agent-android/test/org -name '"'"'*.java'"'"'); java -cp "$SHIM:$DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$DIR/snapshot_contract.json" "$DIR/network_contract.json" "$DIR/frame_contract.bin"; ls -lh "$DIR/snapshot_contract.json" "$DIR/network_contract.json" "$DIR/frame_contract.bin"'
+注: agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+AgentPureSelfTest passed (407 assertions)
+-rw-r--r--@ 1 yanhao  staff   1.6K 12月 30 21:52 target/agent-test-classes/frame_contract.bin
+-rw-r--r--@ 1 yanhao  staff   1.7K 12月 30 21:52 target/agent-test-classes/network_contract.json
+-rw-r--r--@ 1 yanhao  staff   992B 12月 30 21:52 target/agent-test-classes/snapshot_contract.json
+
+[e2e-project] exit_code=0

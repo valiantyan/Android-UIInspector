@@ -15,6 +15,98 @@ use std::time::Instant;
 pub const MAX_ADB_HISTORY: usize = 50;
 pub const MAX_HISTORY_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_CATALOG_FAVORITES: usize = 66;
+pub const MAX_OUTPUT_LINES: usize = 5_000;
+pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+
+/// Pure bounded ring buffer for streaming ADB console output (line count + UTF-8 byte budget)
+/// with lazy cached snapshot rows for `uniform_list`.
+pub struct AdbOutputBuffer {
+    lines: VecDeque<OutputLine>,
+    bytes: usize,
+    truncated: bool,
+    rows_cache: Arc<Vec<OutputLine>>,
+    widest_idx: Option<usize>,
+    cache_dirty: bool,
+}
+
+impl Default for AdbOutputBuffer {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            truncated: false,
+            rows_cache: Arc::new(Vec::new()),
+            widest_idx: None,
+            cache_dirty: false,
+        }
+    }
+}
+
+impl AdbOutputBuffer {
+    pub fn with_initial(line: OutputLine) -> Self {
+        let mut buf = Self::default();
+        buf.push_line(line);
+        buf
+    }
+
+    pub fn push_line(&mut self, line: OutputLine) {
+        self.bytes = self.bytes.saturating_add(line.text.len());
+        self.lines.push_back(line);
+        while self.lines.len() > MAX_OUTPUT_LINES
+            || (self.lines.len() > 1 && self.bytes > MAX_OUTPUT_BYTES)
+        {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.text.len());
+                self.truncated = true;
+            }
+        }
+        self.cache_dirty = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.bytes = 0;
+        self.truncated = false;
+        self.rows_cache = Arc::new(Vec::new());
+        self.widest_idx = None;
+        self.cache_dirty = false;
+    }
+
+    pub fn ensure_cache(&mut self) -> (Arc<Vec<OutputLine>>, Option<usize>) {
+        if self.cache_dirty {
+            let rows: Vec<OutputLine> = self.lines.iter().cloned().collect();
+            self.widest_idx = widest_output_line_index(&rows);
+            self.rows_cache = Arc::new(rows);
+            self.cache_dirty = false;
+        }
+        (self.rows_cache.clone(), self.widest_idx)
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn join_text(&self) -> String {
+        self.lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
 
 const ADB_WINDOW_WIDTH: f32 = 1060.0;
 const ADB_WINDOW_HEIGHT: f32 = 720.0;
@@ -425,5 +517,57 @@ mod tests {
             toggle_catalog_favorite_ids(&mut favs, &format!("cmd_{i}"));
         }
         assert_eq!(favs.len(), MAX_CATALOG_FAVORITES);
+    }
+
+    #[test]
+    fn adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line() {
+        // 1. Line count eviction (> MAX_OUTPUT_LINES = 5,000)
+        let mut buf = AdbOutputBuffer::default();
+        for i in 0..(MAX_OUTPUT_LINES + 50) {
+            buf.push_line(OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: format!("line-{i}"),
+            });
+        }
+        assert_eq!(buf.len(), MAX_OUTPUT_LINES);
+        assert!(buf.is_truncated());
+        let (rows, widest) = buf.ensure_cache();
+        assert_eq!(rows.len(), MAX_OUTPUT_LINES);
+        assert_eq!(rows.first().unwrap().text, "line-50");
+        assert_eq!(
+            rows.last().unwrap().text,
+            format!("line-{}", MAX_OUTPUT_LINES + 49)
+        );
+        assert!(widest.is_some());
+
+        // 2. Byte budget eviction (> MAX_OUTPUT_BYTES = 512 KiB)
+        buf.clear();
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.total_bytes(), 0);
+        assert!(!buf.is_truncated());
+
+        let chunk = "x".repeat(16 * 1024);
+        for i in 0..48 {
+            buf.push_line(OutputLine {
+                stream: OutputStreamKind::Stdout,
+                text: format!("{i:02}:{chunk}"),
+            });
+        }
+        assert!(buf.is_truncated());
+        assert!(buf.total_bytes() <= MAX_OUTPUT_BYTES);
+        assert!(buf.len() >= 30 && buf.len() < 48);
+        let (byte_rows, _) = buf.ensure_cache();
+        assert!(byte_rows.last().unwrap().text.starts_with("47:"));
+
+        // 3. Single line exceeding MAX_OUTPUT_BYTES is retained as the sole entry (len > 1 guard)
+        buf.clear();
+        let huge = "H".repeat(MAX_OUTPUT_BYTES + 1024);
+        buf.push_line(OutputLine {
+            stream: OutputStreamKind::Stdout,
+            text: huge.clone(),
+        });
+        assert_eq!(buf.len(), 1);
+        assert!(!buf.is_truncated());
+        assert_eq!(buf.join_text().len(), huge.len());
     }
 }

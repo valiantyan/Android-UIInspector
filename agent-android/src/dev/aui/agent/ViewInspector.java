@@ -289,13 +289,13 @@ public final class ViewInspector {
         return item;
     }
 
-    private static String layoutModeEnum(int lpDim) {
+    static String layoutModeEnum(int lpDim) {
         if (lpDim == ViewGroup.LayoutParams.MATCH_PARENT) return "MATCH_PARENT";
         if (lpDim == ViewGroup.LayoutParams.WRAP_CONTENT) return "WRAP_CONTENT";
         return "FIXED";
     }
 
-    private static String formatGravity(int g) {
+    static String formatGravity(int g) {
         if (g == Gravity.NO_GRAVITY) return "NO_GRAVITY";
         StringBuilder sb = new StringBuilder();
         int h = g & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;
@@ -319,6 +319,10 @@ public final class ViewInspector {
     }
 
     private static String extractConstraintSummary(ViewGroup.LayoutParams lp) {
+        return extractConstraintSummaryFromObject(lp);
+    }
+
+    static String extractConstraintSummaryFromObject(Object lp) {
         String[] fields = new String[]{
                 "leftToLeft", "leftToRight", "rightToLeft", "rightToRight",
                 "startToStart", "startToEnd", "endToStart", "endToEnd",
@@ -633,9 +637,13 @@ public final class ViewInspector {
     }
 
     private static void collectCustomProperties(View view, JSONArray props) {
-        for (CustomPropPair pair : resolveCustomPropPairs(view.getClass())) {
+        collectCustomPropertiesFromObject(view, props);
+    }
+
+    static void collectCustomPropertiesFromObject(Object target, JSONArray props) {
+        for (CustomPropPair pair : resolveCustomPropPairs(target.getClass())) {
             try {
-                Object val = pair.getter.invoke(view);
+                Object val = pair.getter.invoke(target);
                 if (val == null) continue;
                 String key = "custom:" + pair.propName;
                 if ((pair.retType == int.class || pair.retType == Integer.class) && pair.looksLikeColor) {

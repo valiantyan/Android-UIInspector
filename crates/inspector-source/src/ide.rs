@@ -1,9 +1,17 @@
 use crate::resolve::SourceLocation;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdeLaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    pub wait_for_exit: bool,
+}
 
 pub fn detect_default_ide() -> Option<PathBuf> {
     detect_installed_ides().into_iter().next()
@@ -66,8 +74,11 @@ pub fn detect_installed_ides() -> Vec<PathBuf> {
     found
 }
 
-/// Launches the configured IDE at `loc`, validating existence and reaping child handles to avoid zombies.
-pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
+/// Constructs the pure OS process invocation for opening `loc` in `ide_path` without spawning.
+pub(crate) fn build_ide_launch_spec(
+    ide_path: &Path,
+    loc: &SourceLocation,
+) -> io::Result<IdeLaunchSpec> {
     if !ide_path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -92,45 +103,56 @@ pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
 
         // 1. JetBrains IDEs (Android Studio, IntelliJ IDEA, Fleet, RustRover, etc.)
         if let Some(jb_bin) = find_jetbrains_launcher(ide_path) {
-            return run_cli_reaped(Command::new(jb_bin).args([
-                "--line",
-                &line_str,
-                file_str.as_ref(),
-            ]));
+            return Ok(IdeLaunchSpec {
+                program: jb_bin,
+                args: vec![
+                    OsString::from("--line"),
+                    OsString::from(line_str),
+                    loc.path.as_os_str().to_os_string(),
+                ],
+                wait_for_exit: false,
+            });
         }
 
         // 2. VS Code / Cursor / Windsurf / Trae / Antigravity CLI inside Resources/app/bin/
         if let Some(vsc_cli) = find_vscode_family_cli(ide_path) {
-            return run_cli_reaped(Command::new(vsc_cli).args(["-g", &file_with_line]));
+            return Ok(IdeLaunchSpec {
+                program: vsc_cli,
+                args: vec![OsString::from("-g"), OsString::from(file_with_line)],
+                wait_for_exit: false,
+            });
         }
 
         // 3. Zed (`Contents/MacOS/cli`)
         let zed_cli = ide_path.join("Contents/MacOS/cli");
         if lower_name.contains("zed") && zed_cli.is_file() {
-            return run_cli_reaped(Command::new(zed_cli).arg(&file_with_line));
+            return Ok(IdeLaunchSpec {
+                program: zed_cli,
+                args: vec![OsString::from(file_with_line)],
+                wait_for_exit: false,
+            });
         }
 
         // 4. Sublime Text (`Contents/SharedSupport/bin/subl`)
         let subl = ide_path.join("Contents/SharedSupport/bin/subl");
         if subl.is_file() {
-            return run_cli_reaped(Command::new(subl).arg(&file_with_line));
+            return Ok(IdeLaunchSpec {
+                program: subl,
+                args: vec![OsString::from(file_with_line)],
+                wait_for_exit: false,
+            });
         }
 
         // 5. Generic macOS `.app` fallback via `open -a`
-        let output = Command::new("open")
-            .arg("-a")
-            .arg(ide_path)
-            .arg(loc.path.as_os_str())
-            .output()?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(io::Error::other(if err.is_empty() {
-                format!("open -a {} failed ({})", ide_path.display(), output.status)
-            } else {
-                err
-            }));
-        }
-        return Ok(());
+        return Ok(IdeLaunchSpec {
+            program: PathBuf::from("open"),
+            args: vec![
+                OsString::from("-a"),
+                ide_path.as_os_str().to_os_string(),
+                loc.path.as_os_str().to_os_string(),
+            ],
+            wait_for_exit: true,
+        });
     }
 
     // Direct CLI executable chosen by user: dispatch flag conventions by basename
@@ -138,8 +160,7 @@ pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let mut cmd = Command::new(ide_path);
-    if matches!(
+    let args = if matches!(
         bin_name.as_str(),
         "studio"
             | "studio64"
@@ -154,7 +175,11 @@ pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
             | "rustrover"
             | "rider"
     ) {
-        cmd.args(["--line", &line_str, file_str.as_ref()]);
+        vec![
+            OsString::from("--line"),
+            OsString::from(line_str),
+            loc.path.as_os_str().to_os_string(),
+        ]
     } else if matches!(
         bin_name.as_str(),
         "code"
@@ -166,10 +191,35 @@ pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
             | "codium"
             | "fleet"
     ) {
-        cmd.args(["-g", &file_with_line]);
+        vec![OsString::from("-g"), OsString::from(file_with_line)]
     } else {
-        cmd.arg(&file_with_line);
+        vec![OsString::from(file_with_line)]
+    };
+
+    Ok(IdeLaunchSpec {
+        program: ide_path.to_path_buf(),
+        args,
+        wait_for_exit: false,
+    })
+}
+
+/// Launches the configured IDE at `loc`, validating existence and reaping child handles to avoid zombies.
+pub fn open_in_ide(ide_path: &Path, loc: &SourceLocation) -> io::Result<()> {
+    let spec = build_ide_launch_spec(ide_path, loc)?;
+    if spec.wait_for_exit {
+        let output = Command::new(&spec.program).args(&spec.args).output()?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(io::Error::other(if err.is_empty() {
+                format!("open -a {} failed ({})", ide_path.display(), output.status)
+            } else {
+                err
+            }));
+        }
+        return Ok(());
     }
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
     run_cli_reaped(&mut cmd)
 }
 
@@ -272,5 +322,132 @@ mod tests {
             completed,
             "child deadlocked writing >64KB to stderr (pipe must be Stdio::null())"
         );
+    }
+
+    #[test]
+    fn builds_pure_launch_commands_across_ide_families_and_paths_with_spaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "aui_ide_cmd_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_file = dir.join("My Android App/Main Activity 中文.kt");
+        let loc = SourceLocation {
+            path: target_file.clone(),
+            line: 42,
+            reason: "Class".into(),
+        };
+        let expected_file_with_line = format!("{}:42", target_file.display());
+
+        // Missing IDE path -> NotFound
+        let err = build_ide_launch_spec(&dir.join("Missing.app"), &loc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 1. JetBrains .app bundle (Android Studio)
+        let as_app = dir.join("Android Studio.app");
+        let as_bin = as_app.join("Contents/MacOS/studio");
+        fs::create_dir_all(as_bin.parent().unwrap()).unwrap();
+        fs::write(&as_bin, "").unwrap();
+        let jb_spec = build_ide_launch_spec(&as_app, &loc).unwrap();
+        assert_eq!(jb_spec.program, as_bin);
+        assert_eq!(
+            jb_spec.args,
+            vec![
+                OsString::from("--line"),
+                OsString::from("42"),
+                target_file.as_os_str().to_os_string(),
+            ]
+        );
+        assert!(!jb_spec.wait_for_exit);
+
+        // 2. VS Code family .app bundle (Cursor)
+        let cursor_app = dir.join("Cursor.app");
+        let cursor_bin = cursor_app.join("Contents/Resources/app/bin/cursor");
+        fs::create_dir_all(cursor_bin.parent().unwrap()).unwrap();
+        fs::write(&cursor_bin, "").unwrap();
+        let vsc_spec = build_ide_launch_spec(&cursor_app, &loc).unwrap();
+        assert_eq!(vsc_spec.program, cursor_bin);
+        assert_eq!(
+            vsc_spec.args,
+            vec![
+                OsString::from("-g"),
+                OsString::from(&expected_file_with_line)
+            ]
+        );
+
+        // 3. Zed .app bundle
+        let zed_app = dir.join("Zed.app");
+        let zed_bin = zed_app.join("Contents/MacOS/cli");
+        fs::create_dir_all(zed_bin.parent().unwrap()).unwrap();
+        fs::write(&zed_bin, "").unwrap();
+        let zed_spec = build_ide_launch_spec(&zed_app, &loc).unwrap();
+        assert_eq!(zed_spec.program, zed_bin);
+        assert_eq!(
+            zed_spec.args,
+            vec![OsString::from(&expected_file_with_line)]
+        );
+
+        // 4. Sublime Text .app bundle
+        let subl_app = dir.join("Sublime Text.app");
+        let subl_bin = subl_app.join("Contents/SharedSupport/bin/subl");
+        fs::create_dir_all(subl_bin.parent().unwrap()).unwrap();
+        fs::write(&subl_bin, "").unwrap();
+        let subl_spec = build_ide_launch_spec(&subl_app, &loc).unwrap();
+        assert_eq!(subl_spec.program, subl_bin);
+        assert_eq!(
+            subl_spec.args,
+            vec![OsString::from(&expected_file_with_line)]
+        );
+
+        // 5. Generic .app bundle fallback -> `open -a <app> <file>`
+        let generic_app = dir.join("My Custom Editor.app");
+        fs::create_dir_all(&generic_app).unwrap();
+        let gen_spec = build_ide_launch_spec(&generic_app, &loc).unwrap();
+        assert_eq!(gen_spec.program, PathBuf::from("open"));
+        assert_eq!(
+            gen_spec.args,
+            vec![
+                OsString::from("-a"),
+                generic_app.as_os_str().to_os_string(),
+                target_file.as_os_str().to_os_string(),
+            ]
+        );
+        assert!(gen_spec.wait_for_exit);
+
+        // 6. Direct CLI binaries (JetBrains, VSCode family, generic)
+        let idea_cli = dir.join("idea64.exe");
+        fs::write(&idea_cli, "").unwrap();
+        let idea_spec = build_ide_launch_spec(&idea_cli, &loc).unwrap();
+        assert_eq!(
+            idea_spec.args,
+            vec![
+                OsString::from("--line"),
+                OsString::from("42"),
+                target_file.as_os_str().to_os_string(),
+            ]
+        );
+
+        let windsurf_cli = dir.join("windsurf");
+        fs::write(&windsurf_cli, "").unwrap();
+        let ws_spec = build_ide_launch_spec(&windsurf_cli, &loc).unwrap();
+        assert_eq!(
+            ws_spec.args,
+            vec![
+                OsString::from("-g"),
+                OsString::from(&expected_file_with_line)
+            ]
+        );
+
+        let custom_cli = dir.join("nvim");
+        fs::write(&custom_cli, "").unwrap();
+        let nv_spec = build_ide_launch_spec(&custom_cli, &loc).unwrap();
+        assert_eq!(nv_spec.args, vec![OsString::from(&expected_file_with_line)]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

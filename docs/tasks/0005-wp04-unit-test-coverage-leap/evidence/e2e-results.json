@@ -1,0 +1,31 @@
+{
+  "runner": "command",
+  "command": "./scripts/e2e-project.sh docs/tasks/0005-wp04-unit-test-coverage-leap",
+  "executed_at": "2026-12-30T13:53:00Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Java Host-JVM AgentPureSelfTest 407 条断言全通过，产出快照/网络/二进制 FrameIo 3 份契约夹具"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "Rust 全工作区离线单测（118 条测试含 Java→Rust 二进制帧互操作反向解码与全部 WP-04 高危模块）100% 通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Host C test_jvmti_loader_host.c 在 ASan+UBSan 严格编译与 UBSan+GuardMalloc 运行零错误通过，三架构 .so 均保持 16KB 页对齐与零业务 @plt"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "全量项目质量门禁 ./scripts/check-project.sh（Host C 消毒器、Host-JVM、Rust 全工作区单测、LOC 基线、版本同步、rustfmt、clippy）一次全绿通过"
+    }
+  ]
+}

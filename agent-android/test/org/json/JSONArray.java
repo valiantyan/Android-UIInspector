@@ -48,6 +48,11 @@ public class JSONArray {
         return items.get(index);
     }
 
+    public JSONObject optJSONObject(int index) {
+        Object v = opt(index);
+        return (v instanceof JSONObject) ? (JSONObject) v : null;
+    }
+
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();

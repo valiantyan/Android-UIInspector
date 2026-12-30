@@ -387,4 +387,118 @@ mod tests {
         assert_eq!(btn.bounds.height(), 120);
         assert!(btn.properties.iter().all(|p| !p.editable));
     }
+
+    #[test]
+    fn rejects_malformed_xml_and_handles_bounds_and_escaped_attributes() {
+        // extract_xml_slice negatives
+        assert_eq!(extract_xml_slice(""), None);
+        assert_eq!(extract_xml_slice("ERROR: could not get idle state"), None);
+        assert_eq!(extract_xml_slice("<hierarchy><node/>"), None);
+        assert_eq!(extract_xml_slice("</hierarchy><hierarchy>"), None);
+
+        // Malformed / unclosed XML returns InvalidData without panic
+        let err = parse_uiautomator_xml(
+            "<hierarchy><node bounds=\"[0,0][10,10]\"></hierarchy>",
+            "p",
+            1,
+            1080,
+            2400,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // parse_bounds edge cases: valid, whitespace, negative, reversed, i32 overflow, malformed
+        assert_eq!(
+            parse_bounds(" [-10,-20][100,200] "),
+            Some(Rect {
+                left: -10,
+                top: -20,
+                right: 100,
+                bottom: 200
+            })
+        );
+        let reversed = parse_bounds("[500,600][100,200]").unwrap();
+        assert_eq!(reversed.width(), 0);
+        assert_eq!(reversed.height(), 0);
+        for bad in [
+            "",
+            "[0,0][100]",
+            "[0,0](100,100)",
+            "(0,0][100,100)",
+            "[0,0][100,100)",
+            "0,0][100,100",
+            "[999999999999,0][10,10]",
+            "[a,0][10,10]",
+            "0,0,10,10",
+        ] {
+            assert_eq!(parse_bounds(bad), None, "expected None for bounds {bad:?}");
+        }
+
+        // Escaped XML entities, content-desc fallback, visible-to-user=false, missing optional attrs
+        let xml = concat!(
+            "<hierarchy rotation=\"0\">",
+            "<node class=\"android.widget.LinearLayout\" package=\"\" bounds=\"[0,0][1080,2400]\">",
+            "<node text=\"A &amp; B &lt;3&gt; &quot;ok&quot; &#39;hi&#39;\" resource-id=\"com.demo:id/lbl\" class=\"android.widget.TextView\" bounds=\"[10,20][210,70]\" />",
+            "<node text=\"\" content-desc=\"Close &amp; Back\" visible-to-user=\"false\" bounds=\"invalid\" />",
+            "</node>",
+            "</hierarchy>"
+        );
+        let snap = parse_uiautomator_xml(xml, "com.fallback.pkg", 7, 1080, 2400).unwrap();
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.windows[0].title, "com.fallback.pkg");
+        let lbl = &snap.windows[0].root.children[0];
+        assert_eq!(lbl.text_preview.as_deref(), Some("A & B <3> \"ok\" 'hi'"));
+        assert_eq!(lbl.res_id_name.as_deref(), Some("lbl"));
+        assert!(lbl.visible);
+
+        let hidden = &snap.windows[0].root.children[1];
+        assert_eq!(hidden.class_name, "android.view.View");
+        assert_eq!(hidden.text_preview.as_deref(), Some("Close & Back"));
+        assert_eq!(hidden.content_desc.as_deref(), Some("Close & Back"));
+        assert!(!hidden.visible);
+        assert_eq!(hidden.bounds, Rect::default());
+    }
+
+    #[test]
+    fn handles_empty_multi_window_deep_hierarchies_and_png_headers() {
+        // 1. Empty hierarchy -> 0 windows
+        let empty = parse_uiautomator_xml("<hierarchy/>", "com.demo", 1, 1080, 2400).unwrap();
+        assert!(empty.windows.is_empty());
+
+        // 2. Multiple top-level windows + 50-level deep nesting
+        let mut deep =
+            String::from("<hierarchy><node package=\"com.a\" bounds=\"[0,0][100,100]\"/>");
+        for _ in 0..50 {
+            deep.push_str("<node package=\"com.b\" bounds=\"[0,0][100,100]\">");
+        }
+        for _ in 0..50 {
+            deep.push_str("</node>");
+        }
+        deep.push_str("</hierarchy>");
+        let snap = parse_uiautomator_xml(&deep, "com.demo", 2, 1080, 2400).unwrap();
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.windows[0].title, "com.a");
+        assert_eq!(snap.windows[1].title, "com.b");
+        let mut cur = &snap.windows[1].root;
+        let mut depth = 1usize;
+        while let Some(child) = cur.children.first() {
+            assert_eq!(child.node_id, cur.node_id + 1);
+            cur = child;
+            depth += 1;
+        }
+        assert_eq!(depth, 50);
+
+        // 3. PNG IHDR dimension parsing
+        let mut valid_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        valid_png.extend_from_slice(&1080u32.to_be_bytes());
+        valid_png.extend_from_slice(&2400u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&valid_png), Some((1080, 2400)));
+        assert_eq!(parse_png_dimensions(&valid_png[..20]), None);
+        assert_eq!(parse_png_dimensions(b"not a png header at all!!"), None);
+
+        let mut zero_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        zero_png.extend_from_slice(&0u32.to_be_bytes());
+        zero_png.extend_from_slice(&2400u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&zero_png), None);
+    }
 }

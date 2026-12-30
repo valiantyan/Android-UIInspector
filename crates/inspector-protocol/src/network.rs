@@ -1118,4 +1118,49 @@ mod tests {
         rec.write_curl_to(&mut streamed).expect("stream curl");
         assert_eq!(formatted.as_bytes(), streamed.as_slice());
     }
+
+    #[test]
+    fn shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes() {
+        // Single-line quoting: plain ASCII, single quote, non-ASCII UTF-8 (CJK + emoji)
+        assert_eq!(shell_quote_single_line("simple"), "'simple'");
+        assert_eq!(shell_quote_single_line("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote_single_line("你好 🚀"), "'你好 🚀'");
+
+        // Single-line quoting switches to $'...' on control chars (NUL, 0x01, 0x1f, DEL, CR/LF/TAB)
+        assert_eq!(
+            shell_quote_single_line("a\0b\x01c\x1fd\x7fe\t\r\n\\'中文"),
+            "$'a\\x00b\\x01c\\x1fd\\x7fe\\t\\r\\n\\\\\\'中文'"
+        );
+
+        // Multiline quoting keeps \n and \t in readable POSIX single quotes, but switches to $'...' for CR/NUL/BEL/DEL
+        assert_eq!(
+            shell_quote_multiline("line1\n\t中文'🚀"),
+            "'line1\n\t中文'\\''🚀'"
+        );
+        assert_eq!(
+            shell_quote_multiline("bad\r\n\x07\0\x7f"),
+            "$'bad\\r\\n\\x07\\x00\\x7f'"
+        );
+
+        // Header injection (CR/LF/NUL inside header name or value) is stripped cleanly in format_curl
+        let mut rec = sample_record();
+        rec.request_headers = vec![HttpHeader {
+            name: "X-Custom\r\nEvil".into(),
+            value: "val\0\r\nX-Injected: 1".into(),
+        }];
+        rec.request_body = Some("{\"k\":\"中文 🚀\"}".into());
+        let curl = rec.format_curl();
+        assert!(curl.contains("--header 'X-CustomEvil: valX-Injected: 1'"));
+        assert!(!curl.contains('\r'));
+        assert!(!curl.contains('\0'));
+        assert!(curl.contains("中文 🚀"));
+
+        // format_byte_size boundaries
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(1023), "1023 B");
+        assert_eq!(format_byte_size(1024), "1.0 KB");
+        assert_eq!(format_byte_size(1024 * 1024 - 1), "1024.0 KB");
+        assert_eq!(format_byte_size(1024 * 1024), "1.00 MB");
+        assert_eq!(format_byte_size(5 * 1024 * 1024 + 512 * 1024), "5.50 MB");
+    }
 }

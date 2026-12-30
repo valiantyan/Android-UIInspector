@@ -1,0 +1,25 @@
+[e2e-project] step=native-c-sanitizer-and-elf-verify mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; ./scripts/build-agent.sh; NDK_DIR="$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"/ndk/* | sort -V | tail -n 1)"; TOOLCHAIN="$(ls -d "$NDK_DIR"/toolchains/llvm/prebuilt/*/bin | head -n 1)"; for so in assets/agent/libaui_loader_*.so; do echo "VERIFY $so"; "$TOOLCHAIN/llvm-readelf" -l "$so" | grep '"'"'LOAD'"'"' | grep -q '"'"'0x4000'"'"'; "$TOOLCHAIN/llvm-readelf" --dyn-syms "$so" | grep -q '"'"'Agent_OnAttach'"'"'; PLT="$("$TOOLCHAIN/llvm-objdump" -d "$so" | awk '"'"'/<(Agent_OnAttach|load_and_start|init_jvmti|native_find_instances_of_class|native_get_static_object_field|tag_instance_callback|register_native_bridge|get_app_class_loader)>:/{in_fn=1} /^$/{in_fn=0} in_fn && /@plt/{print}'"'"')"; test -z "$PLT"; echo "ELF_OK $so"; done; JDK_INC="$(/usr/libexec/java_home)/include"; clang -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -pthread -I"$JDK_INC" -I"$JDK_INC/darwin" agent-native/test_jvmti_loader_host.c -o target/agent-native-host-asan; echo '"'"'ASAN_UBSAN_COMPILE_OK'"'"'; clang -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -fsanitize=undefined -fstack-protector-strong -pthread -I"$JDK_INC" -I"$JDK_INC/darwin" agent-native/test_jvmti_loader_host.c -o target/agent-native-host-run; DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib MallocScribble=1 MallocPreScribble=1 ./target/agent-native-host-run'
+[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)...
+[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex...
+注: /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+-rw-r--r--@ 1 yanhao  staff   172K 12月 30 21:52 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/aui_agent.dex
+-rwxr-xr-x@ 1 yanhao  staff    14K 12月 30 21:52 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_arm64-v8a.so
+-rwxr-xr-x@ 1 yanhao  staff   9.3K 12月 30 21:52 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_armeabi-v7a.so
+-rwxr-xr-x@ 1 yanhao  staff    10K 12月 30 21:52 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_x86_64.so
+VERIFY assets/agent/libaui_loader_arm64-v8a.so
+ELF_OK assets/agent/libaui_loader_arm64-v8a.so
+VERIFY assets/agent/libaui_loader_armeabi-v7a.so
+ELF_OK assets/agent/libaui_loader_armeabi-v7a.so
+VERIFY assets/agent/libaui_loader_x86_64.so
+ELF_OK assets/agent/libaui_loader_x86_64.so
+ASAN_UBSAN_COMPILE_OK
+GuardMalloc[agent-native-host-run-85334]: Allocations will be placed on 16 byte boundaries.
+GuardMalloc[agent-native-host-run-85334]:  - Some buffer overruns may not be noticed.
+GuardMalloc[agent-native-host-run-85334]:  - Applications using vector instructions (e.g., SSE) should work.
+GuardMalloc[agent-native-host-run-85334]: version 064578.81.1
+test_jvmti_loader_host passed (5 test suites, UBSan+GuardMalloc)
+
+[e2e-project] exit_code=0

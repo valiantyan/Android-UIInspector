@@ -138,7 +138,6 @@ if [[ "$NEEDS_BUILD" -eq 1 ]]; then
   ./scripts/build-agent.sh
 fi
 
-echo "==> Running host-side Java agent pure-logic self-tests"
 DEFAULT_SDK="$HOME/Library/Android/sdk"
 if [[ ! -d "$DEFAULT_SDK" && -d "$HOME/Android/Sdk" ]]; then
   DEFAULT_SDK="$HOME/Android/Sdk"
@@ -158,10 +157,78 @@ if [[ -z "$JAVAC" || ! -x "$JAVAC" || -z "$JAVA" || ! -x "$JAVA" || ! -f "$ANDRO
   echo "error: javac/java/android.jar required for host-side AgentPureSelfTest (ANDROID_SDK=$ANDROID_SDK)" >&2
   exit 1
 fi
+
+echo "==> Running host-side C native loader sanitizer tests"
+HOST_CC="${CC:-$(command -v clang || command -v cc || true)}"
+JDK_INCLUDE=""
+for cand in \
+  "${JAVA_HOME:-}/include" \
+  "$(/usr/libexec/java_home 2>/dev/null || true)/include" \
+  "$(cd "$(dirname "$JAVAC")/.." 2>/dev/null && pwd)/include"; do
+  if [[ -f "$cand/jvmti.h" && -f "$cand/jni.h" ]]; then
+    JDK_INCLUDE="$cand"
+    break
+  fi
+done
+if [[ -z "$HOST_CC" || ! -x "$HOST_CC" || -z "$JDK_INCLUDE" ]]; then
+  echo "error: host C compiler (clang/cc) and JDK jni.h/jvmti.h required for agent-native/test_jvmti_loader_host.c" >&2
+  exit 1
+fi
+JDK_PLATFORM_INCLUDE="$JDK_INCLUDE/linux"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  JDK_PLATFORM_INCLUDE="$JDK_INCLUDE/darwin"
+fi
+if [[ ! -d "$JDK_PLATFORM_INCLUDE" ]]; then
+  echo "error: JDK platform include directory not found: $JDK_PLATFORM_INCLUDE" >&2
+  exit 1
+fi
+NATIVE_HOST_BIN="$ROOT_DIR/target/agent-native-host-test"
+NATIVE_HOST_PROBE_SRC="$ROOT_DIR/target/asan-probe.c"
+NATIVE_HOST_PROBE_BIN="$ROOT_DIR/target/asan-probe"
+mkdir -p "$ROOT_DIR/target"
+"$HOST_CC" -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
+  -fsanitize=address,undefined -pthread \
+  -I"$JDK_INCLUDE" -I"$JDK_PLATFORM_INCLUDE" \
+  "$ROOT_DIR/agent-native/test_jvmti_loader_host.c" \
+  -o "$NATIVE_HOST_BIN"
+printf 'int main(void){return 0;}\n' > "$NATIVE_HOST_PROBE_SRC"
+ASAN_RUNTIME_OK=0
+if "$HOST_CC" -fsanitize=address,undefined "$NATIVE_HOST_PROBE_SRC" -o "$NATIVE_HOST_PROBE_BIN" 2>/dev/null; then
+  if python3 - "$NATIVE_HOST_PROBE_BIN" <<'PY'
+import subprocess, sys
+try:
+    rc = subprocess.run([sys.argv[1]], timeout=3, check=False).returncode
+    sys.exit(0 if rc == 0 else 1)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+PY
+  then
+    ASAN_RUNTIME_OK=1
+  fi
+fi
+rm -f "$NATIVE_HOST_PROBE_SRC" "$NATIVE_HOST_PROBE_BIN"
+if [[ "$ASAN_RUNTIME_OK" -eq 1 ]]; then
+  "$NATIVE_HOST_BIN"
+else
+  echo "    warn: host ASan runtime failed/deadlocked during dyld init probe (known macOS 27 + CLT 17 issue); ASan+UBSan compilation succeeded, executing with UBSan + stack-protector + GuardMalloc" >&2
+  "$HOST_CC" -std=c11 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer \
+    -fsanitize=undefined -fstack-protector-strong -pthread \
+    -I"$JDK_INCLUDE" -I"$JDK_PLATFORM_INCLUDE" \
+    "$ROOT_DIR/agent-native/test_jvmti_loader_host.c" \
+    -o "$NATIVE_HOST_BIN"
+  if [[ -f /usr/lib/libgmalloc.dylib ]]; then
+    DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib MallocScribble=1 MallocPreScribble=1 "$NATIVE_HOST_BIN"
+  else
+    MallocGuardEdges=1 MallocScribble=1 MallocPreScribble=1 "$NATIVE_HOST_BIN"
+  fi
+fi
+
+echo "==> Running host-side Java agent pure-logic self-tests"
 AGENT_TEST_DIR="$ROOT_DIR/target/agent-test-classes"
 AGENT_TEST_SHIM_DIR="$ROOT_DIR/target/agent-test-shim-classes"
 CONTRACT_JSON="$AGENT_TEST_DIR/snapshot_contract.json"
 NET_CONTRACT_JSON="$AGENT_TEST_DIR/network_contract.json"
+FRAME_CONTRACT_BIN="$AGENT_TEST_DIR/frame_contract.bin"
 rm -rf "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
 mkdir -p "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
 TEST_JAVA_FILES=()
@@ -176,7 +243,7 @@ done < <(find "$ROOT_DIR/agent-android/test/org" -name '*.java' -print0)
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$AGENT_TEST_DIR" "${TEST_JAVA_FILES[@]}"
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -d "$AGENT_TEST_SHIM_DIR" "${SHIM_JAVA_FILES[@]}"
 # Prepend test-only org.json runtime shim ahead of android.jar stub classes on Host-JVM execution.
-"$JAVA" -cp "$AGENT_TEST_SHIM_DIR:$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON"
+"$JAVA" -cp "$AGENT_TEST_SHIM_DIR:$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON" "$FRAME_CONTRACT_BIN"
 
 echo "==> Checking rustfmt"
 cargo fmt --all -- --check
@@ -190,6 +257,9 @@ if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx --find metal >/dev/null 
 fi
 
 echo "==> Running workspace unit tests (with Java->Rust contract fixtures)"
-AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" AUI_JAVA_NETWORK_CONTRACT_JSON="$NET_CONTRACT_JSON" cargo test --workspace
+AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" \
+AUI_JAVA_NETWORK_CONTRACT_JSON="$NET_CONTRACT_JSON" \
+AUI_JAVA_FRAME_CONTRACT_BIN="$FRAME_CONTRACT_BIN" \
+  cargo test --workspace
 
 echo "==> All checks passed"

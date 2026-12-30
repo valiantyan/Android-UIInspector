@@ -842,6 +842,120 @@ mod tests {
     }
 
     #[test]
+    fn format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback() {
+        let mut diffs = HashMap::new();
+        let insert = |m: &mut HashMap<(u64, String), EditDiffRecord>,
+                      id: u64,
+                      label: &str,
+                      key: &str,
+                      val: PropertyValue| {
+            m.insert(
+                (id, key.into()),
+                EditDiffRecord {
+                    node_id: id,
+                    node_label: label.into(),
+                    key: key.into(),
+                    original_raw: PropertyValue::Int(0),
+                    current_raw: val,
+                },
+            );
+        };
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "width",
+            PropertyValue::Int(300),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "height",
+            PropertyValue::Int(150),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_left",
+            PropertyValue::Int(24),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_top",
+            PropertyValue::Int(12),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_right",
+            PropertyValue::Int(36),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_bottom",
+            PropertyValue::Int(48),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "alpha",
+            PropertyValue::Float(0.65),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "bg_color",
+            PropertyValue::Color("#FF112233".into()),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "text_size_sp",
+            PropertyValue::Float(18.0),
+        );
+        // Unsupported keys ignored
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "visibility",
+            PropertyValue::String("GONE".into()),
+        );
+
+        let out = format_diff_as_compose(&diffs, 3.0);
+        let lines: Vec<&str> = out.lines().collect();
+        // Deterministic ordering: node 1 keys alphabetically, then node 2 keys alphabetically
+        assert_eq!(
+            lines,
+            vec![
+                ".alpha(0.65f)",
+                ".background(Color(0xFF112233))",
+                "fontSize = 18.sp",
+                ".height(50.dp) // Box @id/card",
+                ".padding(bottom = 16.dp)",
+                ".padding(start = 8.dp)",
+                ".padding(end = 12.dp)",
+                ".padding(top = 4.dp)",
+                ".width(100.dp) // Box @id/card",
+            ]
+        );
+
+        // Non-positive density falls back safely to 3.0 instead of dividing by zero
+        let fallback = format_diff_as_compose(&diffs, 0.0);
+        assert_eq!(fallback, out);
+    }
+
+    #[test]
     fn records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup() {
         use inspector_protocol::{NodeKind, Rect, UiNode, WindowKind, WindowNode};
 

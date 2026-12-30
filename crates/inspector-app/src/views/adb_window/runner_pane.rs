@@ -627,7 +627,7 @@ impl AdbWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = snap.p;
-        let line_count = self.output_lines.len();
+        let line_count = self.output.len();
         if self.pending_scroll_bottom && self.bottom_tab == BottomTab::Output {
             self.pending_scroll_bottom = false;
             if line_count > 0 {
@@ -638,9 +638,7 @@ impl AdbWindowView {
 
         let body: AnyElement = match self.bottom_tab {
             BottomTab::Output => {
-                self.ensure_output_cache();
-                let rows = self.output_rows_cache.clone();
-                let widest_idx = self.output_widest_idx;
+                let (rows, widest_idx) = self.output.ensure_cache();
                 div()
                     .id("adb-console-output-wrap")
                     .role(Role::Region)
@@ -849,7 +847,7 @@ impl AdbWindowView {
         };
 
         let hist_label = format!("执行历史 ({})", snap.history.len());
-        let trunc_badge = self.output_truncated.then_some("已截断旧行");
+        let trunc_badge = self.output.is_truncated().then_some("已截断旧行");
 
         panel_frame(p)
             .flex_1()
@@ -930,14 +928,9 @@ impl AdbWindowView {
                                 "btn-adb-copy-output",
                                 "复制输出",
                                 GlassBtnKind::Secondary,
-                                !self.output_lines.is_empty(),
+                                !self.output.is_empty(),
                                 cx.listener(|this, _, _, cx| {
-                                    let txt = this
-                                        .output_lines
-                                        .iter()
-                                        .map(|l| l.text.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
+                                    let txt = this.output.join_text();
                                     this.copy_text(txt, "控制台输出", cx);
                                 }),
                             ))

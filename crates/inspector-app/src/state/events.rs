@@ -45,6 +45,27 @@ pub(super) fn bridge_with_wake<T: Send + 'static>(
     rx
 }
 
+/// Pure helper encapsulating bounded logcat/ADB buffer retention (`MAX_ADB_LOGS`) and
+/// unread error filtering so event-loop accounting is directly unit-testable without GPUI.
+pub(super) fn push_adb_log_bounded(
+    logs: &mut std::collections::VecDeque<Arc<AdbLogEntry>>,
+    entry: AdbLogEntry,
+    target_pid: Option<u32>,
+    show_log_panel: bool,
+) -> bool {
+    let is_target_or_agent = entry.source != "logcat"
+        || entry.message.contains("AuiAgent")
+        || target_pid.is_none()
+        || entry.pid == target_pid;
+    let should_increment_unread =
+        entry.level == LogLevel::Error && !show_log_panel && is_target_or_agent;
+    logs.push_back(Arc::new(entry));
+    while logs.len() > MAX_ADB_LOGS {
+        logs.pop_front();
+    }
+    should_increment_unread
+}
+
 impl InspectorApp {
     pub fn push_adb_log(&mut self, level: LogLevel, source: &str, message: impl Into<String>) {
         self.push_adb_log_entry(AdbLogEntry {
@@ -58,19 +79,11 @@ impl InspectorApp {
 
     pub fn push_adb_log_entry(&mut self, entry: AdbLogEntry) {
         let target_pid = self.snapshot.as_ref().map(|s| s.pid);
-        let is_target_or_agent = entry.source != "logcat"
-            || entry.message.contains("AuiAgent")
-            || target_pid.is_none()
-            || entry.pid == target_pid;
-        if entry.level == LogLevel::Error && !self.show_log_panel && is_target_or_agent {
+        if push_adb_log_bounded(&mut self.adb_logs, entry, target_pid, self.show_log_panel) {
             self.unread_error_count += 1;
         }
         if self.show_log_panel {
             self.pending_log_scroll_bottom = true;
-        }
-        self.adb_logs.push_back(Arc::new(entry));
-        while self.adb_logs.len() > MAX_ADB_LOGS {
-            self.adb_logs.pop_front();
         }
     }
 
@@ -273,5 +286,101 @@ mod tests {
         assert_eq!(drained.last().unwrap().message, "crash line #299");
         // No redundant extra wake armed once the final partial batch (< 128) completed
         assert!(wake_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bridge_with_wake_forwards_in_order_and_coalesces_wakeups() {
+        use std::time::Duration;
+
+        let (raw_tx, raw_rx) = mpsc::channel::<usize>();
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let bridged = bridge_with_wake(raw_rx, wake_tx);
+
+        for i in 0..10 {
+            raw_tx.send(i).unwrap();
+        }
+        drop(raw_tx);
+
+        let mut received = Vec::new();
+        while let Ok(v) = bridged.recv_timeout(Duration::from_secs(2)) {
+            received.push(v);
+        }
+        assert_eq!(received, (0..10).collect::<Vec<_>>());
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "at least one coalesced wake fired"
+        );
+        assert!(wake_rx.try_recv().is_err(), "wake channel bounded to 1");
+    }
+
+    #[test]
+    fn push_adb_log_bounded_enforces_250_cap_and_filters_unread_errors_by_pid_and_panel() {
+        use std::collections::VecDeque;
+
+        let mut logs = VecDeque::new();
+        // Matching target PID error increments unread when panel closed
+        assert!(push_adb_log_bounded(
+            &mut logs,
+            sample_log(0),
+            Some(42),
+            false
+        ));
+        // Unrelated PID logcat error does NOT increment unread
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Error,
+                source: "logcat".into(),
+                pid: Some(999),
+                message: "other process crash".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+        // AuiAgent error ALWAYS counts regardless of PID
+        assert!(push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Error,
+                source: "logcat".into(),
+                pid: Some(999),
+                message: "E/AuiAgent(999): socket failed".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+        // Open panel suppresses unread error count
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            sample_log(1),
+            Some(42),
+            true
+        ));
+        // Non-error level never increments unread
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Warn,
+                source: "Session".into(),
+                pid: None,
+                message: "warn".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+
+        // Exceeding MAX_ADB_LOGS evicts oldest entries
+        for i in 0..(MAX_ADB_LOGS + 30) {
+            push_adb_log_bounded(&mut logs, sample_log(i), Some(42), true);
+        }
+        assert_eq!(logs.len(), MAX_ADB_LOGS);
+        assert_eq!(logs.front().unwrap().message, "crash line #30");
+        assert_eq!(
+            logs.back().unwrap().message,
+            format!("crash line #{}", MAX_ADB_LOGS + 29)
+        );
     }
 }
