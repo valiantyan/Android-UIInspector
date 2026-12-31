@@ -939,8 +939,7 @@ mod tests {
     struct TokenBucketWriter<W: Write> {
         inner: W,
         bytes_per_sec: f64,
-        start: Instant,
-        bytes_sent: u64,
+        next_ready: Instant,
     }
 
     impl<W: Write> TokenBucketWriter<W> {
@@ -948,8 +947,7 @@ mod tests {
             Self {
                 inner,
                 bytes_per_sec,
-                start: Instant::now(),
-                bytes_sent: 0,
+                next_ready: Instant::now(),
             }
         }
     }
@@ -957,11 +955,23 @@ mod tests {
     impl<W: Write> Write for TokenBucketWriter<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let n = self.inner.write(buf)?;
-            self.bytes_sent += n as u64;
-            let expected = Duration::from_secs_f64(self.bytes_sent as f64 / self.bytes_per_sec);
-            let elapsed = self.start.elapsed();
-            if expected > elapsed {
-                thread::sleep(expected - elapsed);
+            let wire_time = Duration::from_secs_f64(n as f64 / self.bytes_per_sec);
+            let now = Instant::now();
+            // Leaky-bucket pacing: cap idle burst credit at 0 and avoid macOS nanosleep
+            // timer-coalescing oversleep (which can stretch a 2.35ms sleep to 10ms+ on busy CI VMs).
+            let target = self.next_ready.max(now) + wire_time;
+            self.next_ready = target;
+            loop {
+                let current = Instant::now();
+                if current >= target {
+                    break;
+                }
+                let rem = target - current;
+                if rem > Duration::from_millis(1) {
+                    thread::sleep(Duration::from_micros(250));
+                } else {
+                    thread::yield_now();
+                }
             }
             Ok(n)
         }
@@ -1230,10 +1240,10 @@ mod tests {
         assert!(p2.used_delta, "second snapshot should use DeltaSnapshot");
         let _ = p2.into_complete(Duration::from_secs(2)).unwrap();
 
-        // 2. Flood concurrent heavy Bulk traffic (6 x 256 KB = 1.5 MB at 13.6 MB/s -> ~110ms)
+        // 2. Flood concurrent heavy Bulk traffic (10 x 256 KB = 2.5 MB at 13.6 MB/s -> ~185ms)
         let bulk_client = client.clone();
         let bulk_handle = thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..10 {
                 let p = bulk_client
                     .fetch_snapshot_progressive(None, true, true, Duration::from_secs(3))
                     .unwrap();
@@ -1245,9 +1255,9 @@ mod tests {
         // Give bulk traffic a brief head start so 32 KB chunks are actively in flight
         thread::sleep(Duration::from_millis(8));
 
-        // 3. Concurrently fire 25 high-priority GetNodeProperties + 2 single-request timeouts
-        let mut prop_latencies_ms = Vec::with_capacity(25);
-        for i in 0..25u64 {
+        // 3. Concurrently fire 100 high-priority GetNodeProperties + 2 single-request timeouts
+        let mut prop_latencies_ms = Vec::with_capacity(100);
+        for i in 0..100u64 {
             let t0 = Instant::now();
             let msg = client
                 .request_json(
@@ -1263,7 +1273,7 @@ mod tests {
             ));
             prop_latencies_ms.push(dt);
 
-            if i == 5 || i == 15 {
+            if i == 25 || i == 75 {
                 let err = client
                     .request_json(
                         &AgentRequest::GetNodeProperties { node_id: 9999 },
@@ -1273,7 +1283,7 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             }
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(1));
         }
 
         bulk_handle.join().unwrap();
@@ -1301,7 +1311,7 @@ mod tests {
 
         prop_latencies_ms.sort_by(|a, b| a.total_cmp(b));
         let p50 = prop_latencies_ms[prop_latencies_ms.len() / 2];
-        let p99 = prop_latencies_ms[(prop_latencies_ms.len() * 99) / 100];
+        let p99 = prop_latencies_ms[(prop_latencies_ms.len() * 99).div_ceil(100) - 1];
         let max = *prop_latencies_ms.last().unwrap();
         println!(
             "[WP-12 Mux 13.6MB/s] GetNodeProperties under heavy Bulk: p50={p50:.2}ms, p99={p99:.2}ms, max={max:.2}ms, cancels={}",
