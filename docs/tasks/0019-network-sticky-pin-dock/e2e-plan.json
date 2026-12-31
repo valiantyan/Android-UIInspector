@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "network-sticky-dock-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib -- --nocapture; echo 'T0019_AC01_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*sticky_pin_streams_live_lower_list_updates_inflight_and_survives_ring_buffer_eviction \\.\\.\\. ok)(?=[\\s\\S]*sticky_dock_height_clamps_drag_ratios_and_preserves_lower_list_floor \\.\\.\\. ok)(?=[\\s\\S]*sticky_dock_toggle_maximize_remembers_and_restores_prior_ratio \\.\\.\\. ok)(?=[\\s\\S]*response_viewport_height_clamps_between_single_row_and_max_height \\.\\.\\. ok)(?=[\\s\\S]*T0019_AC01_OK)",
+      "summary": "inspector-app 离线单元测试 102/102 全绿（覆盖吸顶固定防缓冲淘汰与 Pending 原地更新、下方实时流不冻结、分栏拖拽钳位与一键放大还原、以及普通卡片视口自适应响应高度）"
+    },
+    {
+      "id": "desktop-network-sticky-pin-dock-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-02"],
+      "test": "tests/network-sticky-pin-dock.e2e.ts",
+      "args": ["--reporter", "list"],
+      "timeout_sec": 240,
+      "pass_pattern": "(?=[\\s\\S]*docks pinned request at top with auto-expanded full-height response)(?=[\\s\\S]*1 passed)",
+      "summary": "桌面真机 E2E 通过：吸顶槽自动展开响应、一键放大突破 380px 并可还原、下方新流量实时流入且吸顶不跳动、搜索不隐藏固定项、切换固定与取消固定全部实测通过"
+    },
+    {
+      "id": "desktop-network-curl-window-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-03"],
+      "test": "tests/network-curl-window.e2e.ts",
+      "args": ["--reporter", "list"],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*pins list to prevent live drift)(?=[\\s\\S]*searches strictly by URL)(?=[\\s\\S]*exports captured requests to real JSON, TXT, and Excel files)(?=[\\s\\S]*3 passed)",
+      "summary": "既有网络请求窗口桌面 E2E 3/3 全绿回归：URL 检索高亮跳转、cURL 展开复制、JSON 树折叠与格式化复制、JSON/TXT/Excel 导出全部通过"
+    },
+    {
+      "id": "full-ci-quality-gate",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; CI=true ./scripts/check-project.sh; echo 'T0019_AC04_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*T0019_AC04_OK)",
+      "summary": "CI=true ./scripts/check-project.sh 全绿（store.rs 仅减不增基线、全仓生产文件 < 1,000 行、AgentPureSelfTest、cargo fmt、cargo clippy -D warnings、cargo test --workspace）"
+    }
+  ]
+}

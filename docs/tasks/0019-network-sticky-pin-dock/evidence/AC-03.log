@@ -1,0 +1,21 @@
+[e2e-project] step=desktop-network-curl-window-regression mode=desktop ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/network-curl-window.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-network-curl-window-regression-rt7d8hie
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cd6d-81e1-7a08-bcf2-139c4b59c5cf · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 2.20s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 1.96s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 2.04s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 6.20s
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  02:47:15
+   Duration  6.34s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=3 passed=3 failed=0 flaky=0 skipped=0 interrupted=0

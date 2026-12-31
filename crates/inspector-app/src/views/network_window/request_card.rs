@@ -1,7 +1,7 @@
 use super::NetworkWindowView;
 use super::json_tape::JsonTape;
 use super::json_tree::format_timestamp_hms;
-use super::response_view::{render_curl_syntax_block, render_response_drawer};
+use super::response_view::{ResponseHeightMode, render_curl_syntax_block, render_response_drawer};
 use super::store::{CachedCurlPreview, CachedResponseBody, DisplayRow, should_copy_curl_async};
 use crate::views::glass_chrome::{ToastTone, glass_empty_state};
 use crate::views::theme::{GlassPalette, GlassRadius, GlassType, MONO_FONT};
@@ -94,6 +94,7 @@ pub(super) struct CardRenderCtx<'a> {
     pub(super) curl_handle: Option<UniformListScrollHandle>,
     pub(super) cached_resp: Option<&'a CachedResponseBody>,
     pub(super) resp_handle: Option<UniformListScrollHandle>,
+    pub(super) resp_max_h: f32,
     pub(super) headers_open: bool,
     pub(super) view_entity: Entity<NetworkWindowView>,
 }
@@ -225,7 +226,7 @@ impl NetworkWindowView {
     }
 }
 
-fn method_badge_style(p: GlassPalette, method: &str) -> (Rgba, Rgba, Rgba) {
+pub(super) fn method_badge_style(p: GlassPalette, method: &str) -> (Rgba, Rgba, Rgba) {
     if method.eq_ignore_ascii_case("GET") {
         (p.accent_soft_bg, p.accent_soft_border, p.accent_text)
     } else if method.eq_ignore_ascii_case("POST") {
@@ -239,7 +240,7 @@ fn method_badge_style(p: GlassPalette, method: &str) -> (Rgba, Rgba, Rgba) {
     }
 }
 
-fn status_badge(p: GlassPalette, rec: &NetworkRecord) -> (String, Rgba, Rgba, Rgba) {
+pub(super) fn status_badge(p: GlassPalette, rec: &NetworkRecord) -> (String, Rgba, Rgba, Rgba) {
     if rec.state == NetworkState::Failed || rec.error.is_some() {
         return ("ERR".into(), p.red_soft_bg, p.red_soft_border, p.red_text);
     }
@@ -271,7 +272,13 @@ fn status_badge(p: GlassPalette, rec: &NetworkRecord) -> (String, Rgba, Rgba, Rg
     }
 }
 
-fn badge_pill(bg: Rgba, border: Rgba, fg: Rgba, text: String, weight: FontWeight) -> gpui::Div {
+pub(super) fn badge_pill(
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+    text: String,
+    weight: FontWeight,
+) -> gpui::Div {
     div()
         .px_1p5()
         .py_0p5()
@@ -342,6 +349,7 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
     let view_resp = ctx.view_entity.clone();
     let view_copy_curl = ctx.view_entity.clone();
     let view_curl_toggle = ctx.view_entity.clone();
+    let rec_for_pin = rec.clone();
     let rec_for_copy_curl = rec.clone();
 
     let match_badge = is_match.then(|| {
@@ -438,6 +446,7 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
             }))
             .child(render_curl_syntax_block(
                 p,
+                "net",
                 preview,
                 ctx.curl_handle,
                 req_id,
@@ -547,6 +556,8 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
             resp_body,
             ctx.resp_handle.unwrap_or_default(),
             ctx.headers_open,
+            ResponseHeightMode::FixedMax(ctx.resp_max_h),
+            "net",
             ctx.view_entity,
         )
     });
@@ -676,8 +687,9 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                                         .cursor_pointer()
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
+                                            let rec_ref = rec_for_pin.clone();
                                             view_pin.update(cx, |this, cx| {
-                                                this.toggle_pin(req_id, cx);
+                                                this.toggle_pin(rec_ref, cx);
                                             });
                                         })
                                         .child(if is_pinned { "● 已固定" } else { "固定" }),
