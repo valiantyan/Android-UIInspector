@@ -6,6 +6,7 @@ pub mod hierarchy_tree;
 pub mod launcher;
 pub mod log_panel;
 pub mod network_window;
+pub mod optimistic_overlay;
 pub mod property_panel;
 pub mod property_row;
 pub mod screen_canvas;

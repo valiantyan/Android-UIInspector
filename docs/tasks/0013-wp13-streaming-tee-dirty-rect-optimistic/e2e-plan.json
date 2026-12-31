@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp13-network-perf-bench",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; DEFAULT_SDK=\"$HOME/Library/Android/sdk\"; ANDROID_SDK=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK}}\"; if [[ -z \"${JAVA_HOME:-}\" && -d \"/Applications/Android Studio.app/Contents/jbr/Contents/Home\" ]]; then export JAVA_HOME=\"/Applications/Android Studio.app/Contents/jbr/Contents/Home\"; export PATH=\"$JAVA_HOME/bin:$PATH\"; fi; ANDROID_JAR=\"$ANDROID_SDK/platforms/android-35/android.jar\"; if [[ ! -f \"$ANDROID_JAR\" ]]; then ANDROID_JAR=\"$(ls -d \"$ANDROID_SDK\"/platforms/android-*/android.jar | sort -V | tail -n 1)\"; fi; OUT_DIR=\"$PWD/target/agent-test-classes\"; SHIM_DIR=\"$PWD/target/agent-test-shim-classes\"; rm -rf \"$OUT_DIR\" \"$SHIM_DIR\"; mkdir -p \"$OUT_DIR\" \"$SHIM_DIR\"; javac --release 11 -Xlint:unchecked -Werror -cp \"$ANDROID_JAR\" -d \"$OUT_DIR\" $(find agent-android/src agent-android/test -name '*.java' ! -path 'agent-android/test/org/*'); javac --release 11 -Xlint:unchecked -Werror -d \"$SHIM_DIR\" $(find agent-android/test/org -name '*.java'); java -cp \"$SHIM_DIR:$OUT_DIR:$ANDROID_JAR\" dev.aui.agent.NetworkPerfBench; echo 'WP13_AC01_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*2 MiB ASCII JSON:)(?=[\\s\\S]*2 MiB CJK JSON:)(?=[\\s\\S]*50 MiB upload BoundedCountingSink:)(?=[\\s\\S]*Disconnect passthrough \\(1000x\\): passed=1000, alloc=0 B)(?=[\\s\\S]*100 req/s \\+ 13\\.6 MB/s loopback:)(?=[\\s\\S]*NetworkPerfBench PASSED)(?=[\\s\\S]*WP13_AC01_OK)",
+      "summary": "Host-JVM NetworkPerfBench (ThreadMXBean.getThreadAllocatedBytes) 全绿：2 MiB ASCII/CJK 端侧总分配 <= 3 MiB，50 MiB 上传硬锁 2 MiB，断连 1000x 透传 0 B，100 req/s + 13.6 MB/s 回环 Ping P99 < 15 ms"
+    },
+    {
+      "id": "wp13-java-rust-interop-and-breaker",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; DEFAULT_SDK=\"$HOME/Library/Android/sdk\"; ANDROID_SDK=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK}}\"; if [[ -z \"${JAVA_HOME:-}\" && -d \"/Applications/Android Studio.app/Contents/jbr/Contents/Home\" ]]; then export JAVA_HOME=\"/Applications/Android Studio.app/Contents/jbr/Contents/Home\"; export PATH=\"$JAVA_HOME/bin:$PATH\"; fi; ANDROID_JAR=\"$ANDROID_SDK/platforms/android-35/android.jar\"; if [[ ! -f \"$ANDROID_JAR\" ]]; then ANDROID_JAR=\"$(ls -d \"$ANDROID_SDK\"/platforms/android-*/android.jar | sort -V | tail -n 1)\"; fi; OUT_DIR=\"$PWD/target/agent-test-classes\"; SHIM_DIR=\"$PWD/target/agent-test-shim-classes\"; java -cp \"$SHIM_DIR:$OUT_DIR:$ANDROID_JAR\" dev.aui.agent.AgentPureSelfTest \"$OUT_DIR/snapshot_contract.json\" \"$OUT_DIR/network_contract.json\" \"$OUT_DIR/frame_contract.bin\" \"$OUT_DIR/wire_v2_contract.bin\" \"$OUT_DIR/wp13_net_dirty_contract.bin\"; AUI_JAVA_CONTRACT_JSON=\"$OUT_DIR/snapshot_contract.json\" AUI_JAVA_NETWORK_CONTRACT_JSON=\"$OUT_DIR/network_contract.json\" AUI_JAVA_FRAME_CONTRACT_BIN=\"$OUT_DIR/frame_contract.bin\" AUI_JAVA_WIRE_V2_CONTRACT_BIN=\"$OUT_DIR/wire_v2_contract.bin\" AUI_JAVA_WP13_CONTRACT_BIN=\"$OUT_DIR/wp13_net_dirty_contract.bin\" cargo test --workspace --locked; echo 'WP13_AC02_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*AgentPureSelfTest passed \\(\\d+ assertions\\))(?=[\\s\\S]*java_wp13_net_and_dirty_rect_binary_contract_fixture_decodes_cleanly \\.\\.\\. ok)(?=[\\s\\S]*mux_client_handles_streamed_net_history_deferred_chunks_dirty_rect_and_frame_unchanged \\.\\.\\. ok)(?=[\\s\\S]*WP13_AC02_OK)",
+      "summary": "Host-JVM AgentPureSelfTest（505 断言）覆盖 StreamingNetworkTee / BoundedCountingSink / ReflectCache 多 ClassLoader / ProbeCircuitBreaker / 断连 0-alloc / 渲染布局分离并产出 WP-13 二进制契约夹具，经 Rust 全量工作区单测反向全字段解码校验通过"
+    },
+    {
+      "id": "wp13-desktop-dirty-rect-and-optimistic-unit",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib state::screenshot::tests::dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb -- --nocapture; cargo test --locked -p inspector-app --lib state::optimistic::tests -- --nocapture; cargo test --locked -p inspector-source --lib config::tests -- --nocapture; echo 'WP13_AC03_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb \\.\\.\\. ok)(?=[\\s\\S]*rapid_1dp_nudges_update_optimistic_predictions_under_1ms \\.\\.\\. ok)(?=[\\s\\S]*rollback_respects_edit_seq_and_calibration_clears_only_calibrated_edits \\.\\.\\. ok)(?=[\\s\\S]*WP13_AC03_OK)",
+      "summary": "Rust 桌面端离线单测全绿：脏矩形无损合成保持吸色 ΔRGB = 0，连点 +1dp 乐观预测更新 < 1 ms，停手 100 ms 防抖校准清除预测层，RPC 失败按 edit_seq 精确回滚，一键开关配置序列化生效"
+    },
+    {
+      "id": "wp13-device-dirty-rect-and-frame-unchanged-e2e",
+      "mode": "probe",
+      "ac_ids": ["AC-04"],
+      "args": ["--pkg", "com.example.inspectordemo"],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*WP-13 Dirty-Rect PixelCopy\\(srcRect\\) verified.*center=#00FF00, surface_pick=#00FF00 \\(ΔRGB=0\\))(?=[\\s\\S]*WP-13 FrameUnchanged \\(0B static skip\\) verified)(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）探针 E2E 全绿：SetProperty(bg_color=#00FF00) 脏矩形中心像素与桌面合成吸色均精确等于 #00FF00 (ΔRGB=0) 且字节远小于全屏，静止帧命中 0B FrameUnchanged"
+    },
+    {
+      "id": "wp13-device-fling-10s-gfxinfo-delta-p95",
+      "mode": "command",
+      "ac_ids": ["AC-05"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo build -p inspector-app --example e2e --locked; python3 - <<'PY'\nimport math, re, subprocess, time\ndef adb(serial, *args):\n    return subprocess.run(['adb', '-s', serial, *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout\ndevs = [l.split()[0] for l in subprocess.check_output(['adb', 'devices'], text=True).splitlines()[1:] if '\\tdevice' in l]\nassert devs, 'No online adb device'\nserial = devs[0]\npkg = 'com.example.inspectordemo'\nmodel = adb(serial, 'shell', 'getprop', 'ro.product.model').strip()\nm = re.search(r'(\\d+)x(\\d+)', adb(serial, 'shell', 'wm', 'size'))\nw, h = int(m.group(1)), int(m.group(2))\ncx, y_bot, y_top = w // 2, int(h * 0.78), int(h * 0.24)\ndef parse_fs(txt):\n    ui_ms, cpu_ms, tot_ms, in_d, hdr = [], [], [], False, None\n    for line in txt.splitlines():\n        s = line.strip()\n        if s == '---PROFILEDATA---':\n            in_d, hdr = not in_d, None\n            continue\n        if not in_d or not s: continue\n        if hdr is None and s.startswith('Flags,'):\n            hdr = [c.strip() for c in s.split(',') if c.strip()]\n            continue\n        if hdr is None: continue\n        parts = [p for p in s.split(',') if p != '']\n        if len(parts) < len(hdr): continue\n        idx = {k: int(parts[i]) for i, k in enumerate(hdr)}\n        if idx.get('Flags', 1) != 0: continue\n        ui = (idx['SyncQueued'] - idx['HandleInputStart']) / 1e6\n        rt = max(0.0, (idx['SwapBuffers'] - idx['SyncStart'] - idx['DequeueBufferDuration'] - idx['QueueBufferDuration']) / 1e6)\n        tot = (idx['FrameCompleted'] - idx['IntendedVsync']) / 1e6\n        if 0.0 < ui < 500.0 and 0.0 < tot < 500.0:\n            ui_ms.append(ui); cpu_ms.append(ui + rt); tot_ms.append(tot)\n    def pct(xs, p):\n        xs = sorted(xs)\n        return xs[min(len(xs) - 1, max(0, int(math.ceil(len(xs) * p)) - 1))]\n    assert len(ui_ms) >= 60, f'Too few framestats samples: {len(ui_ms)}'\n    return len(ui_ms), pct(ui_ms, 0.50), pct(ui_ms, 0.95), pct(cpu_ms, 0.95), pct(tot_ms, 0.95)\ndef fling_10s():\n    for dy0, dy1 in ((y_bot, y_top), (y_top, y_bot)):\n        adb(serial, 'shell', 'input', 'swipe', str(cx), str(dy0), str(cx), str(dy1), '100'); time.sleep(0.75)\n    adb(serial, 'shell', 'dumpsys', 'gfxinfo', pkg, 'reset')\n    t0, i = time.monotonic(), 0\n    while time.monotonic() - t0 < 10.0:\n        dy0, dy1 = (y_bot, y_top) if i % 2 == 0 else (y_top, y_bot)\n        adb(serial, 'shell', 'input', 'swipe', str(cx), str(dy0), str(cx), str(dy1), '100')\n        time.sleep(0.75); i += 1\n    time.sleep(0.5)\n    return parse_fs(adb(serial, 'shell', 'dumpsys', 'gfxinfo', pkg, 'framestats'))\nadb(serial, 'shell', 'am', 'force-stop', pkg)\nadb(serial, 'shell', 'am', 'start', '-W', '-n', f'{pkg}/.MainActivity')\ntime.sleep(2.5)\npid_before = adb(serial, 'shell', 'pidof', pkg).strip()\nb_n, b_u50, b_u95, b_c95, b_t95 = fling_10s()\nhold = subprocess.Popen(['target/debug/examples/e2e', '--serial', serial, '--pkg', pkg, '--hold-secs', '20'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)\nready = next((l.strip() for l in hold.stdout if 'AUI_HOLD_READY' in l), '')\nassert ready, f'Probe hold failed: {hold.stderr.read()}'\na_n, a_u50, a_u95, a_c95, a_t95 = fling_10s()\nout, err = hold.communicate(timeout=25)\nassert hold.returncode == 0, f'Probe hold exited {hold.returncode}: {err}'\npid_after = adb(serial, 'shell', 'pidof', pkg).strip()\nassert pid_before == pid_after, f'PID changed during test: {pid_before} -> {pid_after}'\nd_ui = a_u95 - b_u95\nd_cpu = a_c95 - b_c95\nd_tot = a_t95 - b_t95\nprint(f'Device={model} ({serial}) same_pid={pid_before} | {ready} | {out.strip()}')\nprint(f'Baseline: frames={b_n} ui_p50={b_u50:.2f}ms ui_p95={b_u95:.2f}ms cpu_p95={b_c95:.2f}ms tot_p95={b_t95:.2f}ms')\nprint(f'Attached: frames={a_n} ui_p50={a_u50:.2f}ms ui_p95={a_u95:.2f}ms cpu_p95={a_c95:.2f}ms tot_p95={a_t95:.2f}ms')\nprint(f'Delta: ui_delta_p95={d_ui:+.3f}ms cpu_delta_p95={d_cpu:+.3f}ms tot_delta_p95={d_tot:+.3f}ms')\nassert d_ui < 0.5, f'UI thread Δp95 {d_ui:+.3f}ms >= 0.5ms'\nassert d_cpu < 0.5, f'App CPU (UI+RenderThread) Δp95 {d_cpu:+.3f}ms >= 0.5ms'\nprint('WP13_AC05_OK')\nPY"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*AUI_HOLD_READY)(?=[\\s\\S]*Delta: ui_delta_p95=.*cpu_delta_p95=)(?=[\\s\\S]*WP13_AC05_OK)",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）同 PID 列表 Fling 10s 挂载前后 dumpsys gfxinfo framestats 对比通过：UI 线程与 App CPU（UI+RenderThread）Δp95 均 < 0.5 ms"
+    },
+    {
+      "id": "wp13-device-desktop-e2e-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-06"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": [
+        "tests/network-curl-window.e2e.ts",
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "tests/wp09-render-isolation.e2e.ts",
+        "tests/wp13-optimistic-overlay.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*tests/wp09-render-isolation\\.e2e\\.ts)(?=[\\s\\S]*tests/wp13-optimistic-overlay\\.e2e\\.ts)(?=[\\s\\S]*22 passed)",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）实测通过 5 套桌面 E2E（22/22：desktop-inspector / network-curl-window / wp02-desktop-fixes / wp09-render-isolation / wp13-optimistic-overlay），验证 <1ms 乐观预览叠加层、同步切换开关及既有能力零回归"
+    },
+    {
+      "id": "wp13-build-agent-adr-and-ci-check",
+      "mode": "command",
+      "ac_ids": ["AC-07"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; grep -q 'StreamingNetworkTee' docs/adr/0004-dual-layer-okhttp-and-urlhandler-network-capture.md; grep -q 'MSG_NET_EVENT_BIN' docs/adr/0004-dual-layer-okhttp-and-urlhandler-network-capture.md; grep -q 'OptimisticCanvasOverlay' docs/architecture.md; grep -q 'ProbeCircuitBreaker' docs/invariants.md; ./scripts/build-agent.sh; CI=true ./scripts/check-project.sh; echo 'WP13_AC07_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: verified 3 native loaders)(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[3-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP13_AC07_OK)",
+      "summary": "./scripts/build-agent.sh 重建三架构 16KB 对齐零 @plt .so 与 aui_agent.dex 且 CI=true ./scripts/check-project.sh (--locked) 全绿：ADR-0004 / docs/architecture.md / docs/invariants.md 同步更新，版本 3.4.1，Cargo.lock 零新增外部 crate，全仓生产文件 < 1,000 行"
+    }
+  ]
+}

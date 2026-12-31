@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp12-release-bench-and-fuzz",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --release --locked -p inspector-protocol --test wire_v2_bench -- --nocapture; echo 'WP12_AC01_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*decode_allocs=([0-9]|10) )(?=[\\s\\S]*drop_deallocs=([0-9]|10))(?=[\\s\\S]*bench_1500_node_binary_decode_allocs_latency_and_drop \\.\\.\\. ok)(?=[\\s\\S]*500 rounds PASSED)(?=[\\s\\S]*fuzz_500_rounds_random_add_delete_modify_move_delta_equals_full_snapshot \\.\\.\\. ok)(?=[\\s\\S]*WP12_AC01_OK)",
+      "summary": "Release 模式 CountingAlloc 微基准与 500 轮随机树增删改移 Fuzz 全绿：1,500 节点二进制骨架解码堆分配 <= 10 次、解码 < 0.2 ms、Drop < 5 µs，500 轮随机变更严格满足 apply_delta(base) == full_snapshot"
+    },
+    {
+      "id": "wp12-adb-mux-13_6mbps-and-v1-compat",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-adb -- --nocapture; echo 'WP12_AC02_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_without_disconnect \\.\\.\\. ok)(?=[\\s\\S]*handles_ping_interleaved_events_and_compressed_replies_over_loopback \\.\\.\\. ok)(?=[\\s\\S]*wire_v2_negotiation_upgrades_to_mux_progressive_delta_and_cancel_props \\.\\.\\. ok)(?=[\\s\\S]*WP12_AC02_OK)",
+      "summary": "inspector-adb 离线单测全绿（47/47）：13.6 MB/s 限速混合压测下 GetNodeProperties P99 < 6 ms 且单次超时发 12B CancelReq 零误断连，v1 老探针平滑回落 JSON 线协议，v2 握手升级 MuxClient + 渐进 Delta + CancelReq 全部通过"
+    },
+    {
+      "id": "wp12-java-rust-wire-v2-interop",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; DEFAULT_SDK=\"$HOME/Library/Android/sdk\"; ANDROID_SDK=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK}}\"; if [[ -z \"${JAVA_HOME:-}\" && -d \"/Applications/Android Studio.app/Contents/jbr/Contents/Home\" ]]; then export JAVA_HOME=\"/Applications/Android Studio.app/Contents/jbr/Contents/Home\"; export PATH=\"$JAVA_HOME/bin:$PATH\"; fi; ANDROID_JAR=\"$ANDROID_SDK/platforms/android-35/android.jar\"; if [[ ! -f \"$ANDROID_JAR\" ]]; then ANDROID_JAR=\"$(ls -d \"$ANDROID_SDK\"/platforms/android-*/android.jar | sort -V | tail -n 1)\"; fi; OUT_DIR=\"$PWD/target/agent-test-classes\"; SHIM_DIR=\"$PWD/target/agent-test-shim-classes\"; rm -rf \"$OUT_DIR\" \"$SHIM_DIR\"; mkdir -p \"$OUT_DIR\" \"$SHIM_DIR\"; javac --release 11 -Xlint:unchecked -Werror -cp \"$ANDROID_JAR\" -d \"$OUT_DIR\" $(find agent-android/src agent-android/test -name '*.java' ! -path 'agent-android/test/org/*'); javac --release 11 -Xlint:unchecked -Werror -d \"$SHIM_DIR\" $(find agent-android/test/org -name '*.java'); java -cp \"$SHIM_DIR:$OUT_DIR:$ANDROID_JAR\" dev.aui.agent.AgentPureSelfTest \"$OUT_DIR/snapshot_contract.json\" \"$OUT_DIR/network_contract.json\" \"$OUT_DIR/frame_contract.bin\" \"$OUT_DIR/wire_v2_contract.bin\"; AUI_JAVA_CONTRACT_JSON=\"$OUT_DIR/snapshot_contract.json\" AUI_JAVA_NETWORK_CONTRACT_JSON=\"$OUT_DIR/network_contract.json\" AUI_JAVA_FRAME_CONTRACT_BIN=\"$OUT_DIR/frame_contract.bin\" AUI_JAVA_WIRE_V2_CONTRACT_BIN=\"$OUT_DIR/wire_v2_contract.bin\" cargo test --workspace --locked; echo 'WP12_AC03_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*AgentPureSelfTest passed \\(\\d+ assertions\\))(?=[\\s\\S]*java_wire_v2_binary_contract_fixture_decodes_and_applies_delta \\.\\.\\. ok)(?=[\\s\\S]*test result: ok\\. 81 passed; 0 failed)(?=[\\s\\S]*test result: ok\\. 14 passed; 0 failed)(?=[\\s\\S]*WP12_AC03_OK)",
+      "summary": "Host-JVM AgentPureSelfTest（457 断言）产出真实 Wire v2 全量/Delta/32 KiB 多路复用分片/CancelReq 二进制夹具，并经 Rust 全量工作区单测反向全字段解码校验通过"
+    },
+    {
+      "id": "wp12-pfgm00-probe-e2e",
+      "mode": "probe",
+      "ac_ids": ["AC-04"],
+      "args": ["--pkg", "com.example.inspectordemo"],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*Pong handshake \\(v2,)(?=[\\s\\S]*Wire v2 Progressive Snapshot OK \\(wire_v2=true\\))(?=[\\s\\S]*Wire v2 DeltaSnapshot OK.*used_delta=true)(?=[\\s\\S]*Compound SetPropertyAndSync verified.*delta=true)(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测 Wire v2 探针 E2E 全绿：验证 protocol_version=2 握手、渐进树图交付、DeltaSnapshot 增量生效与 SetPropertyAndSync 单轮热改同步"
+    },
+    {
+      "id": "wp12-pfgm00-desktop-e2e-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": [
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "tests/wp09-render-isolation.e2e.ts",
+        "tests/wp11-registry-and-self-healing.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*tests/wp09-render-isolation\\.e2e\\.ts)(?=[\\s\\S]*tests/wp11-registry-and-self-healing\\.e2e\\.ts)(?=[\\s\\S]*20 passed)",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测通过 4 套核心桌面 E2E 回归（20/20：desktop-inspector / wp02-desktop-fixes / wp09-render-isolation / wp11-registry-and-self-healing），平铺 Arena 与渐进树图交付零回归"
+    },
+    {
+      "id": "wp12-build-agent-adr-and-ci-check",
+      "mode": "command",
+      "ac_ids": ["AC-06"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; test -f docs/adr/0008-aui-wire-v2-multiplexed-binary-and-flat-arena.md; test ! -e docs/adr/0003-skeleton-snapshot-and-handrolled-fast-json-wire.md; grep -q 'UiNodeFlat' docs/architecture.md; grep -q 'CancelReq' docs/invariants.md; ./scripts/build-agent.sh; CI=true ./scripts/check-project.sh; echo 'WP12_AC06_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: verified 3 native loaders)(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[2-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP12_AC06_OK)",
+      "summary": "./scripts/build-agent.sh 重建三架构 16KB 对齐零 @plt .so 与 aui_agent.dex 且 CI=true ./scripts/check-project.sh (--locked) 全绿：ADR-0008 替代 ADR-0003、架构与不变量文档同步、版本 3.4.1、Cargo.lock 零新增外部 crate、全仓生产文件 < 1,000 行"
+    }
+  ]
+}

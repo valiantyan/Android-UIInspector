@@ -4,6 +4,7 @@ import android.app.Application;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Choreographer;
+import android.view.View;
 
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
@@ -151,8 +152,18 @@ public final class NodeRegistry {
         return obj;
     }
 
-    /** Executes {@code task} via {@code poster} with a cancellation guard so timed-out queued work never runs. */
+    /** Executes {@code task} via {@code poster} with a cancellation guard and circuit-breaker tracking. */
     static <T> T runWithTimeout(Consumer<Runnable> poster, Callable<T> task, long timeoutMs) throws Exception {
+        return runWithTimeout(poster, task, timeoutMs, null, false);
+    }
+
+    static <T> T runWithTimeout(
+            Consumer<Runnable> poster,
+            Callable<T> task,
+            long timeoutMs,
+            String breakerOp,
+            boolean trackBreaker
+    ) throws Exception {
         AtomicBoolean cancelled = new AtomicBoolean(false);
         AtomicReference<T> result = new AtomicReference<>();
         AtomicReference<Throwable> error = new AtomicReference<>();
@@ -167,6 +178,11 @@ public final class NodeRegistry {
                 if (!cancelled.get()) {
                     result.set(val);
                 }
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                if (!cancelled.get()) {
+                    error.set(oom);
+                }
             } catch (Throwable t) {
                 if (!cancelled.get()) {
                     error.set(t);
@@ -177,7 +193,13 @@ public final class NodeRegistry {
         });
         if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             cancelled.set(true);
+            if (trackBreaker) {
+                ProbeCircuitBreaker.recordTimeout(breakerOp);
+            }
             throw new IllegalStateException("Main thread task timed out after " + timeoutMs + "ms");
+        }
+        if (trackBreaker) {
+            ProbeCircuitBreaker.recordSuccess();
         }
         Throwable t = error.get();
         if (t != null) {
@@ -193,30 +215,76 @@ public final class NodeRegistry {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
                 return task.call();
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                throw oom;
             } catch (Exception e) {
                 throw e;
             } catch (Throwable t) {
                 throw new RuntimeException(t.getMessage() != null ? t.getMessage() : t.toString(), t);
             }
         }
-        return runWithTimeout(r -> getMainHandler().post(r), task, timeoutMs);
+        return runWithTimeout(r -> getMainHandler().post(r), task, timeoutMs, null, false);
     }
 
-    /** Waits for one Choreographer frame tick (capped at timeoutMs) so mutated layout/draw settles cleanly. */
+    /** Executes on main thread under the 150 ms hard timeout tracked by {@link ProbeCircuitBreaker}. */
+    public static <T> T runOnMainThreadHardBudget(String op, Callable<T> task) throws Exception {
+        return runOnMainThreadHardBudget(op, task, ProbeCircuitBreaker.HARD_TIMEOUT_MS);
+    }
+
+    public static <T> T runOnMainThreadHardBudget(String op, Callable<T> task, long timeoutMs) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                T val = task.call();
+                ProbeCircuitBreaker.recordSuccess();
+                return val;
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                throw oom;
+            } catch (Exception e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : t.toString(), t);
+            }
+        }
+        return runWithTimeout(r -> getMainHandler().post(r), task, timeoutMs, op, true);
+    }
+
+    /**
+     * Waits until the next Choreographer traversal has completed AND committed its frame to
+     * RenderThread (not merely CALLBACK_ANIMATION, which precedes ViewRootImpl.doTraversal()).
+     */
     public static void awaitNextFrame(long timeoutMs) {
+        awaitNextFramePostTraversal(null, timeoutMs);
+    }
+
+    public static void awaitNextFramePostTraversal(View targetView, long timeoutMs) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return;
         }
+        long cappedTimeout = Math.max(timeoutMs, 16L);
         CountDownLatch latch = new CountDownLatch(1);
-        getMainHandler().post(() -> {
+        Handler h = getMainHandler();
+        h.post(() -> {
             try {
-                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> latch.countDown());
+                // Choreographer.postFrameCallback runs in CALLBACK_ANIMATION BEFORE CALLBACK_TRAVERSAL.
+                // Posting a runnable to the main Handler FROM inside the frame callback schedules it
+                // strictly AFTER Choreographer.doFrame() finishes CALLBACK_TRAVERSAL & syncAndDrawFrame().
+                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> h.post(() -> {
+                    if (targetView != null && targetView.isAttachedToWindow() && targetView.isDirty()) {
+                        try {
+                            Choreographer.getInstance().postFrameCallback(t2 -> h.post(latch::countDown));
+                            return;
+                        } catch (Throwable ignored) {}
+                    }
+                    latch.countDown();
+                }));
             } catch (Throwable ignored) {
                 latch.countDown();
             }
         });
         try {
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            latch.await(cappedTimeout, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {}
     }
 

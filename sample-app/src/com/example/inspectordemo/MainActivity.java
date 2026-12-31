@@ -5,7 +5,9 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.util.TypedValue;
 import android.view.View;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -76,7 +78,31 @@ public class MainActivity extends Activity {
             }
         });
 
+        populateScrollableTokenFeed();
         handleTriggerIntent(getIntent());
+    }
+
+    private void populateScrollableTokenFeed() {
+        LinearLayout feed = findViewById(R.id.token_feed_container);
+        if (feed == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        int padH = Math.round(14 * density);
+        int padV = Math.round(12 * density);
+        int gap = Math.round(8 * density);
+        for (int i = 1; i <= 28; i++) {
+            TextView row = new TextView(this);
+            row.setBackgroundResource(R.drawable.bg_card);
+            row.setPadding(padH, padV, padH, padV);
+            row.setTextColor(Color.parseColor("#E2E8F0"));
+            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            row.setText("Token Spec #" + i + " · spacing=" + (i * 4) + "dp · radius=12dp");
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            lp.topMargin = gap;
+            feed.addView(row, lp);
+        }
     }
 
     @Override

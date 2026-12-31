@@ -1,0 +1,49 @@
+{
+  "runner": "command+desktop+probe",
+  "command": "./scripts/e2e-project.sh docs/tasks/0013-wp13-streaming-tee-dirty-rect-optimistic",
+  "executed_at": "2026-12-31T07:13:14Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Host-JVM NetworkPerfBench (ThreadMXBean.getThreadAllocatedBytes) 全绿：2 MiB ASCII/CJK 端侧总分配 <= 3 MiB，50 MiB 上传硬锁 2 MiB，断连 1000x 透传 0 B，100 req/s + 13.6 MB/s 回环 Ping P99 < 15 ms"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "Host-JVM AgentPureSelfTest（505 断言）覆盖 StreamingNetworkTee / BoundedCountingSink / ReflectCache 多 ClassLoader / ProbeCircuitBreaker / 断连 0-alloc / 渲染布局分离并产出 WP-13 二进制契约夹具，经 Rust 全量工作区单测反向全字段解码校验通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Rust 桌面端离线单测全绿：脏矩形无损合成保持吸色 ΔRGB = 0，连点 +1dp 乐观预测更新 < 1 ms，停手 100 ms 防抖校准清除预测层，RPC 失败按 edit_seq 精确回滚，一键开关配置序列化生效"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）探针 E2E 全绿：SetProperty(bg_color=#00FF00) 脏矩形中心像素与桌面合成吸色均精确等于 #00FF00 (ΔRGB=0) 且字节远小于全屏，静止帧命中 0B FrameUnchanged"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）同 PID 列表 Fling 10s 挂载前后 dumpsys gfxinfo framestats 对比通过：UI 线程与 App CPU（UI+RenderThread）Δp95 均 < 0.5 ms"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "Android 物理真机（com.example.inspectordemo，CPH2385 / API 31）实测通过 5 套桌面 E2E（22/22：desktop-inspector / network-curl-window / wp02-desktop-fixes / wp09-render-isolation / wp13-optimistic-overlay），验证 <1ms 乐观预览叠加层、同步切换开关及既有能力零回归"
+    },
+    {
+      "ac_id": "AC-07",
+      "status": "PASS",
+      "log": "evidence/AC-07.log",
+      "summary": "./scripts/build-agent.sh 重建三架构 16KB 对齐零 @plt .so 与 aui_agent.dex 且 CI=true ./scripts/check-project.sh (--locked) 全绿：ADR-0004 / docs/architecture.md / docs/invariants.md 同步更新，版本 3.4.1，Cargo.lock 零新增外部 crate，全仓生产文件 < 1,000 行"
+    }
+  ]
+}

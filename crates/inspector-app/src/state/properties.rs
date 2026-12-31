@@ -1,4 +1,8 @@
-use super::snapshot::fetch_snapshot_with_selected_props;
+use super::optimistic::OPTIMISTIC_TAIL_SYNC_DEBOUNCE;
+use super::screenshot::{ScreenshotApplyResult, apply_screenshot_update};
+use super::snapshot::{
+    fetch_snapshot_tree_only, fetch_snapshot_with_selected_props, set_property_and_sync_prepared,
+};
 use super::{ActivePropertyEditor, EditDiffRecord, InspectorApp, PanelMask, StatusLevel};
 use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
@@ -13,13 +17,12 @@ pub(crate) fn resolve_property_edit_origin(
     node_id: u64,
     key: &str,
 ) -> Option<(String, PropertyValue)> {
-    let node = snap?.find_node(node_id)?;
+    let node = snap?.get_node(node_id)?;
     let label = node
-        .res_id_name
-        .as_deref()
-        .map(|id| format!("{} @id/{id}", node.simple_name))
-        .unwrap_or_else(|| node.simple_name.clone());
-    if let Some(prop) = node.properties.iter().find(|p| p.key == key) {
+        .res_id_name()
+        .map(|id| format!("{} @id/{id}", node.simple_name()))
+        .unwrap_or_else(|| node.simple_name().to_string());
+    if let Some(prop) = node.properties().iter().find(|p| p.key == key) {
         return Some((label, prop.value.clone()));
     }
     if let Some(cached) = prop_cache.get(&node_id)
@@ -27,10 +30,14 @@ pub(crate) fn resolve_property_edit_origin(
     {
         return Some((label, prop.value.clone()));
     }
-    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible`
+    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible()`
     // so Hit Stack quick-hide always lands in the Diff Drawer and supports single-property restore.
     if key == "visibility" {
-        let orig = if node.visible { "VISIBLE" } else { "INVISIBLE" };
+        let orig = if node.visible() {
+            "VISIBLE"
+        } else {
+            "INVISIBLE"
+        };
         return Some((label, PropertyValue::String(orig.to_string())));
     }
     None
@@ -238,7 +245,7 @@ impl InspectorApp {
         let Some(prop) = self
             .selected_node()
             .and_then(|n| {
-                n.properties
+                n.properties()
                     .iter()
                     .find(|p| p.key == active_key && p.editable)
             })
@@ -307,7 +314,7 @@ impl InspectorApp {
         if !is_active_key {
             if let Some(prop) = self
                 .selected_node()
-                .and_then(|n| n.properties.iter().find(|p| p.key == key && p.editable))
+                .and_then(|n| n.properties().iter().find(|p| p.key == key && p.editable))
                 .cloned()
             {
                 self.activate_property_editor(node_id, &prop, window, cx);
@@ -426,6 +433,120 @@ impl InspectorApp {
         self.apply_property_edit(node_id, prop.key.clone(), next_val, window, cx);
     }
 
+    pub(crate) fn sync_optimistic_overlay_entity(&self, cx: &mut Context<Self>) {
+        let predictions = self.edits.optimistic_tracker.build_predictions();
+        self.optimistic_overlay_state.update(cx, |st, cx| {
+            if st.predictions != predictions {
+                st.predictions = predictions;
+                st.version = st.version.wrapping_add(1);
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn clear_all_optimistic_overlays(&mut self, cx: &mut Context<Self>) {
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        self.edits.optimistic_tracker.clear_all();
+        self.sync_optimistic_overlay_entity(cx);
+    }
+
+    pub fn toggle_optimistic_rendering(&mut self, cx: &mut Context<Self>) {
+        self.edits.optimistic_rendering = !self.edits.optimistic_rendering;
+        self.config.source_config.optimistic_rendering = self.edits.optimistic_rendering;
+        if !self.edits.optimistic_rendering {
+            self.clear_all_optimistic_overlays(cx);
+        }
+        self.save_source_config(cx);
+        self.set_status(
+            StatusLevel::Info,
+            if self.edits.optimistic_rendering {
+                "已开启 <1ms 乐观预览叠加层（停手 100ms 脏矩形校准）"
+            } else {
+                "已切换为同步校准模式（每次热改直接等待端侧同步）"
+            },
+        );
+        self.notify_panels(PanelMask::CANVAS | PanelMask::STATUS, cx);
+    }
+
+    fn schedule_optimistic_tail_sync(
+        &mut self,
+        node_id: u64,
+        calibrated_seq: u64,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        let my_gen = self.edits.tail_sync_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(OPTIMISTIC_TAIL_SYNC_DEBOUNCE)
+                .await;
+            let req_ctx = this
+                .update(cx, |this, _| {
+                    if this.session.session_gen != epoch || this.edits.tail_sync_gen != my_gen {
+                        return None;
+                    }
+                    let session = this.session.session.clone()?;
+                    let dirty_rect = this
+                        .edits
+                        .optimistic_tracker
+                        .dirty_union_rect(node_id, this.snapshot.snapshot.as_deref());
+                    let existing_surface = this.snapshot.screenshot.clone();
+                    Some((session, dirty_rect, existing_surface))
+                })
+                .ok()
+                .flatten();
+            let Some((session, dirty_rect, existing_surface)) = req_ctx else {
+                return;
+            };
+
+            let calib_task = cx.background_executor().spawn(async move {
+                let prepared = fetch_snapshot_tree_only(&session, Some(node_id))?;
+                let shot_res = session
+                    .fetch_dirty_screenshot(node_id, dirty_rect, true)
+                    .ok()
+                    .map(|u| apply_screenshot_update(existing_surface.as_deref(), u));
+                Ok::<_, std::io::Error>((prepared, shot_res))
+            });
+
+            let res = calib_task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session.session_gen != epoch || this.edits.tail_sync_gen != my_gen {
+                    return;
+                }
+                if let Ok((prepared, shot_res)) = res {
+                    let keep_newer_pending =
+                        this.edits.edit_seq.load(Ordering::Acquire) > calibrated_seq;
+                    let saved_pending = if keep_newer_pending {
+                        this.edits.pending_prop_values.clone()
+                    } else {
+                        HashMap::new()
+                    };
+                    this.apply_prepared_snapshot(prepared, window, cx);
+                    if keep_newer_pending {
+                        this.edits.pending_prop_values = saved_pending;
+                    }
+                    if let Some(ScreenshotApplyResult::Replace(Some(surf))) = shot_res {
+                        this.replace_screenshot_surface(Some(surf), window, cx);
+                    }
+                    if this
+                        .edits
+                        .optimistic_tracker
+                        .clear_calibrated_up_to(calibrated_seq)
+                    {
+                        this.sync_optimistic_overlay_entity(cx);
+                    }
+                    this.notify_panels(
+                        PanelMask::CANVAS | PanelMask::PROPERTY | PanelMask::TREE,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn apply_property_edit(
         &mut self,
         node_id: u64,
@@ -445,6 +566,11 @@ impl InspectorApp {
             node_id,
             &key,
         );
+        let prev_pending_val = self
+            .edits
+            .pending_prop_values
+            .get(&(node_id, key.clone()))
+            .cloned();
         let value_for_diff = value.clone();
         let key_for_diff = key.clone();
         let epoch = self.session.session_gen;
@@ -452,6 +578,108 @@ impl InspectorApp {
         let seq_counter = self.edits.edit_seq.clone();
         let key_display = key.clone();
         let val_display = value.display_text();
+
+        // Fast `< 1 ms` optimistic rendering path on Wire v2 (1-click fallback to sync calibration)
+        let use_optimistic = self.edits.optimistic_rendering && session.is_wire_v2();
+        if use_optimistic {
+            if let Some(node) = self
+                .snapshot
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.get_node(node_id))
+            {
+                let base_bounds = node.bounds();
+                let props = node.properties();
+                self.edits.optimistic_tracker.record_edit(
+                    node_id,
+                    base_bounds,
+                    props,
+                    key.clone(),
+                    value.clone(),
+                    prev_pending_val,
+                    seq,
+                );
+                self.sync_optimistic_overlay_entity(cx);
+            }
+            self.edits
+                .pending_prop_values
+                .insert((node_id, key.clone()), value.clone());
+            self.set_status(
+                StatusLevel::Info,
+                format!("⚡ 乐观预览 {key_display} = {val_display} ..."),
+            );
+            self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
+
+            let task = cx.background_executor().spawn(async move {
+                session.set_property_with_frame_wait(node_id, &key, value, false)
+            });
+
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.session.session_gen != epoch {
+                        return;
+                    }
+                    match res {
+                        Ok(_maybe_node) => {
+                            record_successful_property_edit(
+                                &mut this.edits.edit_diffs,
+                                &mut this.edits.edit_diff_seqs,
+                                &mut this.edits.dirty_nodes,
+                                node_id,
+                                key_for_diff,
+                                orig_val,
+                                value_for_diff,
+                                seq,
+                            );
+                            this.edits.dirty_edits = !this.edits.dirty_nodes.is_empty();
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                            );
+                            this.schedule_optimistic_tail_sync(node_id, seq, epoch, window, cx);
+                            this.notify_panels(
+                                PanelMask::TOOLBAR | PanelMask::PROPERTY | PanelMask::STATUS,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            // Precise rollback by `edit_seq`: never clobbers a newer rapid click!
+                            if let Some(prev_val) = this
+                                .edits
+                                .optimistic_tracker
+                                .rollback_failed_edit(node_id, &key_display, seq)
+                            {
+                                match prev_val {
+                                    Some(pv) => {
+                                        this.edits
+                                            .pending_prop_values
+                                            .insert((node_id, key_display.clone()), pv);
+                                    }
+                                    None => {
+                                        this.edits
+                                            .pending_prop_values
+                                            .remove(&(node_id, key_display.clone()));
+                                    }
+                                }
+                                this.sync_optimistic_overlay_entity(cx);
+                            }
+                            this.set_status(
+                                StatusLevel::Error,
+                                format!("热改失败 ({key_display}): {e}"),
+                            );
+                            this.notify_panels(
+                                PanelMask::CANVAS | PanelMask::PROPERTY | PanelMask::STATUS,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
         self.set_status(
             StatusLevel::Info,
             format!("正在热重载 {key_display} = {val_display} ..."),
@@ -459,6 +687,15 @@ impl InspectorApp {
         self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
 
         let task = cx.background_executor().spawn(async move {
+            if session.is_wire_v2() {
+                if seq_counter.load(Ordering::Acquire) != seq {
+                    let _ = session.set_property_with_frame_wait(node_id, &key, value, false)?;
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let prepared =
+                    set_property_and_sync_prepared(&session, node_id, &key, value, true, true)?;
+                return Ok(Some(prepared));
+            }
             let _ = session.set_property(node_id, &key, value)?;
             if seq_counter.load(Ordering::Acquire) != seq {
                 return Ok::<_, std::io::Error>(None);
@@ -523,6 +760,16 @@ impl InspectorApp {
         };
         let epoch = self.session.session_gen;
         let seq = self.edits.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        match target_node {
+            Some(nid) => {
+                self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+                self.edits.optimistic_tracker.clear_node(nid);
+                self.sync_optimistic_overlay_entity(cx);
+            }
+            None => {
+                self.clear_all_optimistic_overlays(cx);
+            }
+        }
         let preferred_node = target_node.or(self.selection.selected_node_id);
         let task = cx.background_executor().spawn(async move {
             let n = match target_node {
@@ -616,6 +863,11 @@ impl InspectorApp {
         }
         let epoch = self.session.session_gen;
         let seq = self.edits.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Cancel any in-flight optimistic tail-sync for this node so a stale pre-reset
+        // snapshot cannot overwrite the freshly restored dirty state.
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        self.edits.optimistic_tracker.clear_node(node_id);
+        self.sync_optimistic_overlay_entity(cx);
         let preferred_node = self.selection.selected_node_id.or(Some(node_id));
         let key_for_rpc = key.clone();
         let key_for_status = key.clone();
@@ -851,47 +1103,42 @@ mod tests {
 
     #[test]
     fn records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup() {
-        use inspector_protocol::{NodeKind, Rect, UiNode, WindowKind, WindowNode};
+        use inspector_protocol::{
+            NO_IDX, NodeBuildInput, NodeKind, Rect, SnapshotBuilder, WindowKind,
+        };
 
-        let skeleton_node = UiNode {
-            node_id: 9,
-            kind: NodeKind::XmlView,
-            class_name: "android.widget.ImageView".into(),
-            simple_name: "ImageView".into(),
-            res_id_name: Some("banner".into()),
-            source_layout_res: None,
-            fragment_name: None,
-            compose_source: None,
-            text_preview: None,
-            content_desc: None,
-            transparent_bg: false,
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 100,
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let mut builder = SnapshotBuilder::new("com.demo", 1, 1080, 2400, 3.0);
+        let win_idx = builder.begin_window(1, WindowKind::Activity, "Main", bounds);
+        let idx = builder.push_node(
+            win_idx,
+            NO_IDX,
+            0,
+            NodeBuildInput {
+                node_id: 9,
+                kind: NodeKind::XmlView,
+                class_name: "android.widget.ImageView",
+                simple_name: "ImageView",
+                res_id_name: Some("banner"),
+                source_layout_res: None,
+                fragment_name: None,
+                compose_source: None,
+                text_preview: None,
+                content_desc: None,
+                transparent_bg: false,
+                bounds,
+                visible: true,
             },
-            visible: true,
-            properties: Vec::new(),
-            children: Vec::new(),
-        };
-        let snap = Snapshot {
-            package_name: "com.demo".into(),
-            pid: 1,
-            screen_width: 1080,
-            screen_height: 2400,
-            density: 3.0,
-            read_only_mode: false,
-            truncated: false,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                kind: WindowKind::Activity,
-                title: "Main".into(),
-                bounds: skeleton_node.bounds,
-                root: skeleton_node,
-            }],
-        };
+            Vec::new(),
+        );
+        builder.finish_node(idx);
+        builder.end_window(win_idx);
+        let snap = builder.build();
 
         let prop_cache = HashMap::new();
         let origin = resolve_property_edit_origin(Some(&snap), &prop_cache, 9, "visibility");

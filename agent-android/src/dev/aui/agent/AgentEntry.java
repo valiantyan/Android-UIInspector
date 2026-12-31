@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * Hosts an abstract LocalServerSocket so desktop connects directly via ADB smart-socket `localabstract:` without INTERNET permission.
  */
 public final class AgentEntry {
-    public static final int PROTOCOL_VERSION = 1;
+    public static final int PROTOCOL_VERSION = 2;
     private static final String TAG = "AuiAgent";
     private static final int MAX_RETAINED_BAOS_BYTES = 2 * 1024 * 1024;
     private static final int DEFAULT_BAOS_BYTES = 32 * 1024;
@@ -108,6 +108,7 @@ public final class AgentEntry {
             Log.i(TAG, "Agent already running, reusing existing server");
             return;
         }
+        ProbeCircuitBreaker.setOnTripHook(() -> OBSERVER.setAutoSyncEnabled(false));
         NetworkCaptureManager.ensureInstalledAsync();
         Thread serverThread = new Thread(() -> runServer(socketName), "AuiAgentServer");
         serverThread.setDaemon(true);
@@ -186,6 +187,8 @@ public final class AgentEntry {
         Thread pushThread = null;
 
         try {
+            ProbeCircuitBreaker.reset();
+            NetworkCaptureManager.onClientConnected();
             WindowCollector.resetFastPathVerification();
             in = new DataInputStream(new BufferedInputStream(client.getInputStream(), 16 * 1024));
             final OutputStream clientOut = new BufferedOutputStream(client.getOutputStream(), 16 * 1024);
@@ -261,6 +264,20 @@ public final class AgentEntry {
                 if (frame.kind != FrameIo.FRAME_JSON) continue;
 
                 String body = new String(frame.payload, StandardCharsets.UTF_8);
+                if (!listenerRegistered && tryNegotiateWireV2Handshake(body, clientOut, writeLock)) {
+                    // Stop legacy v1 push thread before handing clientOut exclusively to MuxTransport
+                    clientOpen.set(false);
+                    synchronized (pushSignal) {
+                        pushSignal.notifyAll();
+                    }
+                    pushThread.interrupt();
+                    try {
+                        pushThread.join(500);
+                    } catch (InterruptedException ignored) {}
+                    pushThread = null;
+                    WireV2Session.run(in, clientOut, OBSERVER, probeHash);
+                    break;
+                }
                 dispatchRequest(body, clientOut, writeLock, snapBaosRef, frameBaos);
                 // Register observers only after replying to the initial handshake frame so push events never race Pong
                 if (!listenerRegistered) {
@@ -303,10 +320,45 @@ public final class AgentEntry {
                 } catch (Throwable ignored) {}
             }
             closeQuietly(client);
-            ACTIVE_CLIENT.compareAndSet(client, null);
+            if (ACTIVE_CLIENT.compareAndSet(client, null)) {
+                // Last active desktop disconnected: enter 0-alloc passthrough state until reconnect
+                NetworkCaptureManager.onClientDisconnected();
+                StreamingNetworkTee.clearPool();
+            }
             ScreenCapturer.releasePools();
             FrameIo.releaseThreadLocals();
             PropertyMutator.purgeDeadBaselines();
+        }
+    }
+
+    /**
+     * Handles the initial v1 Ping handshake when the desktop explicitly requests Wire v2 (`"wire_v2":true`).
+     * Replies with v1 `Pong { protocol_version: 2, probe_hash }` and returns true so the socket immediately
+     * switches to Wire v2 binary multiplexing before any push listeners are registered.
+     */
+    private static boolean tryNegotiateWireV2Handshake(
+            String jsonStr,
+            OutputStream out,
+            Object writeLock
+    ) throws IOException {
+        try {
+            JSONObject req = new JSONObject(jsonStr);
+            if (!"Ping".equals(req.optString("cmd")) || !req.optBoolean("wire_v2", false)) {
+                return false;
+            }
+            JSONObject pong = new JSONObject();
+            pong.put("msg", "Pong");
+            pong.put("protocol_version", PROTOCOL_VERSION);
+            String hash = probeHash;
+            if (hash != null && !hash.isEmpty()) {
+                pong.put("probe_hash", hash);
+            }
+            FrameIo.writeJson(out, writeLock, pong.toString());
+            return true;
+        } catch (IOException io) {
+            throw io;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

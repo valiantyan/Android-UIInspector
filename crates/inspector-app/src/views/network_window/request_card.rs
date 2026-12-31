@@ -105,14 +105,42 @@ impl NetworkWindowView {
     }
 
     pub(super) fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if !self.store.toggle_curl(request_id) {
+        if self.store.toggle_curl(request_id) {
+            let needs_boost = self
+                .app
+                .read(cx)
+                .network_records_snapshot()
+                .into_iter()
+                .find(|r| r.request_id == request_id)
+                .is_some_and(|r| {
+                    r.request_body_bytes > 0 && r.request_body.is_none() && !r.request_body_binary
+                });
+            if needs_boost {
+                self.app.read(cx).prioritize_network_body(request_id, cx);
+            }
+        } else {
             self.curl_scroll_handles.remove(&request_id);
         }
         cx.notify();
     }
 
     pub(super) fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if !self.store.toggle_response(request_id) {
+        if self.store.toggle_response(request_id) {
+            let needs_boost = self
+                .app
+                .read(cx)
+                .network_records_snapshot()
+                .into_iter()
+                .find(|r| r.request_id == request_id)
+                .is_some_and(|r| {
+                    r.response_body_bytes > 0
+                        && r.response_body.is_none()
+                        && !r.response_body_binary
+                });
+            if needs_boost {
+                self.app.read(cx).prioritize_network_body(request_id, cx);
+            }
+        } else {
             self.resp_scroll_handles.remove(&request_id);
         }
         cx.notify();

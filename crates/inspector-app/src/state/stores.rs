@@ -1,4 +1,5 @@
 use super::network_export_stream::NetworkExportFormat;
+use super::optimistic::OptimisticEditTracker;
 use super::screenshot::ScreenshotSurface;
 use super::source::SourceRootValidityCache;
 use super::supervisor::SessionSupervisor;
@@ -7,7 +8,7 @@ use crate::views::theme::GlassThemeMode;
 use gpui::{Entity, Subscription};
 use gpui_component::input::InputState;
 use inspector_adb::{AdbHealthReport, AdbLogEntry, DeviceInfo, InspectorSession, ProcessInfo};
-use inspector_protocol::{PropertyItem, PropertyValue, Rect, Snapshot, SnapshotIndex};
+use inspector_protocol::{PropertyItem, PropertyValue, Rect, Snapshot};
 use inspector_source::{SourceConfig, SourceIndex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -235,16 +236,16 @@ pub struct SessionStore {
     pub supervisor: SessionSupervisor,
 }
 
-/// Domain Store 2: Immutable `Arc<Snapshot>` / `Arc<SnapshotIndex>`, property cache, and zero-copy
-/// screenshot surface.
+/// Domain Store 2: Immutable flat Arena `Arc<Snapshot>` (built-in `id_to_idx` & `subtree_end`),
+/// property cache, single-slot Latest-Wins `in_flight_prop_req_id`, and zero-copy screenshot surface.
 #[derive(Default)]
 pub struct SnapshotStore {
     pub snapshot: Option<Arc<Snapshot>>,
-    pub snapshot_index: Option<Arc<SnapshotIndex>>,
     pub cached_visible_rects: Arc<Vec<Rect>>,
     pub snapshot_gen: u64,
     pub prop_cache: HashMap<u64, Vec<PropertyItem>>,
     pub prop_fetch_gen: u64,
+    pub in_flight_prop_req_id: Option<u32>,
     pub cached_page_badges: Vec<PageBadge>,
     pub screenshot: Option<Arc<ScreenshotSurface>>,
 }
@@ -271,13 +272,17 @@ pub struct SelectionStore {
     pub click_to_edit_slot: ClickToEditSlotState,
 }
 
-/// Domain Store 4: Live hot-edit dirty flags, diff records, sequence counter, and validation errors.
+/// Domain Store 4: Live hot-edit dirty flags, diff records, optimistic overlay state, sequence
+/// counter, and validation errors.
 pub struct OptimisticEditStore {
+    pub optimistic_rendering: bool,
     pub dirty_edits: bool,
     pub dirty_nodes: Arc<HashSet<u64>>,
     pub edit_diffs: HashMap<(u64, String), EditDiffRecord>,
     pub edit_diff_seqs: HashMap<(u64, String), u64>,
     pub pending_prop_values: HashMap<(u64, String), PropertyValue>,
+    pub optimistic_tracker: OptimisticEditTracker,
+    pub tail_sync_gen: u64,
     pub edit_seq: Arc<AtomicU64>,
     pub show_diff_drawer: bool,
     pub invalid_prop_keys: HashSet<String>,
@@ -286,11 +291,14 @@ pub struct OptimisticEditStore {
 impl Default for OptimisticEditStore {
     fn default() -> Self {
         Self {
+            optimistic_rendering: true,
             dirty_edits: false,
             dirty_nodes: Arc::new(HashSet::new()),
             edit_diffs: HashMap::new(),
             edit_diff_seqs: HashMap::new(),
             pending_prop_values: HashMap::new(),
+            optimistic_tracker: OptimisticEditTracker::default(),
+            tail_sync_gen: 0,
             edit_seq: Arc::new(AtomicU64::new(0)),
             show_diff_drawer: false,
             invalid_prop_keys: HashSet::new(),

@@ -114,6 +114,16 @@ public final class FrameIo {
         lastCompressedLen.remove();
     }
 
+    /** Compresses payload slice off any lock and returns an owned compressed copy if strictly smaller. */
+    static byte[] compressCopyOffLock(byte[] input, int off, int inputLen) {
+        byte[] comp = tryCompressFast(input, off, inputLen);
+        if (comp == null) return null;
+        Integer boxedLen = lastCompressedLen.get();
+        int compLen = boxedLen != null ? boxedLen : 0;
+        if (compLen <= 0 || compLen >= inputLen) return null;
+        return java.util.Arrays.copyOf(comp, compLen);
+    }
+
     private static byte[] tryCompressFast(byte[] input, int off, int inputLen) {
         try {
             byte[] buf = COMPRESS_BUF.get();

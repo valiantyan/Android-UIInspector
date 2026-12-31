@@ -129,6 +129,7 @@ impl InspectorApp {
                     let mut latest_change: Option<String> = None;
                     let mut disconnected: Option<String> = None;
                     let mut incoming_net = Vec::new();
+                    let mut incoming_bodies: Vec<(u64, bool, Arc<str>)> = Vec::new();
                     if let Some(rx) = &this.event_rx {
                         while let Ok(ev) = rx.try_recv() {
                             match ev {
@@ -138,16 +139,26 @@ impl InspectorApp {
                                 SessionEvent::NetworkEvent(rec) => {
                                     incoming_net.push(*rec);
                                 }
+                                SessionEvent::NetworkBodyReady {
+                                    request_id,
+                                    is_response,
+                                    body,
+                                } => {
+                                    incoming_bodies.push((request_id, is_response, body));
+                                }
                                 SessionEvent::Disconnected { reason } => {
                                     disconnected = Some(reason);
                                 }
                             }
                         }
                     }
-                    if !incoming_net.is_empty() {
+                    if !incoming_net.is_empty() || !incoming_bodies.is_empty() {
                         let prev_count = this.network_buffer.len();
                         for rec in incoming_net {
                             this.upsert_network_record(rec);
+                        }
+                        for (rid, is_resp, body) in incoming_bodies {
+                            this.apply_network_body_ready(rid, is_resp, body);
                         }
                         this.notify_network_signal(cx);
                         // Only re-render ToolbarPanel when the network count badge actually changes

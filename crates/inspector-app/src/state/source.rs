@@ -2,7 +2,7 @@ use super::{InspectorApp, PageBadge, PanelMask, StatusLevel};
 use crate::platform::window_kind_label;
 use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::LogLevel;
-use inspector_protocol::{Snapshot, UiNode};
+use inspector_protocol::{NodeRef, NodeSourceInfo, NodeSourceRef, Snapshot};
 use inspector_source::{
     SourceIndex, SourceLocation, is_framework_class, normalize_fqcn, open_in_ide,
 };
@@ -91,7 +91,7 @@ impl SourceRootValidityCache {
 impl InspectorApp {
     pub fn current_package_name(&self) -> Option<String> {
         if let Some(snap) = &self.snapshot.snapshot {
-            return Some(snap.package_name.clone());
+            return Some(snap.package_name().to_string());
         }
         self.session
             .selected_process_idx
@@ -360,38 +360,30 @@ impl InspectorApp {
         .detach();
     }
 
-    /// O(depth) owner page lookup using SnapshotIndex (nearest concrete Fragment, else enclosing Window).
+    /// O(depth) owner page lookup directly on the flat Arena Snapshot (nearest concrete Fragment, else enclosing Window).
     pub fn selected_owner_page(&self) -> Option<(String, String)> {
         let id = self.selection.selected_node_id?;
         let snap = self.snapshot.snapshot.as_ref()?;
-        let (win, chain) = if let Some(idx) = &self.snapshot.snapshot_index {
-            idx.node_path_with_window(snap, id)?
-        } else {
-            snap.node_path_with_window(id)?
-        };
+        let (win, chain) = snap.node_path_with_window(id)?;
         for node in chain {
-            if let Some(frag) = &node.fragment_name
+            if let Some(frag) = node.fragment_name()
                 && !is_placeholder_fragment(frag)
             {
-                return Some(("Fragment".into(), frag.clone()));
+                return Some(("Fragment".into(), frag.to_string()));
             }
         }
         let kind = window_kind_label(win.kind);
-        let fqcn = normalize_fqcn(&win.title);
+        let fqcn = normalize_fqcn(snap.window_title(win));
         Some((kind.into(), fqcn))
     }
 
     fn selected_window_fqcn(&self) -> Option<String> {
         let id = self.selection.selected_node_id?;
         let snap = self.snapshot.snapshot.as_ref()?;
-        if let Some(idx) = &self.snapshot.snapshot_index {
-            let win_idx = idx.window_idx(id)?;
-            return snap.windows.get(win_idx).map(|w| normalize_fqcn(&w.title));
-        }
+        let win_idx = snap.window_idx(id)?;
         snap.windows
-            .iter()
-            .find(|w| w.root.find_node(id).is_some())
-            .map(|w| normalize_fqcn(&w.title))
+            .get(win_idx)
+            .map(|w| normalize_fqcn(snap.window_title(w)))
     }
 
     pub fn jump_to_fqcn(
@@ -473,7 +465,7 @@ impl InspectorApp {
     }
 
     pub fn jump_to_code(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node) = self.selected_node().cloned() else {
+        let Some(node) = self.selected_node().map(NodeRef::to_source_info) else {
             return;
         };
         let Some(root) = self
@@ -490,18 +482,18 @@ impl InspectorApp {
 
         let owner_fqcn = self.selected_owner_page().map(|(_, f)| f);
         let win_fqcn = self.selected_window_fqcn();
-        let ancestors: Vec<UiNode> = self
+        let ancestors: Vec<NodeSourceInfo> = self
             .snapshot
             .snapshot
             .as_ref()
-            .and_then(|s| {
-                if let Some(idx) = &self.snapshot.snapshot_index {
-                    idx.node_path_with_window(s, node.node_id)
-                } else {
-                    s.node_path_with_window(node.node_id)
-                }
+            .and_then(|s| s.node_path_with_window(node.node_id))
+            .map(|(_, chain)| {
+                chain
+                    .into_iter()
+                    .skip(1)
+                    .map(NodeRef::to_source_info)
+                    .collect()
             })
-            .map(|(_, chain)| chain.into_iter().skip(1).cloned().collect())
             .unwrap_or_default();
         let cached = self
             .config
@@ -523,7 +515,8 @@ impl InspectorApp {
                 return Err(root);
             }
             let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
-            let anc_refs: Vec<&UiNode> = ancestors.iter().collect();
+            let anc_refs: Vec<NodeSourceRef<'_>> =
+                ancestors.iter().map(NodeSourceRef::from).collect();
             let loc = idx
                 .resolve_node_source_with_ancestors(&node, &anc_refs, owner_fqcn.as_deref())
                 .or_else(|| {
@@ -570,7 +563,7 @@ impl InspectorApp {
     }
 
     pub fn jump_to_class_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node) = self.selected_node().cloned() else {
+        let Some(node) = self.selected_node().map(NodeRef::to_source_info) else {
             return;
         };
         if !self.has_valid_source_root() {
@@ -664,13 +657,16 @@ pub(crate) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
     let mut frag_badges = Vec::new();
 
     for win in &snap.windows {
-        if !win.root.visible {
+        let Some(root) = snap.window_root(win) else {
+            continue;
+        };
+        if !root.visible() {
             continue;
         }
         let kind = window_kind_label(win.kind);
-        let fqcn = normalize_fqcn(&win.title);
+        let fqcn = normalize_fqcn(snap.window_title(win));
         if !fqcn.contains('.') || fqcn.contains(':') {
-            collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
+            collect_fragment_badges(root, &mut seen, &mut frag_badges);
             continue;
         }
         let short_name = fqcn.rsplit('.').next().unwrap_or(&fqcn).to_string();
@@ -681,7 +677,7 @@ pub(crate) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
                 short_name,
             });
         }
-        collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
+        collect_fragment_badges(root, &mut seen, &mut frag_badges);
     }
 
     let has_concrete_frag = frag_badges
@@ -697,25 +693,25 @@ pub(crate) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
 }
 
 fn collect_fragment_badges(
-    node: &UiNode,
+    node: NodeRef<'_>,
     seen: &mut HashSet<(&'static str, String)>,
     out: &mut Vec<PageBadge>,
 ) {
-    if !node.visible {
+    if !node.visible() {
         return;
     }
-    if let Some(frag) = &node.fragment_name
+    if let Some(frag) = node.fragment_name()
         && !is_placeholder_fragment(frag)
-        && seen.insert(("Fragment", frag.clone()))
+        && seen.insert(("Fragment", frag.to_string()))
     {
         let short_name = frag.rsplit('.').next().unwrap_or(frag).to_string();
         out.push(PageBadge {
             kind: "Fragment",
-            fqcn: frag.clone(),
+            fqcn: frag.to_string(),
             short_name,
         });
     }
-    for c in &node.children {
+    for c in node.children() {
         collect_fragment_badges(c, seen, out);
     }
 }
@@ -723,63 +719,79 @@ fn collect_fragment_badges(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::{NodeKind, Rect, WindowKind, WindowNode};
+    use inspector_protocol::{NO_IDX, NodeBuildInput, NodeKind, Rect, SnapshotBuilder, WindowKind};
 
-    fn make_node(id: u64, visible: bool, frag: Option<&str>, children: Vec<UiNode>) -> UiNode {
-        UiNode {
+    fn make_node_in<'a>(id: u64, visible: bool, frag: Option<&'a str>) -> NodeBuildInput<'a> {
+        NodeBuildInput {
             node_id: id,
             kind: NodeKind::XmlView,
-            class_name: "android.widget.FrameLayout".into(),
-            simple_name: "FrameLayout".into(),
+            class_name: "android.widget.FrameLayout",
+            simple_name: "FrameLayout",
             res_id_name: None,
             source_layout_res: None,
-            fragment_name: frag.map(str::to_string),
+            fragment_name: frag,
             compose_source: None,
             text_preview: None,
             content_desc: None,
             transparent_bg: false,
             bounds: Rect::default(),
             visible,
-            properties: Vec::new(),
-            children,
         }
     }
 
     #[test]
     fn hides_plumbing_fragments_and_normalizes_relative_activity_names() {
-        let home_frag = make_node(3, true, Some("com.example.ui.HomeFragment"), vec![]);
-        let glide_frag = make_node(
-            5,
-            true,
-            Some("com.bumptech.glide.manager.SupportRequestManagerFragment"),
-            vec![],
+        let mut b = SnapshotBuilder::new("com.example", 100, 1080, 2400, 3.0);
+        let w = b.begin_window(
+            1,
+            WindowKind::Activity,
+            "com.example/.MainActivity",
+            Rect::default(),
         );
-        let hidden_frag = make_node(4, false, Some("com.example.ui.HiddenFragment"), vec![]);
-        let nav_host = make_node(
+        let root = b.push_node(w, NO_IDX, 0, make_node_in(1, true, None), Vec::new());
+        let nav = b.push_node(
+            w,
+            root,
+            1,
+            make_node_in(
+                2,
+                true,
+                Some("androidx.navigation.fragment.NavHostFragment"),
+            ),
+            Vec::new(),
+        );
+        let home = b.push_node(
+            w,
+            nav,
             2,
-            true,
-            Some("androidx.navigation.fragment.NavHostFragment"),
-            vec![home_frag, glide_frag, hidden_frag],
+            make_node_in(3, true, Some("com.example.ui.HomeFragment")),
+            Vec::new(),
         );
-        let root = make_node(1, true, None, vec![nav_host]);
-
-        let snap = Snapshot {
-            package_name: "com.example".into(),
-            pid: 100,
-            screen_width: 1080,
-            screen_height: 2400,
-            density: 3.0,
-            read_only_mode: false,
-            truncated: false,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                title: "com.example/.MainActivity".into(),
-                kind: WindowKind::Activity,
-                bounds: Rect::default(),
-                root,
-            }],
-        };
+        b.finish_node(home);
+        let glide = b.push_node(
+            w,
+            nav,
+            2,
+            make_node_in(
+                5,
+                true,
+                Some("com.bumptech.glide.manager.SupportRequestManagerFragment"),
+            ),
+            Vec::new(),
+        );
+        b.finish_node(glide);
+        let hidden = b.push_node(
+            w,
+            nav,
+            2,
+            make_node_in(4, false, Some("com.example.ui.HiddenFragment")),
+            Vec::new(),
+        );
+        b.finish_node(hidden);
+        b.finish_node(nav);
+        b.finish_node(root);
+        b.end_window(w);
+        let snap = b.build();
 
         let badges = collect_page_badges(&snap);
         assert_eq!(

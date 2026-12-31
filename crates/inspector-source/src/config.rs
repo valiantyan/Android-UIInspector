@@ -71,6 +71,9 @@ pub struct SourceConfig {
     pub show_all_bounds: bool,
     #[serde(default = "default_true")]
     pub use_dp_unit: bool,
+    /// Enable `< 1 ms` local DevTools-style optimistic property preview overlay (1-click fallback to sync).
+    #[serde(default = "default_true")]
+    pub optimistic_rendering: bool,
     /// Optional explicit UI theme override ("dark" or "light"); `None` follows OS appearance.
     #[serde(default)]
     pub theme_mode: Option<String>,
@@ -101,6 +104,7 @@ impl Default for SourceConfig {
             hide_invisible_nodes: false,
             show_all_bounds: false,
             use_dp_unit: true,
+            optimistic_rendering: true,
             theme_mode: None,
             window_width: None,
             window_height: None,

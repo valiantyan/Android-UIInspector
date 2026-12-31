@@ -70,12 +70,8 @@ impl Render for CanvasHoverOverlay {
             .filter(|&hid| Some(hid) != selected_id)
             .and_then(|hid| {
                 let snap = app_ref.snapshot.snapshot.as_ref()?;
-                let n = if let Some(idx) = &app_ref.snapshot.snapshot_index {
-                    idx.get_node(snap, hid)?
-                } else {
-                    snap.find_node(hid)?
-                };
-                Some((n.bounds, n.simple_name.clone()))
+                let n = snap.get_node(hid)?;
+                Some((n.bounds(), n.simple_name().to_string()))
             });
 
         let ruler_guides = match (g.selected_bounds, hover_bounds.as_ref()) {

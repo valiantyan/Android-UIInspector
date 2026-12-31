@@ -9,22 +9,32 @@ use crate::probe_deploy::{
     loader_filename, parse_need_push_abi, push_probe_pair_for_abi, validate_package_name,
     validate_process_name,
 };
+use crate::transport_v1::LegacyV1Client;
+use crate::transport_v2::{MuxClient, NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
 use inspector_protocol::{
-    AgentMessage, AgentRequest, FRAME_JSON, FRAME_JSON_ZLIB, FRAME_PNG, NetworkRecord,
-    PROTOCOL_VERSION, PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload,
-    read_frame, read_json_frame, write_json_frame,
+    AgentMessage, AgentRequest, FRAME_JSON, LegacyUiNode, NetworkRecord, PROTOCOL_VERSION,
+    PropertyItem, PropertyValue, Rect, Snapshot, read_json_frame, write_frame,
 };
-use std::io::{self, BufReader, BufWriter};
-use std::net::{Shutdown, TcpStream};
-use std::sync::{Mutex, mpsc};
+use std::io;
+use std::net::TcpStream;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    PageChanged { reason: String },
+    PageChanged {
+        reason: String,
+    },
     NetworkEvent(Box<NetworkRecord>),
-    Disconnected { reason: String },
+    NetworkBodyReady {
+        request_id: u64,
+        is_response: bool,
+        body: Arc<str>,
+    },
+    Disconnected {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,26 +81,30 @@ pub struct AttachPhaseBreakdown {
     pub total_ms: f64,
 }
 
-enum ResponseItem {
-    Message {
-        msg: Box<AgentMessage>,
-        png: Option<Vec<u8>>,
-    },
-    Error(String),
-}
-
-struct RpcChannel {
-    writer: BufWriter<TcpStream>,
-    resp_rx: mpsc::Receiver<ResponseItem>,
-}
-
-struct AgentClient {
-    rpc: Mutex<RpcChannel>,
-    /// Separate clone solely to invoke `shutdown(Shutdown::Both)` without contending with `rpc`.
-    shutdown_handle: TcpStream,
+enum AgentClient {
+    V1(LegacyV1Client),
+    V2(MuxClient),
 }
 
 impl AgentClient {
+    fn from_negotiated_stream(
+        stream: TcpStream,
+        handshake: &ProbeHandshake,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        if handshake.protocol_version >= PROTOCOL_VERSION {
+            let (mux, rx) = MuxClient::from_connected_stream(stream, wake)?;
+            Ok((Self::V2(mux), rx))
+        } else {
+            let (v1, rx) = LegacyV1Client::from_connected_stream(stream, wake)?;
+            Ok((Self::V1(v1), rx))
+        }
+    }
+
+    fn is_v2(&self) -> bool {
+        matches!(self, Self::V2(_))
+    }
+
     fn attach(
         device: &DeviceInfo,
         proc: &ProcessInfo,
@@ -120,7 +134,7 @@ impl AgentClient {
             breakdown.reused_existing = true;
             breakdown.prepush_hit = true;
             breakdown.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-            let (client, rx) = Self::from_connected_stream(stream, wake)?;
+            let (client, rx) = Self::from_negotiated_stream(stream, &handshake, wake)?;
             return Ok((client, rx, handshake, breakdown));
         }
         breakdown.direct_probe_ms = t_direct.elapsed().as_secs_f64() * 1000.0;
@@ -206,7 +220,7 @@ impl AgentClient {
             Self::wait_for_agent(&device.serial, &socket_name, Duration::from_millis(2400))?;
         breakdown.wait_ready_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
         breakdown.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let (client, rx) = Self::from_connected_stream(stream, wake)?;
+        let (client, rx) = Self::from_negotiated_stream(stream, &handshake, wake)?;
         Ok((client, rx, handshake, breakdown))
     }
 
@@ -291,110 +305,6 @@ impl AgentClient {
         }
     }
 
-    fn from_connected_stream(
-        stream: TcpStream,
-        wake: Option<WakeCallback>,
-    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(None);
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let reader_sock = stream.try_clone()?;
-        let shutdown_handle = stream.try_clone()?;
-
-        let (resp_tx, resp_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
-
-        let emit_event = move |ev: SessionEvent| {
-            if event_tx.send(ev).is_ok()
-                && let Some(cb) = &wake
-            {
-                cb();
-            }
-        };
-
-        thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(64 * 1024, reader_sock);
-            loop {
-                match read_frame(&mut reader) {
-                    Ok((kind @ (FRAME_JSON | FRAME_JSON_ZLIB), payload)) => {
-                        match decode_json_payload::<AgentMessage>(kind, &payload) {
-                            Ok(AgentMessage::PageChanged { reason }) => {
-                                emit_event(SessionEvent::PageChanged { reason });
-                            }
-                            Ok(AgentMessage::NetworkEvent { record }) => {
-                                emit_event(SessionEvent::NetworkEvent(Box::new(record)));
-                            }
-                            Ok(msg) => {
-                                let needs_png = matches!(
-                                    &msg,
-                                    AgentMessage::Snapshot {
-                                        has_screenshot_frame: true,
-                                        ..
-                                    }
-                                );
-                                let png = if needs_png {
-                                    match read_frame(&mut reader) {
-                                        Ok((FRAME_PNG, bytes)) => Some(bytes),
-                                        Ok((other, _)) => {
-                                            let reason = format!(
-                                                "Expected screenshot frame, got kind {other}"
-                                            );
-                                            emit_event(SessionEvent::Disconnected {
-                                                reason: reason.clone(),
-                                            });
-                                            let _ = resp_tx.send(ResponseItem::Error(reason));
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            emit_event(SessionEvent::Disconnected {
-                                                reason: e.to_string(),
-                                            });
-                                            let _ =
-                                                resp_tx.send(ResponseItem::Error(e.to_string()));
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                let _ = resp_tx.send(ResponseItem::Message {
-                                    msg: Box::new(msg),
-                                    png,
-                                });
-                            }
-                            Err(e) => {
-                                let reason = format!("Decode error: {e}");
-                                emit_event(SessionEvent::Disconnected {
-                                    reason: reason.clone(),
-                                });
-                                let _ = resp_tx.send(ResponseItem::Error(reason));
-                                break;
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        emit_event(SessionEvent::Disconnected {
-                            reason: e.to_string(),
-                        });
-                        let _ = resp_tx.send(ResponseItem::Error(e.to_string()));
-                        break;
-                    }
-                }
-            }
-        });
-
-        let client = Self {
-            rpc: Mutex::new(RpcChannel {
-                writer: BufWriter::with_capacity(16 * 1024, stream),
-                resp_rx,
-            }),
-            shutdown_handle,
-        };
-        Ok((client, event_rx))
-    }
-
-    /// Serializes write + response wait under a single mutex so concurrent calls cannot scramble frames.
     fn request(&self, req: &AgentRequest) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
         self.request_with_timeout(req, Duration::from_secs(8))
     }
@@ -404,43 +314,26 @@ impl AgentClient {
         req: &AgentRequest,
         timeout: Duration,
     ) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
-        let mut ch = self
-            .rpc
-            .lock()
-            .map_err(|_| io::Error::other("rpc channel poisoned"))?;
-        if let Err(e) = write_json_frame(&mut ch.writer, req) {
-            let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-            return Err(e);
-        }
-        match ch.resp_rx.recv_timeout(timeout) {
-            Ok(ResponseItem::Message { msg, png }) => Ok((*msg, png)),
-            Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Tear down the stream so a late response can never desync subsequent requests
-                let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Agent response timed out",
-                ))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "Agent connection closed",
-                ))
+        match self {
+            Self::V1(v1) => v1.request_with_timeout(req, timeout),
+            Self::V2(v2) => {
+                let high_prio = !matches!(
+                    req,
+                    AgentRequest::GetSnapshot { .. }
+                        | AgentRequest::GetNetworkHistory
+                        | AgentRequest::RescanNetworkClients
+                );
+                let msg = v2.request_json(req, high_prio, timeout)?;
+                Ok((msg, None))
             }
         }
     }
 
     fn close_sync(&self) {
-        let _ = self.shutdown_handle.shutdown(Shutdown::Both);
-    }
-}
-
-impl Drop for AgentClient {
-    fn drop(&mut self) {
-        let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+        match self {
+            Self::V1(v1) => v1.close_sync(),
+            Self::V2(v2) => v2.close_sync(),
+        }
     }
 }
 
@@ -457,7 +350,9 @@ fn ping_stream(mut stream: TcpStream) -> io::Result<(TcpStream, ProbeHandshake)>
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-    write_json_frame(&mut stream, &AgentRequest::Ping)?;
+    // Advertise Wire v2 support inside the v1 Ping handshake so v2 probes upgrade atomically
+    // before registering push listeners, while legacy v1 probes ignore the extra key.
+    write_frame(&mut stream, FRAME_JSON, br#"{"cmd":"Ping","wire_v2":true}"#)?;
     // Skip any interleaved PageChanged / NetworkEvent notifications before Pong arrives
     for _ in 0..8 {
         match read_json_frame::<_, AgentMessage>(&mut stream)? {
@@ -620,7 +515,7 @@ impl InspectorSession {
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
         let socket_name = format!("aui_{pid}");
         let (stream, handshake) = connect_and_ping_direct(&device.serial, &socket_name)?;
-        let (client, rx) = AgentClient::from_connected_stream(stream, wake)?;
+        let (client, rx) = AgentClient::from_negotiated_stream(stream, &handshake, wake)?;
         let expected_hash = short_hash(AGENT_DEX);
         let probe_mismatch = check_probe_mismatch(&handshake, PROTOCOL_VERSION, &expected_hash);
         Ok((
@@ -632,6 +527,30 @@ impl InspectorSession {
             },
             rx,
         ))
+    }
+
+    pub fn is_wire_v2(&self) -> bool {
+        matches!(&self.inner, SessionInner::Agent(c) if c.is_v2())
+    }
+
+    /// Sends a 12-byte high-priority `CancelReq(req_id)` on Wire v2 sessions without closing
+    /// the socket (no-op on legacy v1 or fallback sessions).
+    pub fn cancel_request(&self, req_id: u32) {
+        if let SessionInner::Agent(AgentClient::V2(mux)) = &self.inner {
+            mux.cancel_request(req_id);
+        }
+    }
+
+    /// Starts a cancellable `GetNodeProperties` request (used by desktop single-slot Latest-Wins).
+    pub fn start_node_properties_request(&self, node_id: u64) -> io::Result<NodePropsHandle> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux.start_node_properties_request(node_id),
+            SessionInner::Agent(AgentClient::V1(_)) => {
+                let props = self.fetch_node_properties(node_id)?;
+                Ok(NodePropsHandle::immediate(props))
+            }
+            SessionInner::Fallback { .. } => Ok(NodePropsHandle::immediate(Vec::new())),
+        }
     }
 
     pub fn mode(&self) -> &ConnectionMode {
@@ -663,21 +582,44 @@ impl InspectorSession {
         self.fetch_snapshot_with_options(property_node_id, true)
     }
 
-    pub fn fetch_snapshot_with_options(
+    /// Fetches a snapshot progressively: on Wire v2, returns the binary skeleton/delta tree
+    /// immediately (~4-6ms) while the optional screenshot streams asynchronously on `screenshot_rx`.
+    pub fn fetch_snapshot_progressive(
         &self,
         property_node_id: Option<u64>,
         include_screenshot: bool,
-    ) -> io::Result<(Snapshot, Vec<u8>)> {
+    ) -> io::Result<ProgressiveSnapshot> {
         match &self.inner {
-            SessionInner::Agent(client) => {
-                let (msg, png) = client.request(&AgentRequest::GetSnapshot {
-                    include_screenshot,
-                    include_properties: false,
-                    property_node_id,
-                })?;
+            SessionInner::Agent(AgentClient::V2(mux)) => mux.fetch_snapshot_progressive(
+                property_node_id,
+                include_screenshot,
+                true,
+                Duration::from_secs(8),
+            ),
+            SessionInner::Agent(AgentClient::V1(v1)) => {
+                let (msg, png) = v1.request_with_timeout(
+                    &AgentRequest::GetSnapshot {
+                        include_screenshot,
+                        include_properties: false,
+                        property_node_id,
+                        base_snapshot_gen: None,
+                    },
+                    Duration::from_secs(8),
+                )?;
                 match msg {
                     AgentMessage::Snapshot { snapshot, .. } => {
-                        Ok((snapshot, png.unwrap_or_default()))
+                        let screenshot_rx = png.map(|bytes| {
+                            let (tx, rx) = mpsc::channel();
+                            let _ = tx.send(Ok(ScreenshotUpdate::Full(bytes)));
+                            rx
+                        });
+                        Ok(ProgressiveSnapshot {
+                            snapshot,
+                            used_delta: false,
+                            wire_bytes: 0,
+                            req_id: 0,
+                            screenshot_rx,
+                        })
                     }
                     AgentMessage::Error { message } => Err(io::Error::other(message)),
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
@@ -687,8 +629,135 @@ impl InspectorSession {
                 serial,
                 package_name,
                 pid,
-            } => capture_fallback_snapshot(serial, package_name, *pid),
+            } => {
+                let (snapshot, png) = capture_fallback_snapshot(serial, package_name, *pid)?;
+                let screenshot_rx = (!png.is_empty()).then(|| {
+                    let (tx, rx) = mpsc::channel();
+                    let _ = tx.send(Ok(ScreenshotUpdate::Full(png)));
+                    rx
+                });
+                Ok(ProgressiveSnapshot {
+                    snapshot,
+                    used_delta: false,
+                    wire_bytes: 0,
+                    req_id: 0,
+                    screenshot_rx,
+                })
+            }
         }
+    }
+
+    pub fn fetch_snapshot_with_options(
+        &self,
+        property_node_id: Option<u64>,
+        include_screenshot: bool,
+    ) -> io::Result<(Snapshot, Vec<u8>)> {
+        let prog = self.fetch_snapshot_progressive(property_node_id, include_screenshot)?;
+        prog.into_complete(Duration::from_secs(8))
+    }
+
+    /// Compound Wire v2 `SetPropertyAndSync`: applies the edit and returns the updated Delta/Full
+    /// tree (+ selected node properties) in a single round-trip while screenshot streams async.
+    /// Automatically falls back to `SetProperty` + `GetSnapshot` on legacy v1 probes.
+    pub fn set_property_and_sync_progressive(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        include_screenshot: bool,
+    ) -> io::Result<ProgressiveSnapshot> {
+        self.set_property_and_sync_progressive_opts(node_id, key, value, include_screenshot, false)
+    }
+
+    pub fn set_property_and_sync_progressive_opts(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        include_screenshot: bool,
+        prefer_dirty_rect: bool,
+    ) -> io::Result<ProgressiveSnapshot> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux.set_property_and_sync_progressive(
+                node_id,
+                key,
+                value,
+                include_screenshot,
+                prefer_dirty_rect,
+                Duration::from_secs(8),
+            ),
+            SessionInner::Agent(AgentClient::V1(_)) => {
+                let _ = self.set_property(node_id, key, value)?;
+                self.fetch_snapshot_progressive(Some(node_id), include_screenshot)
+            }
+            SessionInner::Fallback { .. } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "纯 ADB 只读模式下不支持内存热修改属性",
+            )),
+        }
+    }
+
+    /// Captures a lossless PNG dirty-rect patch around `node_id` / `dirty_rect` on Wire v2.
+    pub fn fetch_dirty_screenshot(
+        &self,
+        node_id: u64,
+        dirty_rect: Option<Rect>,
+        await_frame: bool,
+    ) -> io::Result<ScreenshotUpdate> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                mux.fetch_dirty_screenshot(node_id, dirty_rect, await_frame, Duration::from_secs(5))
+            }
+            SessionInner::Agent(AgentClient::V1(_)) => {
+                let (_, bytes) = self.fetch_snapshot_with_options(None, true)?;
+                Ok(ScreenshotUpdate::Full(bytes))
+            }
+            SessionInner::Fallback { .. } => Ok(ScreenshotUpdate::Unchanged),
+        }
+    }
+
+    /// High-priority body promotion for a deferred (>256 KiB) network record clicked by the user.
+    pub fn fetch_network_body(&self, request_id: u64) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                let msg = mux.request_json(
+                    &AgentRequest::FetchNetworkBody { request_id },
+                    true,
+                    Duration::from_secs(5),
+                )?;
+                Self::expect_control_ok(msg)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Resets the device-side `ProbeCircuitBreaker` manually after a trip.
+    pub fn reset_circuit_breaker(&self) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                let msg = mux.request_json(
+                    &AgentRequest::ResetCircuitBreaker,
+                    true,
+                    Duration::from_secs(5),
+                )?;
+                Self::expect_control_ok(msg)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn set_property_and_sync(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        include_screenshot: bool,
+    ) -> io::Result<(Snapshot, Vec<u8>, bool)> {
+        let prog =
+            self.set_property_and_sync_progressive(node_id, key, value, include_screenshot)?;
+        let used_delta = prog.used_delta;
+        let (snap, shot) = prog.into_complete(Duration::from_secs(8))?;
+        Ok((snap, shot, used_delta))
     }
 
     pub fn fetch_node_properties(&self, node_id: u64) -> io::Result<Vec<PropertyItem>> {
@@ -710,13 +779,24 @@ impl InspectorSession {
         node_id: u64,
         key: &str,
         value: PropertyValue,
-    ) -> io::Result<Option<UiNode>> {
+    ) -> io::Result<Option<LegacyUiNode>> {
+        self.set_property_with_frame_wait(node_id, key, value, true)
+    }
+
+    pub fn set_property_with_frame_wait(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        await_frame: bool,
+    ) -> io::Result<Option<LegacyUiNode>> {
         match &self.inner {
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::SetProperty {
                     node_id,
                     key: key.to_string(),
                     value,
+                    await_frame,
                 })?;
                 match msg {
                     AgentMessage::PropertyUpdated { ok: true, node, .. } => Ok(node),
@@ -814,6 +894,8 @@ impl InspectorSession {
 
     pub fn fetch_network_history(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
         match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux
+                .request_network_history(&AgentRequest::GetNetworkHistory, Duration::from_secs(8)),
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::GetNetworkHistory)?;
                 match msg {
@@ -832,6 +914,10 @@ impl InspectorSession {
 
     pub fn rescan_network_clients(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
         match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux.request_network_history(
+                &AgentRequest::RescanNetworkClients,
+                Duration::from_secs(8),
+            ),
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::RescanNetworkClients)?;
                 match msg {
@@ -869,7 +955,7 @@ impl InspectorSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::write_compressed_json_frame;
+    use inspector_protocol::{read_frame, write_compressed_json_frame, write_json_frame};
     use std::net::TcpListener;
 
     #[test]
@@ -906,7 +992,7 @@ mod tests {
             thread::sleep(Duration::from_millis(250));
         });
         let stream = TcpStream::connect(addr).unwrap();
-        let (client, _rx) = AgentClient::from_connected_stream(stream, None).unwrap();
+        let (client, _rx) = LegacyV1Client::from_connected_stream(stream, None).unwrap();
         let err = client
             .request_with_timeout(&AgentRequest::ResetAll, Duration::from_millis(50))
             .unwrap_err();
@@ -923,16 +1009,7 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
         });
         let stream2 = TcpStream::connect(addr2).unwrap();
-        let shutdown_handle = stream2.try_clone().unwrap();
-        let (resp_tx, resp_rx) = mpsc::channel();
-        drop(resp_tx); // immediately disconnected
-        let client2 = AgentClient {
-            rpc: Mutex::new(RpcChannel {
-                writer: BufWriter::new(stream2),
-                resp_rx,
-            }),
-            shutdown_handle,
-        };
+        let client2 = LegacyV1Client::with_closed_response_channel(stream2).unwrap();
         let disc_err = client2
             .request_with_timeout(&AgentRequest::ResetAll, Duration::from_secs(2))
             .unwrap_err();
@@ -956,7 +1033,7 @@ mod tests {
             write_json_frame(
                 &mut sock,
                 &AgentMessage::Pong {
-                    protocol_version: PROTOCOL_VERSION,
+                    protocol_version: inspector_protocol::PROTOCOL_VERSION_V1,
                     probe_hash: Some("deadbeef".into()),
                 },
             )
@@ -1018,14 +1095,22 @@ mod tests {
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (stream, handshake) = ping_stream(stream).unwrap();
-        assert_eq!(handshake.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            handshake.protocol_version,
+            inspector_protocol::PROTOCOL_VERSION_V1
+        );
         assert_eq!(handshake.probe_hash.as_deref(), Some("deadbeef"));
         let wake_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wake_count_cb = wake_count.clone();
         let wake_cb: WakeCallback = std::sync::Arc::new(move || {
             wake_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let (client, event_rx) = AgentClient::from_connected_stream(stream, Some(wake_cb)).unwrap();
+        let (client, event_rx) =
+            AgentClient::from_negotiated_stream(stream, &handshake, Some(wake_cb)).unwrap();
+        assert!(
+            !client.is_v2(),
+            "legacy v1 probe must stay cleanly on Wire v1 JSON transport"
+        );
         let (msg, _) = client.request(&AgentRequest::ResetAll).unwrap();
         assert!(matches!(
             msg,
@@ -1097,7 +1182,7 @@ mod tests {
             write_json_frame(
                 &mut sock,
                 &AgentMessage::Pong {
-                    protocol_version: PROTOCOL_VERSION,
+                    protocol_version: inspector_protocol::PROTOCOL_VERSION_V1,
                     probe_hash: Some("cafebabe".into()),
                 },
             )
@@ -1166,7 +1251,7 @@ mod tests {
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (stream, handshake) = ping_stream(stream).unwrap();
-        let (client, _rx) = AgentClient::from_connected_stream(stream, None).unwrap();
+        let (client, _rx) = AgentClient::from_negotiated_stream(stream, &handshake, None).unwrap();
         let session = InspectorSession {
             mode: ConnectionMode::AgentAttached,
             probe_handshake: Some(handshake),
@@ -1286,5 +1371,207 @@ mod tests {
         ));
         assert!(sess_rel.probe_handshake().is_none());
         assert!(sess_rel.probe_mismatch().is_none());
+    }
+
+    #[test]
+    fn wire_v2_negotiation_upgrades_to_mux_progressive_delta_and_cancel_props() {
+        use inspector_protocol::{
+            FLAG_DELTA, FLAG_HAS_FOLLOWUP, MSG_CANCEL_REQ, MSG_DELTA_SNAPSHOT_BIN, MSG_JSON_REQ,
+            MSG_JSON_RESP, MSG_SCREENSHOT_BIN, MSG_SNAPSHOT_BIN, NO_IDX, NodeBuildInput, NodeKind,
+            PropertyGroup, PropertyItem, Rect, SnapshotBuilder, WindowKind,
+            encode_delta_snapshot_bin, encode_snapshot_bin, read_v2_frame, write_v2_frame,
+        };
+
+        let make_snap = |gen_id: u64, title: &str| {
+            let mut b =
+                SnapshotBuilder::new("com.example.mux", 777, 1080, 2400, 3.0).snapshot_gen(gen_id);
+            let w = b.begin_window(
+                1,
+                WindowKind::Activity,
+                "Main",
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1080,
+                    bottom: 2400,
+                },
+            );
+            let r = b.push_node(
+                w,
+                NO_IDX,
+                0,
+                NodeBuildInput {
+                    node_id: 1,
+                    kind: NodeKind::XmlView,
+                    class_name: "android.widget.FrameLayout",
+                    simple_name: "FrameLayout",
+                    res_id_name: Some("android:content"),
+                    source_layout_res: None,
+                    fragment_name: None,
+                    compose_source: None,
+                    text_preview: Some(title),
+                    content_desc: None,
+                    transparent_bg: false,
+                    bounds: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 1080,
+                        bottom: 2400,
+                    },
+                    visible: true,
+                },
+                vec![],
+            );
+            b.finish_node(r);
+            b.end_window(w);
+            b.build()
+        };
+
+        let snap1 = make_snap(1, "initial");
+        let snap2 = make_snap(2, "after_sync");
+        let snap1_bin = encode_snapshot_bin(&snap1, true);
+        let snap2_delta = encode_delta_snapshot_bin(&snap1, &snap2, false);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            // 1. Initial v1 Ping with "wire_v2": true -> Pong(protocol_version = 2)
+            let (kind, payload) = read_frame(&mut sock).unwrap();
+            assert_eq!(kind, FRAME_JSON);
+            assert!(
+                String::from_utf8_lossy(&payload).contains("\"wire_v2\":true"),
+                "desktop handshake Ping must advertise wire_v2:true"
+            );
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("aabbccdd".into()),
+                },
+            )
+            .unwrap();
+
+            // 2. GetSnapshot -> progressive full binary tree + followup screenshot
+            let (h1, p1) = read_v2_frame(&mut sock).unwrap();
+            assert_eq!(h1.msg_type, MSG_JSON_REQ);
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p1).unwrap(),
+                AgentRequest::GetSnapshot {
+                    base_snapshot_gen: None,
+                    ..
+                }
+            ));
+            write_v2_frame(
+                &mut sock,
+                FLAG_HAS_FOLLOWUP,
+                MSG_SNAPSHOT_BIN,
+                h1.req_id,
+                &snap1_bin,
+            )
+            .unwrap();
+            write_v2_frame(
+                &mut sock,
+                0,
+                MSG_SCREENSHOT_BIN,
+                h1.req_id,
+                b"\xff\xd8\xff\xd9",
+            )
+            .unwrap();
+
+            // 3. SetPropertyAndSync -> DeltaSnapshot (no screenshot)
+            let (h2, p2) = read_v2_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p2).unwrap(),
+                AgentRequest::SetPropertyAndSync {
+                    node_id: 1,
+                    base_snapshot_gen: Some(1),
+                    ..
+                }
+            ));
+            write_v2_frame(
+                &mut sock,
+                FLAG_DELTA,
+                MSG_DELTA_SNAPSHOT_BIN,
+                h2.req_id,
+                &snap2_delta,
+            )
+            .unwrap();
+
+            // 4. First GetNodeProperties cancelled by desktop via CancelReq; second succeeds on SAME socket
+            let (h3, _p3) = read_v2_frame(&mut sock).unwrap();
+            let (h_cancel, p_cancel) = read_v2_frame(&mut sock).unwrap();
+            assert_eq!(h_cancel.msg_type, MSG_CANCEL_REQ);
+            assert_eq!(h_cancel.req_id, h3.req_id);
+            assert!(p_cancel.is_empty());
+
+            let (h4, _p4) = read_v2_frame(&mut sock).unwrap();
+            let props_resp = serde_json::to_vec(&AgentMessage::NodeProperties {
+                node_id: 1,
+                found: true,
+                properties: vec![PropertyItem {
+                    key: "text".into(),
+                    label: "Text".into(),
+                    group: PropertyGroup::Typography,
+                    value: PropertyValue::String("after_sync".into()),
+                    editable: true,
+                    readonly_reason: None,
+                }],
+            })
+            .unwrap();
+            write_v2_frame(&mut sock, 0, MSG_JSON_RESP, h4.req_id, &props_resp).unwrap();
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (stream, handshake) = ping_stream(stream).unwrap();
+        assert_eq!(handshake.protocol_version, PROTOCOL_VERSION);
+        let (client, _rx) = AgentClient::from_negotiated_stream(stream, &handshake, None).unwrap();
+        assert!(
+            client.is_v2(),
+            "protocol_version=2 must upgrade to MuxClient"
+        );
+
+        let session = InspectorSession {
+            mode: ConnectionMode::AgentAttached,
+            probe_handshake: Some(handshake),
+            probe_mismatch: None,
+            inner: SessionInner::Agent(client),
+        };
+        assert!(session.is_wire_v2());
+
+        let prog1 = session.fetch_snapshot_progressive(None, true).unwrap();
+        assert!(!prog1.used_delta);
+        assert_eq!(
+            prog1.snapshot.get_node(1).unwrap().text_preview(),
+            Some("initial")
+        );
+        let shot = prog1.screenshot_rx.unwrap().recv().unwrap().unwrap();
+        assert_eq!(shot, ScreenshotUpdate::Full(b"\xff\xd8\xff\xd9".to_vec()));
+
+        let prog2 = session
+            .set_property_and_sync_progressive(
+                1,
+                "text",
+                PropertyValue::String("after_sync".into()),
+                false,
+            )
+            .unwrap();
+        assert!(prog2.used_delta);
+        assert_eq!(
+            prog2.snapshot.get_node(1).unwrap().text_preview(),
+            Some("after_sync")
+        );
+
+        let stale_handle = session.start_node_properties_request(1).unwrap();
+        session.cancel_request(stale_handle.req_id);
+        drop(stale_handle);
+
+        let fresh_handle = session.start_node_properties_request(1).unwrap();
+        let props = fresh_handle.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].value, PropertyValue::String("after_sync".into()));
+
+        drop(session);
+        server.join().unwrap();
     }
 }

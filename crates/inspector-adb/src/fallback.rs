@@ -1,8 +1,8 @@
 use crate::adb_client;
 use crate::discovery::run_adb_timeout;
 use inspector_protocol::{
-    NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
-    WindowNode,
+    NO_IDX, NodeBuildInput, NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot,
+    SnapshotBuilder, WindowKind,
 };
 use std::collections::HashMap;
 use std::io;
@@ -115,48 +115,38 @@ pub fn capture_fallback_snapshot(
         right: screen_w,
         bottom: screen_h,
     };
-    let root = UiNode {
-        node_id: 1,
-        kind: NodeKind::XmlView,
-        class_name: "android.view.View".into(),
-        simple_name: "ScreenRoot (只读降级)".into(),
-        res_id_name: None,
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: Some(detail.clone()),
-        content_desc: None,
-        transparent_bg: false,
-        bounds,
-        visible: true,
-        properties: vec![ro_prop(
+    let mut b =
+        SnapshotBuilder::new(package_name, pid, screen_w, screen_h, density).read_only_mode(true);
+    let w = b.begin_window(1, WindowKind::Activity, package_name, bounds);
+    let r = b.push_node(
+        w,
+        NO_IDX,
+        0,
+        NodeBuildInput {
+            node_id: 1,
+            kind: NodeKind::XmlView,
+            class_name: "android.view.View",
+            simple_name: "ScreenRoot (只读降级)",
+            res_id_name: None,
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: Some(&detail),
+            content_desc: None,
+            transparent_bg: false,
+            bounds,
+            visible: true,
+        },
+        vec![ro_prop(
             "fallback_note",
             "降级说明",
             PropertyGroup::Identity,
-            PropertyValue::String(detail),
+            PropertyValue::String(detail.clone()),
         )],
-        children: Vec::new(),
-    };
-    Ok((
-        Snapshot {
-            package_name: package_name.to_string(),
-            pid,
-            screen_width: screen_w,
-            screen_height: screen_h,
-            density,
-            read_only_mode: true,
-            truncated: false,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                kind: WindowKind::Activity,
-                title: package_name.to_string(),
-                bounds,
-                root,
-            }],
-        },
-        png,
-    ))
+    );
+    b.finish_node(r);
+    b.end_window(w);
+    Ok((b.build(), png))
 }
 
 fn extract_xml_slice(raw: &str) -> Option<&str> {
@@ -196,62 +186,51 @@ pub fn parse_uiautomator_xml(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let mut next_id: u64 = 1;
-    let mut windows = Vec::new();
+    let mut builder =
+        SnapshotBuilder::new(package_name, pid, screen_w, screen_h, 3.0).read_only_mode(true);
     let root_elem = doc.root_element();
 
     for child in root_elem.children().filter(|n| n.is_element()) {
-        let root_node = convert_node(child, &mut next_id);
+        let win_id = next_id;
+        let bounds = child
+            .attribute("bounds")
+            .and_then(parse_bounds)
+            .unwrap_or_default();
         let title = child
             .attribute("package")
             .filter(|s| !s.is_empty())
-            .unwrap_or(package_name)
-            .to_string();
-        windows.push(WindowNode {
-            window_id: root_node.node_id,
-            kind: WindowKind::Activity,
-            title,
-            bounds: root_node.bounds,
-            root: root_node,
-        });
+            .unwrap_or(package_name);
+        let w = builder.begin_window(win_id, WindowKind::Activity, title, bounds);
+        push_xml_node(&mut builder, w, NO_IDX, 0, child, &mut next_id);
+        builder.end_window(w);
     }
 
-    Ok(Snapshot {
-        package_name: package_name.to_string(),
-        pid,
-        screen_width: screen_w,
-        screen_height: screen_h,
-        density: 3.0,
-        read_only_mode: true,
-        truncated: false,
-        dirty_node_ids: Vec::new(),
-        windows,
-    })
+    Ok(builder.build())
 }
 
-fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
+fn push_xml_node(
+    builder: &mut SnapshotBuilder,
+    win_idx: usize,
+    parent_idx: u32,
+    depth: u16,
+    elem: roxmltree::Node<'_, '_>,
+    next_id: &mut u64,
+) {
     let id = *next_id;
     *next_id += 1;
 
-    let class_name = elem
-        .attribute("class")
-        .unwrap_or("android.view.View")
-        .to_string();
-    let simple_name = class_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(&class_name)
-        .to_string();
+    let class_name = elem.attribute("class").unwrap_or("android.view.View");
+    let simple_name = class_name.rsplit('.').next().unwrap_or(class_name);
 
     let res_id_name = elem
         .attribute("resource-id")
         .filter(|s| !s.is_empty())
-        .map(|s| s.rsplit('/').next().unwrap_or(s).to_string());
+        .map(|s| s.rsplit('/').next().unwrap_or(s));
 
     let text = elem
         .attribute("text")
         .filter(|s| !s.is_empty())
-        .or_else(|| elem.attribute("content-desc").filter(|s| !s.is_empty()))
-        .map(ToString::to_string);
+        .or_else(|| elem.attribute("content-desc").filter(|s| !s.is_empty()));
 
     let bounds = elem
         .attribute("bounds")
@@ -260,14 +239,8 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
 
     let visible = elem.attribute("visible-to-user").unwrap_or("true") != "false";
 
-    let content_desc = elem
-        .attribute("content-desc")
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let package = elem
-        .attribute("package")
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let content_desc = elem.attribute("content-desc").filter(|s| !s.is_empty());
+    let package = elem.attribute("package").filter(|s| !s.is_empty());
 
     let mut state_flags = Vec::new();
     if elem.attribute("clickable") == Some("true") {
@@ -298,20 +271,20 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
             PropertyValue::String(state_flags.join(" ")),
         ));
     }
-    if let Some(ref desc) = content_desc {
+    if let Some(desc) = content_desc {
         properties.push(ro_prop(
             "content_desc",
             "ContentDesc",
             PropertyGroup::Identity,
-            PropertyValue::String(desc.clone()),
+            PropertyValue::String(desc.to_string()),
         ));
     }
-    if let Some(ref pkg) = package {
+    if let Some(pkg) = package {
         properties.push(ro_prop(
             "package",
             "Package",
             PropertyGroup::Identity,
-            PropertyValue::String(pkg.clone()),
+            PropertyValue::String(pkg.to_string()),
         ));
     }
     properties.push(ro_prop(
@@ -326,38 +299,48 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
         PropertyGroup::Layout,
         PropertyValue::Int(bounds.height() as i64),
     ));
-    if let Some(ref t) = text {
+    if let Some(t) = text {
         properties.push(ro_prop(
             "text",
             "Text",
             PropertyGroup::Typography,
-            PropertyValue::String(t.clone()),
+            PropertyValue::String(t.to_string()),
         ));
     }
 
-    let children = elem
-        .children()
-        .filter(|n| n.is_element())
-        .map(|c| convert_node(c, next_id))
-        .collect();
-
-    UiNode {
-        node_id: id,
-        kind: NodeKind::XmlView,
-        class_name,
-        simple_name,
-        res_id_name,
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: text,
-        content_desc,
-        transparent_bg: false,
-        bounds,
-        visible,
+    let idx = builder.push_node(
+        win_idx,
+        parent_idx,
+        depth,
+        NodeBuildInput {
+            node_id: id,
+            kind: NodeKind::XmlView,
+            class_name,
+            simple_name,
+            res_id_name,
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: text,
+            content_desc,
+            transparent_bg: false,
+            bounds,
+            visible,
+        },
         properties,
-        children,
+    );
+
+    for child in elem.children().filter(|n| n.is_element()) {
+        push_xml_node(
+            builder,
+            win_idx,
+            idx,
+            depth.saturating_add(1),
+            child,
+            next_id,
+        );
     }
+    builder.finish_node(idx);
 }
 
 fn ro_prop(key: &str, label: &str, group: PropertyGroup, value: PropertyValue) -> PropertyItem {
@@ -432,23 +415,22 @@ mod tests {
         let snap = parse_uiautomator_xml(xml, "com.demo.app", 99, 1080, 2400).unwrap();
         assert!(snap.read_only_mode);
         assert_eq!(snap.windows.len(), 1);
-        let btn = &snap.windows[0].root.children[0];
-        assert_eq!(btn.res_id_name.as_deref(), Some("btn_buy"));
-        assert_eq!(btn.text_preview.as_deref(), Some("Buy Now"));
-        assert_eq!(btn.bounds.width(), 400);
-        assert_eq!(btn.bounds.height(), 120);
-        assert!(btn.properties.iter().all(|p| !p.editable));
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let btn = root.children().next().unwrap();
+        assert_eq!(btn.res_id_name(), Some("btn_buy"));
+        assert_eq!(btn.text_preview(), Some("Buy Now"));
+        assert_eq!(btn.bounds().width(), 400);
+        assert_eq!(btn.bounds().height(), 120);
+        assert!(btn.properties().iter().all(|p| !p.editable));
     }
 
     #[test]
     fn rejects_malformed_xml_and_handles_bounds_and_escaped_attributes() {
-        // extract_xml_slice negatives
         assert_eq!(extract_xml_slice(""), None);
         assert_eq!(extract_xml_slice("ERROR: could not get idle state"), None);
         assert_eq!(extract_xml_slice("<hierarchy><node/>"), None);
         assert_eq!(extract_xml_slice("</hierarchy><hierarchy>"), None);
 
-        // Malformed / unclosed XML returns InvalidData without panic
         let err = parse_uiautomator_xml(
             "<hierarchy><node bounds=\"[0,0][10,10]\"></hierarchy>",
             "p",
@@ -459,7 +441,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // parse_bounds edge cases: valid, whitespace, negative, reversed, i32 overflow, malformed
         assert_eq!(
             parse_bounds(" [-10,-20][100,200] "),
             Some(Rect {
@@ -486,7 +467,6 @@ mod tests {
             assert_eq!(parse_bounds(bad), None, "expected None for bounds {bad:?}");
         }
 
-        // Escaped XML entities, content-desc fallback, visible-to-user=false, missing optional attrs
         let xml = concat!(
             "<hierarchy rotation=\"0\">",
             "<node class=\"android.widget.LinearLayout\" package=\"\" bounds=\"[0,0][1080,2400]\">",
@@ -497,27 +477,27 @@ mod tests {
         );
         let snap = parse_uiautomator_xml(xml, "com.fallback.pkg", 7, 1080, 2400).unwrap();
         assert_eq!(snap.windows.len(), 1);
-        assert_eq!(snap.windows[0].title, "com.fallback.pkg");
-        let lbl = &snap.windows[0].root.children[0];
-        assert_eq!(lbl.text_preview.as_deref(), Some("A & B <3> \"ok\" 'hi'"));
-        assert_eq!(lbl.res_id_name.as_deref(), Some("lbl"));
-        assert!(lbl.visible);
+        assert_eq!(snap.window_title(&snap.windows[0]), "com.fallback.pkg");
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let mut children = root.children();
+        let lbl = children.next().unwrap();
+        assert_eq!(lbl.text_preview(), Some("A & B <3> \"ok\" 'hi'"));
+        assert_eq!(lbl.res_id_name(), Some("lbl"));
+        assert!(lbl.visible());
 
-        let hidden = &snap.windows[0].root.children[1];
-        assert_eq!(hidden.class_name, "android.view.View");
-        assert_eq!(hidden.text_preview.as_deref(), Some("Close & Back"));
-        assert_eq!(hidden.content_desc.as_deref(), Some("Close & Back"));
-        assert!(!hidden.visible);
-        assert_eq!(hidden.bounds, Rect::default());
+        let hidden = children.next().unwrap();
+        assert_eq!(hidden.class_name(), "android.view.View");
+        assert_eq!(hidden.text_preview(), Some("Close & Back"));
+        assert_eq!(hidden.content_desc(), Some("Close & Back"));
+        assert!(!hidden.visible());
+        assert_eq!(hidden.bounds(), Rect::default());
     }
 
     #[test]
     fn handles_empty_multi_window_deep_hierarchies_and_png_headers() {
-        // 1. Empty hierarchy -> 0 windows
         let empty = parse_uiautomator_xml("<hierarchy/>", "com.demo", 1, 1080, 2400).unwrap();
         assert!(empty.windows.is_empty());
 
-        // 2. Multiple top-level windows + 50-level deep nesting
         let mut deep =
             String::from("<hierarchy><node package=\"com.a\" bounds=\"[0,0][100,100]\"/>");
         for _ in 0..50 {
@@ -529,18 +509,17 @@ mod tests {
         deep.push_str("</hierarchy>");
         let snap = parse_uiautomator_xml(&deep, "com.demo", 2, 1080, 2400).unwrap();
         assert_eq!(snap.windows.len(), 2);
-        assert_eq!(snap.windows[0].title, "com.a");
-        assert_eq!(snap.windows[1].title, "com.b");
-        let mut cur = &snap.windows[1].root;
+        assert_eq!(snap.window_title(&snap.windows[0]), "com.a");
+        assert_eq!(snap.window_title(&snap.windows[1]), "com.b");
+        let mut cur = snap.window_root(&snap.windows[1]).unwrap();
         let mut depth = 1usize;
-        while let Some(child) = cur.children.first() {
-            assert_eq!(child.node_id, cur.node_id + 1);
+        while let Some(child) = cur.children().next() {
+            assert_eq!(child.node_id(), cur.node_id() + 1);
             cur = child;
             depth += 1;
         }
         assert_eq!(depth, 50);
 
-        // 3. PNG IHDR dimension parsing
         let mut valid_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
         valid_png.extend_from_slice(&1080u32.to_be_bytes());
         valid_png.extend_from_slice(&2400u32.to_be_bytes());
@@ -571,9 +550,10 @@ mod tests {
         );
         let snap = parse_uiautomator_xml(xml, "com.demo.release", 55, 1080, 2400).unwrap();
         assert!(!snap.truncated);
-        let cb = &snap.windows[0].root.children[0];
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let cb = root.children().next().unwrap();
         let prop_val = |key: &str| {
-            cb.properties
+            cb.properties()
                 .iter()
                 .find(|p| p.key == key)
                 .map(|p| p.value.display_text())
@@ -584,6 +564,6 @@ mod tests {
         );
         assert_eq!(prop_val("content_desc").as_deref(), Some("Terms checkbox"));
         assert_eq!(prop_val("package").as_deref(), Some("com.demo.release"));
-        assert!(cb.properties.iter().all(|p| !p.editable));
+        assert!(cb.properties().iter().all(|p| !p.editable));
     }
 }

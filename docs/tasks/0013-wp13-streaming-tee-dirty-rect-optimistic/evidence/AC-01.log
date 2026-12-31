@@ -1,0 +1,14 @@
+[e2e-project] step=wp13-network-perf-bench mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; DEFAULT_SDK="$HOME/Library/Android/sdk"; ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$DEFAULT_SDK}}"; if [[ -z "${JAVA_HOME:-}" && -d "/Applications/Android Studio.app/Contents/jbr/Contents/Home" ]]; then export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"; export PATH="$JAVA_HOME/bin:$PATH"; fi; ANDROID_JAR="$ANDROID_SDK/platforms/android-35/android.jar"; if [[ ! -f "$ANDROID_JAR" ]]; then ANDROID_JAR="$(ls -d "$ANDROID_SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)"; fi; OUT_DIR="$PWD/target/agent-test-classes"; SHIM_DIR="$PWD/target/agent-test-shim-classes"; rm -rf "$OUT_DIR" "$SHIM_DIR"; mkdir -p "$OUT_DIR" "$SHIM_DIR"; javac --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$OUT_DIR" $(find agent-android/src agent-android/test -name '"'"'*.java'"'"' ! -path '"'"'agent-android/test/org/*'"'"'); javac --release 11 -Xlint:unchecked -Werror -d "$SHIM_DIR" $(find agent-android/test/org -name '"'"'*.java'"'"'); java -cp "$SHIM_DIR:$OUT_DIR:$ANDROID_JAR" dev.aui.agent.NetworkPerfBench; echo '"'"'WP13_AC01_OK'"'"''
+注: agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+[WP-13 NetworkPerfBench] 2 MiB ASCII JSON: payload=2097092 B (2.00 MiB), total_alloc=2474560 B (2.36 MiB), wire=2097647 B
+[WP-13 NetworkPerfBench] 2 MiB CJK JSON: payload=2097104 B (2.00 MiB), total_alloc=2251872 B (2.15 MiB), wire=2097659 B
+[WP-13 NetworkPerfBench] 50 MiB upload BoundedCountingSink: total_written=52428800 B, captured=2097152 B, total_alloc=2.01 MiB
+[WP-13 NetworkPerfBench] Disconnect passthrough (1000x): passed=1000, alloc=0 B
+[WP-13 NetworkPerfBench] 100 req/s + 13.6 MB/s loopback: pings=40, net_events=131, body_chunks=65, Ping p50=0.06 ms, p99=0.20 ms, max=0.20 ms
+NetworkPerfBench PASSED
+WP13_AC01_OK
+
+[e2e-project] exit_code=0

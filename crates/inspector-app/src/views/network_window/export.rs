@@ -316,7 +316,7 @@ impl NetworkWindowView {
                         .snapshot
                         .snapshot
                         .as_ref()
-                        .map(|s| s.package_name.clone())
+                        .map(|s| s.package_name().to_string())
                 });
             (app_ref.network_records_snapshot(), pkg)
         };

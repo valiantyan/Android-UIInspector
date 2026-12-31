@@ -324,27 +324,32 @@ public final class PageChangeObserver {
     private static long computeUiSignature() {
         long h = 1469598103934665603L;
         int[] budget = new int[]{MAX_VISIBLE_NODES};
+        long deadlineNanos = System.nanoTime() + 400_000L; // 0.4ms wall-clock budget for 120Hz zero-jank
         List<View> roots = WindowCollector.getVisibleWindowViews();
         h = ViewInspector.mix(h, roots.size());
         for (View root : roots) {
-            h = hashVisibleViewTree(root, h, 0, budget);
+            if (System.nanoTime() >= deadlineNanos) break;
+            h = hashVisibleViewTree(root, h, 0, budget, deadlineNanos);
         }
-        Map<View, Activity> activities = WindowCollector.buildDecorToActivityMap();
-        IdentityHashMap<Activity, Boolean> seen = new IdentityHashMap<>();
-        for (View root : roots) {
-            Activity act = activities.get(root);
-            if (act == null || seen.put(act, Boolean.TRUE) != null) continue;
-            h = ViewInspector.mix(h, System.identityHashCode(act));
-            Object sfm = ComposeInspector.invokeZeroArg(act, "getSupportFragmentManager");
-            if (sfm != null) {
-                h = hashFragments(sfm, h, 0);
+        if (System.nanoTime() < deadlineNanos) {
+            Map<View, Activity> activities = WindowCollector.buildDecorToActivityMap();
+            IdentityHashMap<Activity, Boolean> seen = new IdentityHashMap<>();
+            for (View root : roots) {
+                if (System.nanoTime() >= deadlineNanos) break;
+                Activity act = activities.get(root);
+                if (act == null || seen.put(act, Boolean.TRUE) != null) continue;
+                h = ViewInspector.mix(h, System.identityHashCode(act));
+                Object sfm = ComposeInspector.invokeZeroArg(act, "getSupportFragmentManager");
+                if (sfm != null) {
+                    h = hashFragments(sfm, h, 0);
+                }
             }
         }
         return h;
     }
 
-    private static long hashVisibleViewTree(View v, long h, int depth, int[] budget) {
-        if (budget[0] <= 0) return h;
+    private static long hashVisibleViewTree(View v, long h, int depth, int[] budget, long deadlineNanos) {
+        if (budget[0] <= 0 || System.nanoTime() >= deadlineNanos) return h;
         budget[0]--;
 
         int vis = v.getVisibility();
@@ -395,7 +400,7 @@ public final class PageChangeObserver {
             }
         }
 
-        if (ComposeInspector.isComposeHostView(v)) {
+        if (ComposeInspector.isComposeHostView(v) && ProbeCircuitBreaker.isComposeReflectionAllowed()) {
             h = ComposeInspector.hashComposeTree(v, h, budget);
         }
 
@@ -404,10 +409,10 @@ public final class PageChangeObserver {
             int count = vg.getChildCount();
             h = ViewInspector.mix(h, count);
             for (int i = 0; i < count; i++) {
-                if (budget[0] <= 0) break;
+                if (budget[0] <= 0 || System.nanoTime() >= deadlineNanos) break;
                 View child = vg.getChildAt(i);
                 if (child != null) {
-                    h = hashVisibleViewTree(child, h, depth + 1, budget);
+                    h = hashVisibleViewTree(child, h, depth + 1, budget, deadlineNanos);
                 }
             }
         }

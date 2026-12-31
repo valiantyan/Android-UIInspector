@@ -33,10 +33,10 @@ public final class WindowCollector {
     private static final String TAG = "AuiAgent";
     static final int MAX_TOTAL_NODES = 1500;
     static final int MIN_OVERLAY_WINDOW_BUDGET = 250;
-    private static volatile int lastTotalViewNodes = 0;
-    private static volatile int lastFastPathHits = 0;
-    private static volatile int lastFastPathVerifyMismatches = 0;
-    private static volatile boolean firstFastPathVerified = false;
+    static volatile int lastTotalViewNodes = 0;
+    static volatile int lastFastPathHits = 0;
+    static volatile int lastFastPathVerifyMismatches = 0;
+    static volatile boolean firstFastPathVerified = false;
     private static final byte[] K_PKG = FastJsonWriter.keyBytes("package_name");
     private static final byte[] K_PID = FastJsonWriter.keyBytes("pid");
     private static final byte[] K_SW = FastJsonWriter.keyBytes("screen_width");
@@ -563,7 +563,7 @@ public final class WindowCollector {
         w.endObject();
     }
 
-    private static boolean isIdentityTransform(View view) {
+    static boolean isIdentityTransform(View view) {
         return view.getTranslationX() == 0f
                 && view.getTranslationY() == 0f
                 && view.getScaleX() == 1f
@@ -811,7 +811,7 @@ public final class WindowCollector {
         w.endObject();
     }
 
-    private static String classifyWindowKind(View root, Activity matchedActivity, String matchedDialogClass) {
+    static String classifyWindowKind(View root, Activity matchedActivity, String matchedDialogClass) {
         if (matchedActivity != null) {
             return "Activity";
         }
@@ -849,7 +849,7 @@ public final class WindowCollector {
         return "Other";
     }
 
-    private static String resolveWindowTitle(View root, Activity matchedActivity, String matchedDialogClass) {
+    static String resolveWindowTitle(View root, Activity matchedActivity, String matchedDialogClass) {
         if (matchedActivity != null) {
             return matchedActivity.getClass().getName();
         }

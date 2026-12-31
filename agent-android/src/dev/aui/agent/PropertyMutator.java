@@ -92,6 +92,29 @@ public final class PropertyMutator {
         void setBottomMargin(int b);
         void restoreRelativeMargins(int start, int end);
         void requestLayoutAndInvalidate();
+        default void invalidateOnly() {
+            requestLayoutAndInvalidate();
+        }
+    }
+
+    /** Returns true for pure visual/render-only properties that need invalidate() without requestLayout(). */
+    static boolean isRenderOnlyProperty(String key) {
+        if (key == null) return false;
+        switch (key) {
+            case "alpha":
+            case "bg_color":
+            case "text_color":
+            case "rotation":
+            case "rotation_x":
+            case "rotation_y":
+            case "scale_x":
+            case "scale_y":
+            case "translation_x":
+            case "translation_y":
+                return true;
+            default:
+                return false;
+        }
     }
 
     private PropertyMutator() {}
@@ -245,7 +268,6 @@ public final class PropertyMutator {
     private static boolean restoreView(SavedProp saved, View v) throws Exception {
         if ("bg_color".equals(saved.key)) {
             v.setBackground(saved.originalValue == NULL_SENTINEL ? null : (Drawable) saved.originalValue);
-            v.requestLayout();
             v.invalidate();
             return true;
         }
@@ -304,7 +326,7 @@ public final class PropertyMutator {
     private static boolean restoreAdapter(SavedProp saved, ViewAdapter a) throws Exception {
         if ("bg_color".equals(saved.key)) {
             a.setBackground(saved.originalValue == NULL_SENTINEL ? null : saved.originalValue);
-            a.requestLayoutAndInvalidate();
+            a.invalidateOnly();
             return true;
         }
         if ("text".equals(saved.key)) {
@@ -402,7 +424,11 @@ public final class PropertyMutator {
                     throw new IllegalArgumentException("Unsupported adapter property: " + key);
                 }
         }
-        a.requestLayoutAndInvalidate();
+        if (isRenderOnlyProperty(key)) {
+            a.invalidateOnly();
+        } else {
+            a.requestLayoutAndInvalidate();
+        }
     }
 
     private static int requireInt(Object raw) {
@@ -703,7 +729,9 @@ public final class PropertyMutator {
                     throw new IllegalArgumentException("Unsupported property: " + key);
                 }
         }
-        view.requestLayout();
+        if (!isRenderOnlyProperty(key)) {
+            view.requestLayout();
+        }
         view.invalidate();
     }
 

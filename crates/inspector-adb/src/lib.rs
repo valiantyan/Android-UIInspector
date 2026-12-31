@@ -9,6 +9,8 @@ mod fallback;
 mod logcat;
 mod probe_deploy;
 mod session;
+mod transport_v1;
+mod transport_v2;
 
 use std::sync::Arc;
 
@@ -40,3 +42,7 @@ pub use session::{
     AttachPhaseBreakdown, ConnectionMode, InspectorSession, ProbeHandshake, SessionEvent,
     check_probe_mismatch,
 };
+pub use transport_v2::{NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
+
+#[doc(hidden)]
+pub use transport_v2::MuxClient;

@@ -13,7 +13,7 @@ pub use resolve::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::{NodeKind, Rect, UiNode};
+    use inspector_protocol::{NodeKind, NodeSourceInfo, NodeSourceRef};
     use std::fs;
     use std::path::PathBuf;
 
@@ -89,8 +89,8 @@ mod tests {
         dir
     }
 
-    fn base_node() -> UiNode {
-        UiNode {
+    fn base_node() -> NodeSourceInfo {
+        NodeSourceInfo {
             node_id: 1,
             kind: NodeKind::XmlView,
             class_name: "android.widget.TextView".into(),
@@ -99,13 +99,6 @@ mod tests {
             source_layout_res: None,
             fragment_name: None,
             compose_source: None,
-            text_preview: None,
-            content_desc: None,
-            transparent_bg: false,
-            bounds: Rect::default(),
-            visible: true,
-            properties: vec![],
-            children: vec![],
         }
     }
 
@@ -143,7 +136,7 @@ mod tests {
         aar_child.source_layout_res = Some("design_bottom_navigation_item".into());
         aar_child.res_id_name = Some("navigation_bar_item_icon_view".into());
         let anc_loc = idx
-            .resolve_node_source_with_ancestors(&aar_child, &[&node], None)
+            .resolve_node_source_with_ancestors(&aar_child, &[NodeSourceRef::from(&node)], None)
             .expect("should fall back to local ancestor");
         assert!(anc_loc.path.ends_with("activity_home.xml"));
         assert!(anc_loc.reason.contains("design_bottom_navigation_item.xml"));
@@ -358,7 +351,7 @@ mod tests {
         let loc_anc_compose = idx2
             .resolve_node_source_with_ancestors(
                 &leaf_compose,
-                &[&child_tag],
+                &[NodeSourceRef::from(&child_tag)],
                 Some("com.demo.player.PlayerFragment"),
             )
             .expect("should backtrack to Compose ancestor testTag");
@@ -373,7 +366,7 @@ mod tests {
         let loc_outer_xml = idx2
             .resolve_node_source_with_ancestors(
                 &leaf_compose,
-                &[&compose_host],
+                &[NodeSourceRef::from(&compose_host)],
                 Some("com.demo.player.PlayerFragment"),
             )
             .expect("should backtrack to outer ComposeView XML layout");

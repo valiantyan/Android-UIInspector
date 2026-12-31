@@ -2304,6 +2304,518 @@ public final class AgentPureSelfTest {
         }
     }
 
+    private static BinarySnapshotWriter.FlatNode makeWireNode(
+            long id,
+            int parentIdx,
+            int winIdx,
+            int depth,
+            int kind,
+            int flags,
+            int l, int t, int r, int b,
+            String cls,
+            String smp,
+            String resId,
+            String layoutRes,
+            String frag,
+            String composeSrc,
+            String text,
+            String desc
+    ) {
+        BinarySnapshotWriter.FlatNode n = new BinarySnapshotWriter.FlatNode();
+        n.nodeId = id;
+        n.parentIdx = parentIdx;
+        n.windowIdx = winIdx;
+        n.depth = depth;
+        n.kind = kind;
+        n.flags = flags;
+        n.left = l;
+        n.top = t;
+        n.right = r;
+        n.bottom = b;
+        n.className = cls;
+        n.simpleName = smp;
+        n.resIdName = resId;
+        n.sourceLayoutRes = layoutRes;
+        n.fragmentName = frag;
+        n.composeSource = composeSrc;
+        n.textPreview = text;
+        n.contentDesc = desc;
+        return n;
+    }
+
+    private static void testWireV2BinarySnapshotDeltaMuxAndFixture(Path outPath) throws Exception {
+        // 1. Build base multi-window FlatTree (Activity + Dialog, XML + CustomView + Compose, CJK + emoji)
+        BinarySnapshotWriter.FlatTree base = new BinarySnapshotWriter.FlatTree();
+        base.packageName = "com.example.wirev2";
+        base.pid = 4321;
+        base.screenWidth = 1080;
+        base.screenHeight = 2400;
+        base.density = 2.75f;
+        base.dirtyNodeIds.add(102L);
+
+        BinarySnapshotWriter.FlatWindow w0 = new BinarySnapshotWriter.FlatWindow();
+        w0.windowId = 1L;
+        w0.kind = BinarySnapshotWriter.WIN_ACTIVITY;
+        w0.title = "com.example.wirev2.MainActivity";
+        w0.left = 0; w0.top = 0; w0.right = 1080; w0.bottom = 2400;
+        w0.rootIdx = 0;
+        base.windows.add(w0);
+
+        int r0 = base.addNode(makeWireNode(
+                100L, -1, 0, 0, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 2400, "android.widget.FrameLayout", "FrameLayout",
+                "android:content", "activity_main", null, null, null, null));
+        int n1 = base.addNode(makeWireNode(
+                101L, r0, 0, 1, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 200, "android.widget.LinearLayout", "LinearLayout",
+                "header", "activity_main", "HomeFragment", null, null, null));
+        int n2 = base.addNode(makeWireNode(
+                102L, n1, 0, 2, BinarySnapshotWriter.KIND_CUSTOM_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                16, 20, 400, 120, "com.example.wirev2.TitleBadge", "TitleBadge",
+                "tv_title", "activity_main", null, null, "你好 Wire v2 🚀", "标题描述"));
+        base.finishNode(n2);
+        int n3 = base.addNode(makeWireNode(
+                103L, n1, 0, 2, BinarySnapshotWriter.KIND_XML_VIEW,
+                BinarySnapshotWriter.NODE_FLAG_VISIBLE | BinarySnapshotWriter.NODE_FLAG_TRANSPARENT_BG,
+                420, 20, 600, 120, "android.view.View", "View",
+                "obsolete_spacer", null, null, null, null, null));
+        base.finishNode(n3);
+        base.finishNode(n1);
+        int n4 = base.addNode(makeWireNode(
+                104L, r0, 0, 1, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 220, 1080, 1000, "androidx.compose.ui.node.LayoutNode", "ProfileCard",
+                "profile_card", null, null, "ProfileScreen.kt:42", "Compose 卡片", null));
+        int n5 = base.addNode(makeWireNode(
+                105L, n4, 0, 2, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                24, 260, 300, 340, "androidx.compose.ui.node.LayoutNode", "BuyButton",
+                "btn_buy", null, null, "ProfileScreen.kt:88", "立即购买", "Buy CTA"));
+        base.finishNode(n5);
+        base.finishNode(n4);
+        base.finishNode(r0);
+        w0.nodeCount = base.nodes.size() - w0.rootIdx;
+
+        BinarySnapshotWriter.SessionBaseline baseline = new BinarySnapshotWriter.SessionBaseline();
+        BinarySnapshotWriter.EncodedResult fullRes =
+                BinarySnapshotWriter.encodeWithBaseline(base, baseline, 0L, true);
+        assertFalse(fullRes.isDelta, "initial encode must be full binary snapshot");
+        assertEq(1L, fullRes.snapshotGen, "first snapshot_gen == 1");
+
+        // 2. Build mutated next tree: modify 102 text+bounds, delete 103, add 106 under 101, keep 104+105 subtree intact (COPY_SUBTREE), embed props on 102
+        BinarySnapshotWriter.FlatTree next = new BinarySnapshotWriter.FlatTree();
+        next.packageName = "com.example.wirev2";
+        next.pid = 4321;
+        next.screenWidth = 1080;
+        next.screenHeight = 2400;
+        next.density = 2.75f;
+        next.dirtyNodeIds.add(102L);
+        next.embeddedPropsJson.put(102L,
+                "[{\"key\":\"text\",\"label\":\"Text\",\"group\":\"Typography\",\"value\":{\"type\":\"String\",\"val\":\"已热更 🎉\"},\"editable\":true}]"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        BinarySnapshotWriter.FlatWindow nw0 = new BinarySnapshotWriter.FlatWindow();
+        nw0.windowId = 1L;
+        nw0.kind = BinarySnapshotWriter.WIN_ACTIVITY;
+        nw0.title = "com.example.wirev2.MainActivity";
+        nw0.left = 0; nw0.top = 0; nw0.right = 1080; nw0.bottom = 2400;
+        nw0.rootIdx = 0;
+        next.windows.add(nw0);
+
+        int nr0 = next.addNode(makeWireNode(
+                100L, -1, 0, 0, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 2400, "android.widget.FrameLayout", "FrameLayout",
+                "android:content", "activity_main", null, null, null, null));
+        int nn1 = next.addNode(makeWireNode(
+                101L, nr0, 0, 1, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 200, "android.widget.LinearLayout", "LinearLayout",
+                "header", "activity_main", "HomeFragment", null, null, null));
+        int nn2 = next.addNode(makeWireNode(
+                102L, nn1, 0, 2, BinarySnapshotWriter.KIND_CUSTOM_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                16, 20, 480, 140, "com.example.wirev2.TitleBadge", "TitleBadge",
+                "tv_title", "activity_main", null, null, "已热更 🎉", "标题描述"));
+        next.finishNode(nn2);
+        int nn6 = next.addNode(makeWireNode(
+                106L, nn1, 0, 2, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                500, 20, 720, 120, "android.widget.Button", "Button",
+                "btn_new", "activity_main", null, null, "新增按钮", null));
+        next.finishNode(nn6);
+        next.finishNode(nn1);
+        int nn4 = next.addNode(makeWireNode(
+                104L, nr0, 0, 1, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 220, 1080, 1000, "androidx.compose.ui.node.LayoutNode", "ProfileCard",
+                "profile_card", null, null, "ProfileScreen.kt:42", "Compose 卡片", null));
+        int nn5 = next.addNode(makeWireNode(
+                105L, nn4, 0, 2, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                24, 260, 300, 340, "androidx.compose.ui.node.LayoutNode", "BuyButton",
+                "btn_buy", null, null, "ProfileScreen.kt:88", "立即购买", "Buy CTA"));
+        next.finishNode(nn5);
+        next.finishNode(nn4);
+        next.finishNode(nr0);
+        nw0.nodeCount = next.nodes.size() - nw0.rootIdx;
+
+        BinarySnapshotWriter.EncodedResult deltaRes =
+                BinarySnapshotWriter.encodeWithBaseline(next, baseline, fullRes.snapshotGen, false);
+        assertTrue(deltaRes.isDelta, "second encode with matching base_gen must emit DeltaSnapshot");
+        assertEq(2L, deltaRes.snapshotGen, "second snapshot_gen == 2");
+        byte[] nextFullBytes = BinarySnapshotWriter.encodeFull(next, deltaRes.snapshotGen, false);
+        assertTrue(deltaRes.bytes.length < nextFullBytes.length,
+                "DeltaSnapshot must be smaller than full binary (" + deltaRes.bytes.length + " vs " + nextFullBytes.length + ")");
+
+        // 3. Verify MuxTransport 32 KiB Bulk chunking + deterministic mid-stream Interactive preemption
+        byte[] bigBulk = new byte[80 * 1024];
+        for (int i = 0; i < bigBulk.length; i++) {
+            bigBulk[i] = (byte) ((i * 31 + 7) & 0xFF);
+        }
+        ByteArrayOutputStream muxWire = new ByteArrayOutputStream();
+        AtomicReference<MuxTransport> muxRef = new AtomicReference<>();
+        AtomicInteger flushCounter = new AtomicInteger(0);
+        byte[] hiPayload = "{\"msg\":\"Pong\",\"protocol_version\":2}".getBytes(StandardCharsets.UTF_8);
+        OutputStream interceptOut = new OutputStream() {
+            @Override public void write(int b) { muxWire.write(b); }
+            @Override public void write(byte[] b, int off, int len) { muxWire.write(b, off, len); }
+            @Override public void flush() {
+                if (flushCounter.incrementAndGet() == 1) {
+                    MuxTransport m = muxRef.get();
+                    if (m != null) {
+                        m.enqueueInteractive(0, WireV2Codec.MSG_JSON_RESP, 105, hiPayload);
+                    }
+                }
+            }
+        };
+        MuxTransport mux = new MuxTransport(interceptOut, "AuiTestMux");
+        muxRef.set(mux);
+        mux.enqueueBulk(0, WireV2Codec.MSG_SCREENSHOT_BIN, 104, bigBulk, MuxTransport.COALESCE_SCREENSHOT);
+        mux.drainAndClose(2000);
+
+        byte[] muxBytes = muxWire.toByteArray();
+        ByteArrayInputStream muxIn = new ByteArrayInputStream(muxBytes);
+        WireV2Codec.Frame f1 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f2 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f3 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f4 = WireV2Codec.readV2Frame(muxIn);
+        assertEq(null, WireV2Codec.readV2Frame(muxIn), "exactly 4 Wire v2 frames emitted");
+        assertEq(WireV2Codec.MSG_SCREENSHOT_BIN, f1.msgType, "frame 1 is first 32KiB bulk chunk");
+        assertEq(WireV2Codec.MUX_BULK_CHUNK_SIZE, f1.payload.length, "chunk 1 == 32 KiB");
+        assertTrue((f1.flags & WireV2Codec.FLAG_MORE_FRAG) != 0, "chunk 1 sets FLAG_MORE_FRAG");
+        assertEq(WireV2Codec.MSG_JSON_RESP, f2.msgType, "frame 2 preempted mid-bulk by high-prio Interactive");
+        assertEq(105, f2.reqId, "frame 2 reqId == 105");
+        assertTrue((f2.flags & WireV2Codec.FLAG_HIGH_PRIO) != 0, "frame 2 sets FLAG_HIGH_PRIO");
+        assertEq(WireV2Codec.MUX_BULK_CHUNK_SIZE, f3.payload.length, "chunk 2 == 32 KiB");
+        assertEq(16 * 1024, f4.payload.length, "chunk 3 == 16 KiB");
+        assertTrue((f4.flags & WireV2Codec.FLAG_MORE_FRAG) == 0, "final chunk clears FLAG_MORE_FRAG");
+
+        WireV2Codec.Reassembler reasm = new WireV2Codec.Reassembler();
+        assertEq(null, reasm.push(f1), "partial chunk 1 buffered");
+        WireV2Codec.Frame hiOut = reasm.push(f2);
+        assertEq(105, hiOut.reqId, "interactive passes through immediately");
+        assertEq(null, reasm.push(f3), "partial chunk 2 buffered");
+        WireV2Codec.Frame fullBulkOut = reasm.push(f4);
+        assertTrue(Arrays.equals(bigBulk, fullBulkOut.payload), "reassembled 80KiB bulk matches byte-for-byte");
+
+        // 4. Verify MuxTransport markCancelled stops remaining bulk chunks & emits CancelReq
+        ByteArrayOutputStream cancelWire = new ByteArrayOutputStream();
+        AtomicReference<MuxTransport> cancelMuxRef = new AtomicReference<>();
+        AtomicInteger cancelFlushes = new AtomicInteger(0);
+        OutputStream cancelIntercept = new OutputStream() {
+            @Override public void write(int b) { cancelWire.write(b); }
+            @Override public void write(byte[] b, int off, int len) { cancelWire.write(b, off, len); }
+            @Override public void flush() {
+                if (cancelFlushes.incrementAndGet() == 1) {
+                    MuxTransport m = cancelMuxRef.get();
+                    if (m != null) m.markCancelled(201);
+                }
+            }
+        };
+        MuxTransport cancelMux = new MuxTransport(cancelIntercept, "AuiTestCancelMux");
+        cancelMuxRef.set(cancelMux);
+        cancelMux.enqueueBulk(0, WireV2Codec.MSG_SCREENSHOT_BIN, 201, bigBulk, null);
+        cancelMux.drainAndClose(2000);
+        ByteArrayInputStream cancelIn = new ByteArrayInputStream(cancelWire.toByteArray());
+        WireV2Codec.Frame cf1 = WireV2Codec.readV2Frame(cancelIn);
+        WireV2Codec.Frame cf2 = WireV2Codec.readV2Frame(cancelIn);
+        assertEq(WireV2Codec.MSG_SCREENSHOT_BIN, cf1.msgType, "cancelled stream stops after first 32KiB chunk");
+        assertEq(WireV2Codec.MSG_CANCEL_REQ, cf2.msgType, "cancelled stream emits 12B CancelReq");
+        assertEq(201, cf2.reqId, "CancelReq carries cancelled reqId");
+        assertEq(null, WireV2Codec.readV2Frame(cancelIn), "no remaining bulk chunks sent after cancel");
+
+        // 5. Verify WireV2Codec rejects bad magic & oversized len
+        boolean badMagicThrew = false;
+        try {
+            WireV2Codec.readV2Frame(new ByteArrayInputStream(new byte[]{0x01, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0}));
+        } catch (IOException expected) {
+            badMagicThrew = true;
+        }
+        assertTrue(badMagicThrew, "WireV2Codec rejects invalid magic");
+
+        // 6. Write cross-language Wire v2 binary contract fixture for Rust inspector-protocol verification
+        if (outPath != null) {
+            if (outPath.getParent() != null) {
+                Files.createDirectories(outPath.getParent());
+            }
+            ByteArrayOutputStream fixture = new ByteArrayOutputStream();
+            WireV2Codec.writeV2Frame(
+                    fixture, WireV2Codec.FLAG_HAS_FOLLOWUP, WireV2Codec.MSG_SNAPSHOT_BIN, 101,
+                    fullRes.bytes, 0, fullRes.bytes.length);
+            WireV2Codec.writeV2Frame(
+                    fixture, WireV2Codec.FLAG_DELTA, WireV2Codec.MSG_DELTA_SNAPSHOT_BIN, 102,
+                    deltaRes.bytes, 0, deltaRes.bytes.length);
+            WireV2Codec.writeV2Frame(
+                    fixture, 0, WireV2Codec.MSG_SNAPSHOT_BIN, 103,
+                    nextFullBytes, 0, nextFullBytes.length);
+            fixture.write(muxBytes);
+            WireV2Codec.writeCancelFrame(fixture, 106);
+            Files.write(outPath, fixture.toByteArray());
+        }
+    }
+
+    private static final class ChildFirstBytesClassLoader extends ClassLoader {
+        private final String targetName;
+        private final byte[] classBytes;
+
+        ChildFirstBytesClassLoader(ClassLoader parent, String targetName, byte[] classBytes) {
+            super(parent);
+            this.targetName = targetName;
+            this.classBytes = classBytes;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (targetName.equals(name)) {
+                Class<?> existing = findLoadedClass(name);
+                if (existing == null) {
+                    existing = defineClass(name, classBytes, 0, classBytes.length);
+                }
+                if (resolve) resolveClass(existing);
+                return existing;
+            }
+            return super.loadClass(name, resolve);
+        }
+    }
+
+    public static final class MultiClSample {
+        @SuppressWarnings("unused")
+        private final int marker = 7;
+
+        public String tag() {
+            return "multi-cl";
+        }
+    }
+
+    private static final class RenderSplitAdapter implements PropertyMutator.ViewAdapter {
+        int layoutCalls = 0;
+        int invalidateOnlyCalls = 0;
+        Object bg = null;
+        CharSequence text = "hi";
+        float textSizePx = 30f;
+
+        @Override public Object getBackground() { return bg; }
+        @Override public void setBackground(Object d) { bg = d; }
+        @Override public void setBackgroundColor(int argb) { bg = argb; }
+        @Override public float getTextSizePx() { return textSizePx; }
+        @Override public void setTextSizeSp(float sp) { textSizePx = sp * 3f; }
+        @Override public void setTextSizePx(float px) { textSizePx = px; }
+        @Override public CharSequence getText() { return text; }
+        @Override public void setText(CharSequence t) { text = t; }
+        @Override public boolean isMarginRelative() { return false; }
+        @Override public int getMarginStart() { return 0; }
+        @Override public int getMarginEnd() { return 0; }
+        @Override public int getMarginLeft() { return 0; }
+        @Override public int getMarginTop() { return 0; }
+        @Override public int getMarginRight() { return 0; }
+        @Override public int getMarginBottom() { return 0; }
+        @Override public void setMargins(int l, int t, int r, int b) {}
+        @Override public void setTopMargin(int t) {}
+        @Override public void setBottomMargin(int b) {}
+        @Override public void restoreRelativeMargins(int s, int e) {}
+        @Override public void requestLayoutAndInvalidate() { layoutCalls++; }
+        @Override public void invalidateOnly() { invalidateOnlyCalls++; }
+    }
+
+    private static void testWp13ReflectCacheCircuitBreakerStreamingTeeAndFixture(Path wp13OutPath) throws Exception {
+        // 1. ReflectCache multi-ClassLoader isolation (two distinct Class<?> instances with identical binary name!)
+        ReflectCache.clear();
+        String clsName = MultiClSample.class.getName();
+        String resPath = clsName.replace('.', '/') + ".class";
+        byte[] classBytes;
+        try (InputStream in = AgentPureSelfTest.class.getClassLoader().getResourceAsStream(resPath)) {
+            assertTrue(in != null, "MultiClSample class bytes available");
+            classBytes = in.readAllBytes();
+        }
+        ClassLoader cl1 = new ChildFirstBytesClassLoader(AgentPureSelfTest.class.getClassLoader(), clsName, classBytes);
+        ClassLoader cl2 = new ChildFirstBytesClassLoader(AgentPureSelfTest.class.getClassLoader(), clsName, classBytes);
+        Class<?> c1 = cl1.loadClass(clsName);
+        Class<?> c2 = cl2.loadClass(clsName);
+        assertTrue(c1 != c2, "two ClassLoaders define distinct Class<?> objects");
+        Field f1 = ReflectCache.findField(c1, "marker");
+        Field f2 = ReflectCache.findField(c2, "marker");
+        Method m1 = ReflectCache.findZeroArgMethod(c1, "tag");
+        Method m2 = ReflectCache.findZeroArgMethod(c2, "tag");
+        assertTrue(f1 != null && f2 != null && f1 != f2, "ReflectCache isolates Field handles across ClassLoaders");
+        assertTrue(m1 != null && m2 != null && m1 != m2, "ReflectCache isolates Method handles across ClassLoaders");
+        assertTrue(ReflectCache.findField(c1, "marker") == f1, "ReflectCache returns cached Field hit");
+        assertTrue(ReflectCache.cachedClassCount() >= 2, "ReflectCache tracks distinct Class<?> keys");
+        ReflectCache.clear();
+        assertEq(0, ReflectCache.cachedClassCount(), "ReflectCache.clear empties cache");
+
+        // 2. ProbeCircuitBreaker: 8ms soft budget, 150ms hard timeout, consecutive 2 timeouts & OOM trip + reset
+        ProbeCircuitBreaker.reset();
+        assertEq(8L, ProbeCircuitBreaker.SOFT_BUDGET_MS, "soft budget is 8ms");
+        assertEq(150L, ProbeCircuitBreaker.HARD_TIMEOUT_MS, "hard timeout is 150ms");
+        assertEq(2, ProbeCircuitBreaker.CONSECUTIVE_TIMEOUT_THRESHOLD, "consecutive timeout threshold is 2");
+        assertFalse(ProbeCircuitBreaker.isTripped(), "breaker initially closed");
+        assertTrue(ProbeCircuitBreaker.isComposeReflectionAllowed(), "compose allowed initially");
+
+        AtomicBoolean hookFired = new AtomicBoolean(false);
+        ProbeCircuitBreaker.setOnTripHook(() -> hookFired.set(true));
+        NetworkCaptureManager.onClientConnected();
+        NetworkCaptureManager.setCapturing(true);
+
+        // First timeout does NOT trip; success resets counter back to 0
+        assertFalse(ProbeCircuitBreaker.recordTimeout("GetSnapshot"), "1st timeout must not trip");
+        assertFalse(ProbeCircuitBreaker.isTripped(), "still closed after 1 timeout");
+        ProbeCircuitBreaker.recordSuccess();
+        assertEq(0, ProbeCircuitBreaker.getConsecutiveTimeouts(), "success resets consecutive timeout count");
+
+        // Two consecutive timeouts MUST trip breaker, fire hook, pause capture, disable compose, clear ReflectCache
+        ReflectCache.findField(c1, "marker");
+        assertFalse(ProbeCircuitBreaker.recordTimeout("GetSnapshot"), "1st of 2 consecutive timeouts");
+        assertTrue(ProbeCircuitBreaker.recordTimeout("GetSnapshot"), "2nd consecutive timeout trips breaker");
+        assertTrue(ProbeCircuitBreaker.isTripped(), "breaker is tripped");
+        assertTrue(hookFired.get(), "onTripHook invoked on trip");
+        assertFalse(ProbeCircuitBreaker.isComposeReflectionAllowed(), "compose disabled while tripped");
+        assertFalse(NetworkCaptureManager.isCapturing(), "network capture paused while tripped");
+        assertEq(0, ReflectCache.cachedClassCount(), "ReflectCache purged on trip");
+
+        // Manual / reconnect reset restores clean state, then OOM trips immediately
+        ProbeCircuitBreaker.reset();
+        NetworkCaptureManager.setCapturing(true);
+        assertFalse(ProbeCircuitBreaker.isTripped(), "reset closes breaker");
+        ProbeCircuitBreaker.recordOom(new OutOfMemoryError("simulated oom"));
+        assertTrue(ProbeCircuitBreaker.isTripped(), "OOM immediately trips breaker");
+        assertTrue(ProbeCircuitBreaker.getTripReason().startsWith("oom:"), "trip reason records OOM");
+        ProbeCircuitBreaker.reset();
+        ProbeCircuitBreaker.setOnTripHook(null);
+        NetworkCaptureManager.setCapturing(true);
+
+        // 3. Disconnect 0-alloc passthrough
+        NetworkCaptureManager.clearHistory();
+        NetworkCaptureManager.onClientDisconnected();
+        assertFalse(NetworkCaptureManager.isCapturing(), "disconnected pauses capturing");
+        byte[] ignoredMeta = BinaryNetFrame.encodeMetaJson(
+                888L, 1_700_000_000_000L, 1L, "Completed", "OkHttp",
+                "GET", "https://example.com/ignored", Collections.emptyList(),
+                OkHttpHook.HEADER_STAGE_WIRE, null, null, 200, "OK",
+                Collections.emptyList(), null, null, null, false);
+        NetworkCaptureManager.emitBinaryRecord(
+                new BinaryNetFrame.RecordData(888L, ignoredMeta, null, null, false), null);
+        assertEq(0, NetworkCaptureManager.historySize(), "disconnected passthrough drops capture allocations");
+        NetworkCaptureManager.onClientConnected();
+        assertTrue(NetworkCaptureManager.isCapturing(), "reconnected resumes capturing");
+
+        // 4. PropertyMutator render-only vs layout separation
+        assertTrue(PropertyMutator.isRenderOnlyProperty("alpha"), "alpha is render-only");
+        assertTrue(PropertyMutator.isRenderOnlyProperty("bg_color"), "bg_color is render-only");
+        assertTrue(PropertyMutator.isRenderOnlyProperty("text_color"), "text_color is render-only");
+        assertTrue(PropertyMutator.isRenderOnlyProperty("rotation"), "rotation is render-only");
+        assertTrue(PropertyMutator.isRenderOnlyProperty("scale_x"), "scale_x is render-only");
+        assertTrue(PropertyMutator.isRenderOnlyProperty("translation_y"), "translation_y is render-only");
+        assertFalse(PropertyMutator.isRenderOnlyProperty("width"), "width is layout");
+        assertFalse(PropertyMutator.isRenderOnlyProperty("padding_left"), "padding_left is layout");
+        assertFalse(PropertyMutator.isRenderOnlyProperty("margin_top"), "margin_top is layout");
+
+        PropertyMutator.resetAll();
+        RenderSplitAdapter rsa = new RenderSplitAdapter();
+        long rId = NodeRegistry.idFor(rsa);
+        PropertyMutator.applyProperty(rId, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "#FF00FF00"));
+        assertEq(0, rsa.layoutCalls, "bg_color must NOT call requestLayout()");
+        assertEq(1, rsa.invalidateOnlyCalls, "bg_color calls invalidateOnly()");
+        PropertyMutator.applyProperty(rId, "margin_top", new org.json.JSONObject().put("type", "Int").put("val", 12));
+        assertEq(1, rsa.layoutCalls, "margin_top calls requestLayout()");
+        PropertyMutator.resetAll();
+
+        // 5. StreamingNetworkTee obfuscation fallback & BoundedCountingSink 2 MiB hard cap
+        assertEq(null, StreamingNetworkTee.wrapResponseStreaming(
+                new Object(), new Object(), "application/json", null,
+                AgentPureSelfTest.class.getClassLoader(), b -> {}),
+                "obfuscated response safely falls back to null");
+        StreamingNetworkTee.BoundedCountingSink sink =
+                new StreamingNetworkTee.BoundedCountingSink(NetworkCaptureManager.MAX_TEXT_BODY_BYTES);
+        byte[] fill = new byte[64 * 1024];
+        Arrays.fill(fill, (byte) 'B');
+        for (int i = 0; i < 40; i++) {
+            sink.write(fill, 0, fill.length);
+        }
+        assertEq(40L * 64L * 1024L, sink.totalWritten(), "BoundedCountingSink counts exact bytes");
+        assertEq(NetworkCaptureManager.MAX_TEXT_BODY_BYTES, sink.capturedChunks().length(), "BoundedCountingSink hard-caps at 2 MiB");
+        assertTrue(sink.isTruncated(), "BoundedCountingSink marks truncated > 2 MiB");
+
+        // 6. ScreenCapturer 64-bit pixel hash parity
+        int[] px1 = new int[]{0xFF00FF00, 0xFF00FF00, 0xFF112233, 0xFF445566};
+        int[] px2 = new int[]{0xFF00FF00, 0xFF00FF00, 0xFF112233, 0xFF445566};
+        int[] px3 = new int[]{0xFF00FF00, 0xFF00FF01, 0xFF112233, 0xFF445566};
+        long h1 = ScreenCapturer.computePixelsHash64(px1, 4, 2, 2);
+        long h2 = ScreenCapturer.computePixelsHash64(px2, 4, 2, 2);
+        long h3 = ScreenCapturer.computePixelsHash64(px3, 4, 2, 2);
+        assertEq(h1, h2, "identical pixels produce identical 64-bit hash");
+        assertTrue(h1 != h3, "single-LSB pixel change alters 64-bit hash");
+
+        // 7. Cross-language WP-13 Java->Rust binary contract fixture
+        if (wp13OutPath != null) {
+            if (wp13OutPath.getParent() != null) {
+                Files.createDirectories(wp13OutPath.getParent());
+            }
+            List<String[]> reqHdrs = Collections.singletonList(new String[]{"X-Demo", "wp13"});
+            List<String[]> respHdrs = Collections.singletonList(new String[]{"Content-Type", "application/json"});
+            byte[] reqRawBytes = "{\"k\":\"请求\\\"引号\\\"中文\"}".getBytes(StandardCharsets.UTF_8);
+            byte[] respRawBytes = "{\"ok\":true,\"note\":\"载荷分离零转义\\n换行\"}".getBytes(StandardCharsets.UTF_8);
+            StreamingNetworkTee.ChunkedBytes reqChunks = StreamingNetworkTee.ChunkedBytes.wrapSingle(reqRawBytes);
+            StreamingNetworkTee.ChunkedBytes respChunks = StreamingNetworkTee.ChunkedBytes.wrapSingle(respRawBytes);
+            StreamingNetworkTee.RawBody reqRaw = new StreamingNetworkTee.RawBody(reqChunks, reqRawBytes.length, false, false);
+            StreamingNetworkTee.RawBody respRaw = new StreamingNetworkTee.RawBody(respChunks, respRawBytes.length, false, false);
+            byte[] meta = BinaryNetFrame.encodeMetaJson(
+                    701L, 1_700_000_001_000L, 18L, "Completed", "OkHttp",
+                    "POST", "https://api.example.com/v2/wp13",
+                    reqHdrs, OkHttpHook.HEADER_STAGE_WIRE, reqRaw, "application/json",
+                    200, "OK", respHdrs, respRaw, "application/json", null, false);
+            BinaryNetFrame.RecordData rec = new BinaryNetFrame.RecordData(701L, meta, reqChunks, respChunks, false);
+
+            ByteArrayOutputStream fixture = new ByteArrayOutputStream();
+            // Frame 1: MSG_NET_EVENT_BIN (also self-assert raw UTF-8 body is carried verbatim without JSON-in-JSON escaping)
+            MuxTransport.PayloadSource evSrc = BinaryNetFrame.buildRecordPayload(rec, false, false);
+            ByteArrayOutputStream evCheck = new ByteArrayOutputStream();
+            evSrc.writeRange(evCheck, 0, evSrc.length());
+            byte[] evBytes = evCheck.toByteArray();
+            assertEq(6 + meta.length + 4 + reqRawBytes.length + 4 + respRawBytes.length, evBytes.length,
+                    "MSG_NET_EVENT_BIN exact raw payload length");
+            String evTail = new String(evBytes, evBytes.length - respRawBytes.length, respRawBytes.length, StandardCharsets.UTF_8);
+            assertEq(new String(respRawBytes, StandardCharsets.UTF_8), evTail,
+                    "MSG_NET_EVENT_BIN carries raw UTF-8 response body verbatim without double escaping");
+            BinaryNetFrame.writeEventFrameDirect(fixture, 0, rec, false);
+            // Frame 2 & 3: MSG_NET_HISTORY_BIN (record + end)
+            MuxTransport.PayloadSource histRec = BinaryNetFrame.buildRecordPayload(rec, true, false);
+            WireV2Codec.writeV2FrameFromSource(
+                    fixture, WireV2Codec.FLAG_HAS_FOLLOWUP, WireV2Codec.MSG_NET_HISTORY_BIN,
+                    201, histRec, 0, histRec.length());
+            byte[] histEnd = BinaryNetFrame.encodeHistoryEndPayload(true, 3, 1);
+            WireV2Codec.writeV2Frame(fixture, 0, WireV2Codec.MSG_NET_HISTORY_BIN, 201, histEnd, 0, histEnd.length);
+            // Frame 4 & 5: MSG_NET_BODY_CHUNK_BIN (2 chunks)
+            byte[] chunkedBodyBytes = "{\"part1\":\"上半段\",\"part2\":\"下半段-中文OK\"}".getBytes(StandardCharsets.UTF_8);
+            StreamingNetworkTee.ChunkedBytes bigChunks = StreamingNetworkTee.ChunkedBytes.wrapSingle(chunkedBodyBytes);
+            int half = chunkedBodyBytes.length / 2;
+            MuxTransport.PayloadSource c1Src = BinaryNetFrame.buildBodyChunkPayload(702L, true, bigChunks, 0, half);
+            MuxTransport.PayloadSource c2Src = BinaryNetFrame.buildBodyChunkPayload(702L, true, bigChunks, half, chunkedBodyBytes.length - half);
+            WireV2Codec.writeV2FrameFromSource(fixture, 0, WireV2Codec.MSG_NET_BODY_CHUNK_BIN, 0, c1Src, 0, c1Src.length());
+            WireV2Codec.writeV2FrameFromSource(fixture, 0, WireV2Codec.MSG_NET_BODY_CHUNK_BIN, 0, c2Src, 0, c2Src.length());
+            // Frame 6: MSG_SCREENSHOT_DIRTY_BIN (real minimal PNG signature payload)
+            byte[] fakePng = new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0, 1, 2, 3};
+            byte[] dirtyPayload = ScreenCapturer.encodeDirtyRectPayload(864, 1920, 40, 80, 120, 60, fakePng);
+            WireV2Codec.writeV2Frame(fixture, 0, WireV2Codec.MSG_SCREENSHOT_DIRTY_BIN, 202, dirtyPayload, 0, dirtyPayload.length);
+            // Frame 7: MSG_FRAME_UNCHANGED (0 bytes)
+            WireV2Codec.writeV2Frame(fixture, 0, WireV2Codec.MSG_FRAME_UNCHANGED, 203, new byte[0], 0, 0);
+
+            Files.write(wp13OutPath, fixture.toByteArray());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testFastJsonWriterDeepNestingAndExposedBaos();
@@ -2318,6 +2830,10 @@ public final class AgentPureSelfTest {
         testFrameIoNodeRegistryAndPropertyMutator();
         testFrameIoBoundariesAndInteropFixture(
                 args.length > 2 && !args[2].isEmpty() ? Path.of(args[2]) : null);
+        testWireV2BinarySnapshotDeltaMuxAndFixture(
+                args.length > 3 && !args[3].isEmpty() ? Path.of(args[3]) : null);
+        testWp13ReflectCacheCircuitBreakerStreamingTeeAndFixture(
+                args.length > 4 && !args[4].isEmpty() ? Path.of(args[4]) : null);
         testViewInspectorPureFunctions();
         testNodeRegistryWeakGcAndReallocation();
         testPropertyMutatorGuardsAndFullResetPaths();

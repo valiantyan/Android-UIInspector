@@ -303,6 +303,7 @@ impl InspectorApp {
         self.edits.edit_diffs.clear();
         self.edits.edit_diff_seqs.clear();
         self.edits.pending_prop_values.clear();
+        self.clear_all_optimistic_overlays(cx);
         self.edits.show_diff_drawer = false;
         self.session.pending_refresh = None;
         // Preserve `network_buffer` unconditionally (WP-02 disconnect retention contract)

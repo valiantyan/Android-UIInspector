@@ -1,5 +1,5 @@
 use super::TreeQuickFilter;
-use inspector_protocol::{NodeKind, Snapshot, SnapshotIndex, UiNode};
+use inspector_protocol::{NodeKind, NodeRef, Snapshot};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,9 +82,6 @@ impl TreeRowItem {
 }
 
 /// Pure-Rust generation-guarded 50ms search debounce state machine.
-/// - Empty queries commit immediately (`0 ms`) so clearing filters feels instantaneous.
-/// - Non-empty keystrokes coalesce behind `generation` until 50ms elapses or `flush()` is invoked
-///   (e.g., on `Enter` / `Cmd+G`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SearchDebounceState {
     pending: Option<String>,
@@ -93,9 +90,7 @@ pub struct SearchDebounceState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebounceDecision {
-    /// Commit immediately (e.g., empty/cleared query).
     CommitNow(String),
-    /// Schedule a `TREE_SEARCH_DEBOUNCE` timer carrying this generation token.
     Schedule(u64),
 }
 
@@ -111,7 +106,6 @@ impl SearchDebounceState {
         }
     }
 
-    /// Commits the pending query only when `gen_id` still matches the latest keystroke.
     pub fn fire_if_current(&mut self, gen_id: u64) -> Option<String> {
         if self.generation == gen_id {
             self.pending.take()
@@ -120,7 +114,6 @@ impl SearchDebounceState {
         }
     }
 
-    /// Synchronously flushes any un-fired debounced query (used by `Enter` / `Cmd+G`).
     pub fn flush(&mut self) -> Option<String> {
         self.generation = self.generation.wrapping_add(1);
         self.pending.take()
@@ -151,9 +144,7 @@ pub struct TreeCacheKey {
 pub struct CachedTreeModel {
     pub key: Option<TreeCacheKey>,
     pub rows: Arc<Vec<TreeRowItem>>,
-    /// Dense node ID table indexed by `TreeRowItem::node_idx` for non-header rows.
     pub row_node_ids: Arc<Vec<u64>>,
-    /// Effective root node ID per window (indexed by `window_idx`).
     pub window_root_ids: Arc<Vec<u64>>,
     pub match_count: usize,
     pub widest_idx: Option<usize>,
@@ -163,7 +154,6 @@ pub struct CachedTreeModel {
 /// Read-only projection of tree inputs decoupled from any GPUI view type.
 pub struct TreeBuildParams<'a> {
     pub snapshot: Option<&'a Snapshot>,
-    pub snapshot_index: Option<&'a SnapshotIndex>,
     pub snapshot_gen: u64,
     pub collapsed_gen: u64,
     pub collapsed_nodes: &'a HashSet<u64>,
@@ -175,7 +165,7 @@ pub struct TreeBuildParams<'a> {
 }
 
 struct FlatRow<'a> {
-    node: &'a UiNode,
+    node: NodeRef<'a>,
     depth: usize,
     has_children: bool,
     collapsed: bool,
@@ -184,7 +174,6 @@ struct FlatRow<'a> {
 
 pub fn compute_selected_wrapper_id(
     snapshot: Option<&Snapshot>,
-    snapshot_index: Option<&SnapshotIndex>,
     compact_system: bool,
     selected_node_id: Option<u64>,
 ) -> Option<u64> {
@@ -193,22 +182,12 @@ pub fn compute_selected_wrapper_id(
     }
     let sel = selected_node_id?;
     let snap = snapshot?;
-    if let Some(idx) = snapshot_index {
-        let win_idx = idx.window_idx(sel)?;
-        let content_id = idx.android_content_id(win_idx)?;
-        if !idx.is_descendant_of(content_id, sel) {
-            return Some(sel);
-        }
-        return None;
+    let win_idx = snap.window_idx(sel)?;
+    let content_id = snap.android_content_id(win_idx)?;
+    if !snap.is_descendant_of(content_id, sel) {
+        return Some(sel);
     }
-    snap.windows
-        .iter()
-        .any(|win| {
-            find_android_content(&win.root).is_some_and(|content| {
-                content.find_node(sel).is_none() && win.root.find_node(sel).is_some()
-            })
-        })
-        .then_some(sel)
+    None
 }
 
 pub fn build_tree_cache_key(params: &TreeBuildParams<'_>, query: String) -> TreeCacheKey {
@@ -221,7 +200,6 @@ pub fn build_tree_cache_key(params: &TreeBuildParams<'_>, query: String) -> Tree
         quick_filter: params.quick_filter,
         selected_wrapper_id: compute_selected_wrapper_id(
             params.snapshot,
-            params.snapshot_index,
             params.compact_system_tree,
             params.selected_node_id,
         ),
@@ -263,12 +241,18 @@ pub fn ensure_tree_model(
     if let Some(snap) = params.snapshot {
         window_root_ids.reserve(snap.windows.len());
         for (w_idx, win) in snap.windows.iter().enumerate() {
+            let Some(win_root) = snap.window_root(win) else {
+                window_root_ids.push(0);
+                continue;
+            };
             let root = effective_window_root(
-                &win.root,
+                snap,
+                w_idx,
+                win_root,
                 params.compact_system_tree,
                 params.selected_node_id,
             );
-            window_root_ids.push(root.node_id);
+            window_root_ids.push(root.node_id());
             let mut rows = Vec::new();
             collect_window_rows_filtered(
                 root,
@@ -288,22 +272,23 @@ pub fn ensure_tree_model(
             for r in rows {
                 let row_ix = items.len();
                 let score = r.depth * 2
-                    + r.node.simple_name.len()
-                    + r.node.res_id_name.as_deref().map_or(0, |s| s.len() + 6)
-                    + r.node.fragment_name.as_deref().map_or(0, |s| s.len() + 12)
-                    + r.node.text_preview.as_deref().map_or(0, |s| s.len() + 4)
+                    + r.node.simple_name().len()
+                    + r.node.res_id_name().map_or(0, |s| s.len() + 6)
+                    + r.node.fragment_name().map_or(0, |s| s.len() + 12)
+                    + r.node.text_preview().map_or(0, |s| s.len() + 4)
                     + 12;
                 if score > widest_score {
                     widest_score = score;
                     widest_idx = Some(row_ix);
                 }
                 let dense_idx = row_node_ids.len() as u32;
-                row_node_ids.push(r.node.node_id);
-                node_id_to_row_idx.insert(r.node.node_id, row_ix);
+                let nid = r.node.node_id();
+                row_node_ids.push(nid);
+                node_id_to_row_idx.insert(nid, row_ix);
                 items.push(TreeRowItem::node(
                     dense_idx,
                     r.depth.min(u16::MAX as usize) as u16,
-                    r.node.visible,
+                    r.node.visible(),
                     r.has_children,
                     r.collapsed,
                     r.is_direct_match,
@@ -332,7 +317,6 @@ pub fn ensure_tree_model(
     }
 }
 
-/// Returns direct search hit node IDs in display order (used by `Cmd+G` / `Shift+Cmd+G` cycling).
 pub fn matching_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) -> Vec<u64> {
     let query = params.filter_text.trim().to_ascii_lowercase();
     if query.is_empty() && params.quick_filter == TreeQuickFilter::All {
@@ -351,9 +335,14 @@ pub fn matching_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) 
     let Some(snap) = params.snapshot else {
         return ids;
     };
-    for win in &snap.windows {
+    for (w_idx, win) in snap.windows.iter().enumerate() {
+        let Some(win_root) = snap.window_root(win) else {
+            continue;
+        };
         let root = effective_window_root(
-            &win.root,
+            snap,
+            w_idx,
+            win_root,
             params.compact_system_tree,
             params.selected_node_id,
         );
@@ -369,13 +358,12 @@ pub fn matching_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) 
         ids.extend(
             rows.into_iter()
                 .filter(|r| r.is_direct_match)
-                .map(|r| r.node.node_id),
+                .map(|r| r.node.node_id()),
         );
     }
     ids
 }
 
-/// Returns all currently visible tree node IDs in display order (keyboard navigation & canvas sync).
 pub fn visible_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) -> Vec<u64> {
     let query = params.filter_text.trim().to_ascii_lowercase();
     let key = build_tree_cache_key(params, query.clone());
@@ -391,9 +379,14 @@ pub fn visible_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) -
     let Some(snap) = params.snapshot else {
         return ids;
     };
-    for win in &snap.windows {
+    for (w_idx, win) in snap.windows.iter().enumerate() {
+        let Some(win_root) = snap.window_root(win) else {
+            continue;
+        };
         let root = effective_window_root(
-            &win.root,
+            snap,
+            w_idx,
+            win_root,
             params.compact_system_tree,
             params.selected_node_id,
         );
@@ -406,62 +399,53 @@ pub fn visible_node_ids(cache: &CachedTreeModel, params: &TreeBuildParams<'_>) -
             params.quick_filter,
             &mut rows,
         );
-        ids.extend(rows.into_iter().map(|r| r.node.node_id));
+        ids.extend(rows.into_iter().map(|r| r.node.node_id()));
     }
     ids
 }
 
-pub fn has_visible_children(node: &UiNode, hide_invisible: bool) -> bool {
-    node.children.iter().any(|c| !hide_invisible || c.visible)
+pub fn has_visible_children(node: NodeRef<'_>, hide_invisible: bool) -> bool {
+    node.children().any(|c| !hide_invisible || c.visible())
 }
 
-pub fn first_visible_child_id(node: &UiNode, hide_invisible: bool) -> Option<u64> {
-    node.children
-        .iter()
-        .find(|c| !hide_invisible || c.visible)
-        .map(|c| c.node_id)
+pub fn first_visible_child_id(node: NodeRef<'_>, hide_invisible: bool) -> Option<u64> {
+    node.children()
+        .find(|c| !hide_invisible || c.visible())
+        .map(NodeRef::node_id)
 }
 
 pub fn visible_parent_id(
     snapshot: Option<&Snapshot>,
-    snapshot_index: Option<&SnapshotIndex>,
     compact_system: bool,
     selected_node_id: Option<u64>,
     node_id: u64,
 ) -> Option<u64> {
     let snap = snapshot?;
-    if let Some(idx) = snapshot_index {
-        let pid = idx.parent_id(node_id)?;
-        let win_idx = idx.window_idx(node_id)?;
-        let win = snap.windows.get(win_idx)?;
-        let eff_root = effective_window_root(&win.root, compact_system, selected_node_id);
-        if eff_root.node_id == node_id {
-            return None;
-        }
-        return Some(pid);
+    let pid = snap.parent_id(node_id)?;
+    let win_idx = snap.window_idx(node_id)?;
+    let win = snap.windows.get(win_idx)?;
+    let win_root = snap.window_root(win)?;
+    let eff_root = effective_window_root(snap, win_idx, win_root, compact_system, selected_node_id);
+    if eff_root.node_id() == node_id {
+        return None;
     }
-    for win in &snap.windows {
-        let eff_root = effective_window_root(&win.root, compact_system, selected_node_id);
-        let mut chain = Vec::new();
-        if eff_root.collect_ancestors(node_id, &mut chain) {
-            return chain.first().copied();
-        }
-    }
-    None
+    Some(pid)
 }
 
-pub fn effective_window_root(
-    root: &UiNode,
+pub fn effective_window_root<'a>(
+    snap: &'a Snapshot,
+    window_idx: usize,
+    root: NodeRef<'a>,
     compact_system: bool,
     selected_id: Option<u64>,
-) -> &UiNode {
+) -> NodeRef<'a> {
     if !compact_system {
         return root;
     }
-    if let Some(content) = find_android_content(root) {
+    if let Some(content) = snap.android_content_node(window_idx) {
         if let Some(sel) = selected_id
-            && content.find_node(sel).is_none()
-            && root.find_node(sel).is_some()
+            && !snap.is_descendant_of(content.node_id(), sel)
+            && snap.is_descendant_of(root.node_id(), sel)
         {
             return root;
         }
@@ -470,20 +454,8 @@ pub fn effective_window_root(
     root
 }
 
-pub fn find_android_content(node: &UiNode) -> Option<&UiNode> {
-    if node.res_id_name.as_deref() == Some("android:content") {
-        return Some(node);
-    }
-    for c in &node.children {
-        if let Some(found) = find_android_content(c) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 fn collect_window_rows_filtered<'a>(
-    root: &'a UiNode,
+    root: NodeRef<'a>,
     collapsed: &HashSet<u64>,
     query: &str,
     hide_invisible: bool,
@@ -508,59 +480,64 @@ fn collect_window_rows_filtered<'a>(
 }
 
 fn flatten_normal<'a>(
-    node: &'a UiNode,
+    node: NodeRef<'a>,
     depth: usize,
     collapsed: &HashSet<u64>,
     hide_invisible: bool,
     out: &mut Vec<FlatRow<'a>>,
 ) {
-    if hide_invisible && !node.visible && depth > 0 {
+    if hide_invisible && !node.visible() && depth > 0 {
         return;
     }
-    let has_visible_children = if hide_invisible {
-        node.children.iter().any(|c| c.visible)
+    let has_vis_children = if hide_invisible {
+        node.children().any(|c| c.visible())
     } else {
-        !node.children.is_empty()
+        node.has_children()
     };
-    let is_collapsed = collapsed.contains(&node.node_id);
+    let nid = node.node_id();
+    let is_collapsed = collapsed.contains(&nid);
     out.push(FlatRow {
         node,
         depth,
-        has_children: has_visible_children,
+        has_children: has_vis_children,
         collapsed: is_collapsed,
         is_direct_match: true,
     });
     if !is_collapsed {
-        for c in &node.children {
+        for c in node.children() {
             flatten_normal(c, depth + 1, collapsed, hide_invisible, out);
         }
     }
 }
 
 fn mark_search_subtree(
-    node: &UiNode,
+    node: NodeRef<'_>,
     query: &str,
     hide_invisible: bool,
     quick_filter: TreeQuickFilter,
     direct_matches: &mut HashSet<u64>,
     include_ids: &mut HashSet<u64>,
 ) -> bool {
-    if hide_invisible && !node.visible {
+    if hide_invisible && !node.visible() {
         return false;
     }
     let kind_match = match quick_filter {
         TreeQuickFilter::All => true,
-        TreeQuickFilter::Custom => node.kind == NodeKind::CustomView,
-        TreeQuickFilter::Compose => node.kind == NodeKind::ComposeNode,
-        TreeQuickFilter::ZeroSize => node.bounds.width() == 0 || node.bounds.height() == 0,
+        TreeQuickFilter::Custom => node.kind() == NodeKind::CustomView,
+        TreeQuickFilter::Compose => node.kind() == NodeKind::ComposeNode,
+        TreeQuickFilter::ZeroSize => {
+            let b = node.bounds();
+            b.width() == 0 || b.height() == 0
+        }
     };
     let text_match = query.is_empty() || node_matches(node, query);
     let self_match = kind_match && text_match;
+    let nid = node.node_id();
     if self_match {
-        direct_matches.insert(node.node_id);
+        direct_matches.insert(nid);
     }
     let mut child_match = false;
-    for c in &node.children {
+    for c in node.children() {
         if mark_search_subtree(
             c,
             query,
@@ -573,7 +550,7 @@ fn mark_search_subtree(
         }
     }
     if self_match || child_match {
-        include_ids.insert(node.node_id);
+        include_ids.insert(nid);
         true
     } else {
         false
@@ -581,48 +558,46 @@ fn mark_search_subtree(
 }
 
 fn flatten_search<'a>(
-    node: &'a UiNode,
+    node: NodeRef<'a>,
     depth: usize,
     direct_matches: &HashSet<u64>,
     include_ids: &HashSet<u64>,
     out: &mut Vec<FlatRow<'a>>,
 ) {
-    if !include_ids.contains(&node.node_id) {
+    let nid = node.node_id();
+    if !include_ids.contains(&nid) {
         return;
     }
-    let has_matching_children = node
-        .children
-        .iter()
-        .any(|c| include_ids.contains(&c.node_id));
+    let has_matching_children = node.children().any(|c| include_ids.contains(&c.node_id()));
     out.push(FlatRow {
         node,
         depth,
         has_children: has_matching_children,
         collapsed: false,
-        is_direct_match: direct_matches.contains(&node.node_id),
+        is_direct_match: direct_matches.contains(&nid),
     });
-    for c in &node.children {
+    for c in node.children() {
         flatten_search(c, depth + 1, direct_matches, include_ids, out);
     }
 }
 
-fn node_matches(node: &UiNode, q: &str) -> bool {
+fn node_matches(node: NodeRef<'_>, q: &str) -> bool {
     q.split_whitespace()
         .all(|tok| node_matches_token(node, tok))
 }
 
-fn node_matches_token(node: &UiNode, q: &str) -> bool {
+fn node_matches_token(node: NodeRef<'_>, q: &str) -> bool {
     use inspector_protocol::contains_ignore_ascii_case as ci;
-    ci(&node.simple_name, q)
-        || ci(&node.class_name, q)
-        || node.res_id_name.as_deref().is_some_and(|s| ci(s, q))
-        || node.source_layout_res.as_deref().is_some_and(|s| ci(s, q))
-        || node.fragment_name.as_deref().is_some_and(|s| ci(s, q))
-        || node.text_preview.as_deref().is_some_and(|s| ci(s, q))
-        || node.content_desc.as_deref().is_some_and(|s| ci(s, q))
-        || node.compose_source.as_deref().is_some_and(|s| ci(s, q))
+    ci(node.simple_name(), q)
+        || ci(node.class_name(), q)
+        || node.res_id_name().is_some_and(|s| ci(s, q))
+        || node.source_layout_res().is_some_and(|s| ci(s, q))
+        || node.fragment_name().is_some_and(|s| ci(s, q))
+        || node.text_preview().is_some_and(|s| ci(s, q))
+        || node.content_desc().is_some_and(|s| ci(s, q))
+        || node.compose_source().is_some_and(|s| ci(s, q))
         || node
-            .properties
+            .properties()
             .iter()
             .any(|p| p.key == "content_desc" && ci(&p.value.display_text(), q))
 }
@@ -630,15 +605,20 @@ fn node_matches_token(node: &UiNode, q: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::{Rect, WindowKind, WindowNode};
+    use inspector_protocol::{NO_IDX, NodeBuildInput, Rect, SnapshotBuilder, WindowKind};
 
-    fn mk(id: u64, simple: &str, res_id: Option<&str>, children: Vec<UiNode>) -> UiNode {
-        UiNode {
+    fn mk_input<'a>(
+        id: u64,
+        class_name: &'a str,
+        simple: &'a str,
+        res_id: Option<&'a str>,
+    ) -> NodeBuildInput<'a> {
+        NodeBuildInput {
             node_id: id,
             kind: NodeKind::XmlView,
-            class_name: format!("android.widget.{simple}"),
-            simple_name: simple.into(),
-            res_id_name: res_id.map(str::to_string),
+            class_name,
+            simple_name: simple,
+            res_id_name: res_id,
             source_layout_res: None,
             fragment_name: None,
             compose_source: None,
@@ -647,8 +627,6 @@ mod tests {
             transparent_bg: false,
             bounds: Rect::default(),
             visible: true,
-            properties: Vec::new(),
-            children,
         }
     }
 
@@ -671,36 +649,71 @@ mod tests {
 
     #[test]
     fn ensure_tree_model_indexes_rows_accurately_across_filters_and_compact_mode() {
-        let target = mk(4, "TextView", Some("tv_price"), vec![]);
-        let unrelated = mk(5, "ImageView", Some("iv_bg"), vec![]);
-        let card = mk(3, "LinearLayout", Some("card"), vec![target, unrelated]);
-        let content = mk(2, "ContentFrameLayout", Some("android:content"), vec![card]);
-        let decor = mk(1, "DecorView", None, vec![content]);
+        let mut b = SnapshotBuilder::new("com.demo", 100, 1080, 2400, 3.0);
+        let w = b.begin_window(
+            1,
+            WindowKind::Activity,
+            "com.demo.MainActivity",
+            Rect::default(),
+        );
+        let decor = b.push_node(
+            w,
+            NO_IDX,
+            0,
+            mk_input(1, "android.widget.DecorView", "DecorView", None),
+            Vec::new(),
+        );
+        let content = b.push_node(
+            w,
+            decor,
+            1,
+            mk_input(
+                2,
+                "android.widget.ContentFrameLayout",
+                "ContentFrameLayout",
+                Some("android:content"),
+            ),
+            Vec::new(),
+        );
+        let card = b.push_node(
+            w,
+            content,
+            2,
+            mk_input(
+                3,
+                "android.widget.LinearLayout",
+                "LinearLayout",
+                Some("card"),
+            ),
+            Vec::new(),
+        );
+        let target = b.push_node(
+            w,
+            card,
+            3,
+            mk_input(4, "android.widget.TextView", "TextView", Some("tv_price")),
+            Vec::new(),
+        );
+        b.finish_node(target);
+        let unrelated = b.push_node(
+            w,
+            card,
+            3,
+            mk_input(5, "android.widget.ImageView", "ImageView", Some("iv_bg")),
+            Vec::new(),
+        );
+        b.finish_node(unrelated);
+        b.finish_node(card);
+        b.finish_node(content);
+        b.finish_node(decor);
+        b.end_window(w);
+        let snap = b.build();
 
-        let snap = Snapshot {
-            package_name: "com.demo".into(),
-            pid: 100,
-            screen_width: 1080,
-            screen_height: 2400,
-            density: 3.0,
-            read_only_mode: false,
-            truncated: false,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                kind: WindowKind::Activity,
-                title: "com.demo.MainActivity".into(),
-                bounds: Rect::default(),
-                root: decor,
-            }],
-        };
-        let idx = SnapshotIndex::build(&snap);
         let collapsed = HashSet::new();
         let mut cache = CachedTreeModel::default();
 
         let params = TreeBuildParams {
             snapshot: Some(&snap),
-            snapshot_index: Some(&idx),
             snapshot_gen: 1,
             collapsed_gen: 0,
             collapsed_nodes: &collapsed,
@@ -719,7 +732,6 @@ mod tests {
         );
         assert_eq!(match_count, 1);
         assert_eq!(win_roots.as_ref(), &[2]);
-        // Window header + [2 (ancestor), 3 (ancestor), 4 (direct match)]
         assert_eq!(rows.len(), 4);
         assert!(rows[0].is_window_header());
         assert_eq!(rows[0].node_idx, 0);
@@ -737,7 +749,6 @@ mod tests {
     fn search_debounce_coalesces_rapid_keystrokes_commits_empty_immediately_and_flushes() {
         let mut db = SearchDebounceState::default();
 
-        // Typing "t", "tv", "tv_price" within 50ms coalesces to latest generation only
         let g1 = match db.on_input_change("t".into()) {
             DebounceDecision::Schedule(g) => g,
             other => panic!("expected Schedule, got {other:?}"),
@@ -751,16 +762,12 @@ mod tests {
             other => panic!("expected Schedule, got {other:?}"),
         };
         assert!(db.has_pending());
-        // Stale timers g1 and g2 MUST NOT fire
         assert_eq!(db.fire_if_current(g1), None);
         assert_eq!(db.fire_if_current(g2), None);
-        // Latest timer g3 fires exact query
         assert_eq!(db.fire_if_current(g3).as_deref(), Some("tv_price"));
         assert!(!db.has_pending());
-        // Firing again is a no-op
         assert_eq!(db.fire_if_current(g3), None);
 
-        // Synchronous flush (e.g. Enter / Cmd+G before 50ms) commits immediately & invalidates timer
         let g4 = match db.on_input_change("btn_buy".into()) {
             DebounceDecision::Schedule(g) => g,
             other => panic!("expected Schedule, got {other:?}"),
@@ -768,7 +775,6 @@ mod tests {
         assert_eq!(db.flush().as_deref(), Some("btn_buy"));
         assert_eq!(db.fire_if_current(g4), None);
 
-        // Empty/whitespace query commits immediately without waiting 50ms
         assert_eq!(
             db.on_input_change("   ".into()),
             DebounceDecision::CommitNow(String::new())
@@ -778,65 +784,105 @@ mod tests {
 
     #[test]
     fn quick_filters_collapse_and_hide_invisible_nodes_accurately() {
-        let mut custom = mk(10, "PriceBadgeView", Some("badge"), vec![]);
-        custom.kind = NodeKind::CustomView;
-        custom.bounds = Rect {
+        let mut b = SnapshotBuilder::new("com.demo", 1, 1080, 2400, 3.0);
+        let w = b.begin_window(1, WindowKind::Activity, "Main", Rect::default());
+        let mut r_in = mk_input(1, "android.widget.FrameLayout", "FrameLayout", None);
+        r_in.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        };
+        let root_i = b.push_node(w, NO_IDX, 0, r_in, Vec::new());
+
+        let mut g_in = mk_input(
+            2,
+            "android.widget.LinearLayout",
+            "LinearLayout",
+            Some("container"),
+        );
+        g_in.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        };
+        let group_i = b.push_node(w, root_i, 1, g_in, Vec::new());
+
+        let mut custom_in = mk_input(
+            10,
+            "com.demo.PriceBadgeView",
+            "PriceBadgeView",
+            Some("badge"),
+        );
+        custom_in.kind = NodeKind::CustomView;
+        custom_in.bounds = Rect {
             left: 0,
             top: 0,
             right: 80,
             bottom: 40,
         };
+        let c1 = b.push_node(w, group_i, 2, custom_in, Vec::new());
+        b.finish_node(c1);
 
-        let mut compose = mk(11, "BuyButton", Some("cta_buy"), vec![]);
-        compose.kind = NodeKind::ComposeNode;
-        compose.bounds = Rect {
+        let mut compose_in = mk_input(
+            11,
+            "androidx.compose.LayoutNode",
+            "BuyButton",
+            Some("cta_buy"),
+        );
+        compose_in.kind = NodeKind::ComposeNode;
+        compose_in.bounds = Rect {
             left: 0,
             top: 50,
             right: 200,
             bottom: 110,
         };
+        let c2 = b.push_node(w, group_i, 2, compose_in, Vec::new());
+        b.finish_node(c2);
 
-        let mut zero_w = mk(12, "Divider", Some("line"), vec![]);
-        zero_w.bounds = Rect {
+        let mut zero_in = mk_input(12, "android.view.View", "Divider", Some("line"));
+        zero_in.bounds = Rect {
             left: 0,
             top: 0,
             right: 0,
             bottom: 20,
         };
+        let c3 = b.push_node(w, group_i, 2, zero_in, Vec::new());
+        b.finish_node(c3);
 
-        let mut hidden_custom = mk(13, "HiddenCustom", Some("secret"), vec![]);
-        hidden_custom.kind = NodeKind::CustomView;
-        hidden_custom.visible = false;
-        hidden_custom.bounds = Rect {
+        let mut hidden_in = mk_input(13, "com.demo.HiddenCustom", "HiddenCustom", Some("secret"));
+        hidden_in.kind = NodeKind::CustomView;
+        hidden_in.visible = false;
+        hidden_in.bounds = Rect {
             left: 0,
             top: 0,
             right: 50,
             bottom: 50,
         };
+        let c4 = b.push_node(w, group_i, 2, hidden_in, Vec::new());
+        b.finish_node(c4);
 
-        let mut group = mk(
-            2,
-            "LinearLayout",
-            Some("container"),
-            vec![custom, compose, zero_w, hidden_custom],
-        );
-        group.bounds = Rect {
+        let mut icon_in = mk_input(9, "android.widget.ImageView", "ImageView", None);
+        icon_in.content_desc = Some("Back Button");
+        icon_in.bounds = Rect {
             left: 0,
             top: 0,
-            right: 1080,
-            bottom: 2400,
+            right: 48,
+            bottom: 48,
         };
-        let mut root = mk(1, "FrameLayout", None, vec![group]);
-        root.bounds = Rect {
-            left: 0,
-            top: 0,
-            right: 1080,
-            bottom: 2400,
-        };
+        let c5 = b.push_node(w, group_i, 2, icon_in, Vec::new());
+        b.finish_node(c5);
+
+        b.finish_node(group_i);
+        b.finish_node(root_i);
+        b.end_window(w);
+        let snap = b.build();
+        let root = snap.window_root(&snap.windows[0]).unwrap();
 
         let mut rows = Vec::new();
         collect_window_rows_filtered(
-            &root,
+            root,
             &HashSet::new(),
             "",
             true,
@@ -845,14 +891,14 @@ mod tests {
         );
         assert_eq!(
             rows.iter()
-                .map(|r| (r.node.node_id, r.is_direct_match))
+                .map(|r| (r.node.node_id(), r.is_direct_match))
                 .collect::<Vec<_>>(),
             vec![(1, false), (2, false), (10, true)]
         );
 
         rows.clear();
         collect_window_rows_filtered(
-            &root,
+            root,
             &HashSet::new(),
             "",
             false,
@@ -861,14 +907,14 @@ mod tests {
         );
         assert_eq!(
             rows.iter()
-                .map(|r| (r.node.node_id, r.is_direct_match))
+                .map(|r| (r.node.node_id(), r.is_direct_match))
                 .collect::<Vec<_>>(),
             vec![(1, false), (2, false), (11, true)]
         );
 
         rows.clear();
         collect_window_rows_filtered(
-            &root,
+            root,
             &HashSet::new(),
             "",
             false,
@@ -877,19 +923,18 @@ mod tests {
         );
         assert_eq!(
             rows.iter()
-                .map(|r| (r.node.node_id, r.is_direct_match))
+                .map(|r| (r.node.node_id(), r.is_direct_match))
                 .collect::<Vec<_>>(),
             vec![(1, false), (2, false), (12, true)]
         );
 
         rows.clear();
         let collapsed = HashSet::from([2u64]);
-        collect_window_rows_filtered(&root, &collapsed, "", true, TreeQuickFilter::All, &mut rows);
+        collect_window_rows_filtered(root, &collapsed, "", true, TreeQuickFilter::All, &mut rows);
         assert_eq!(rows.len(), 2);
         assert!(rows[1].collapsed && rows[1].has_children);
 
-        let mut icon = mk(9, "ImageView", None, vec![]);
-        icon.content_desc = Some("Back Button".into());
-        assert!(node_matches(&icon, "back button"));
+        let icon = snap.get_node(9).unwrap();
+        assert!(node_matches(icon, "back button"));
     }
 }
