@@ -1,4 +1,5 @@
 pub mod adb_window;
+pub mod canvas_overlay;
 pub mod diff_drawer;
 pub mod glass_chrome;
 pub mod hierarchy_tree;
@@ -6,11 +7,16 @@ pub mod launcher;
 pub mod log_panel;
 pub mod network_window;
 pub mod property_panel;
+pub mod property_row;
 pub mod screen_canvas;
 pub mod setup_guide;
 pub mod spacing_grid;
+pub mod status_bar;
 pub mod theme;
 pub mod toolbar;
+mod toolbar_popovers;
+
+pub use crate::platform::window_kind_label;
 
 use gpui::{
     Anchor, App, ClickEvent, Div, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -19,16 +25,6 @@ use gpui::{
 };
 use inspector_protocol::WindowKind;
 use theme::{GlassBtnKind, GlassPalette};
-
-pub fn window_kind_label(kind: WindowKind) -> &'static str {
-    match kind {
-        WindowKind::Activity => "Activity",
-        WindowKind::Dialog => "Dialog",
-        WindowKind::PopupWindow => "PopupWindow",
-        WindowKind::Toast => "Toast",
-        WindowKind::Other => "Window",
-    }
-}
 
 pub fn window_kind_style(p: GlassPalette, kind: WindowKind) -> (&'static str, Rgba, Rgba, Rgba) {
     let label = window_kind_label(kind);
@@ -77,6 +73,7 @@ pub fn popover_surface(
                     .rounded(px(14.0))
                     .bg(p.popover_bg())
                     .border_1()
+                    .border_t_1()
                     .border_color(p.border_strong)
                     .shadow(p.popover_shadows())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

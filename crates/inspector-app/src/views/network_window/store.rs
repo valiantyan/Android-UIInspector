@@ -1,10 +1,10 @@
-use super::export::{NetworkExportFormat, RecordOutcome, classify_outcome};
 use super::json_tree::{
     JsonTreeRow, ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
     MethodFilter, PLAIN_LINE_WRAP_CHARS, collect_expandable_json_paths, compute_list_sync_action,
     find_widest_json_row, flatten_json_tree, matches_network_url_tokens, parse_response_json,
     split_plain_display_lines,
 };
+use crate::state::network_export::{NetworkExportFormat, RecordOutcome, classify_outcome};
 use crate::views::glass_chrome::{ToastState, ToastTone};
 use inspector_protocol::{CurlDisplayLine, NetworkRecord};
 use serde_json::Value as JsonValue;

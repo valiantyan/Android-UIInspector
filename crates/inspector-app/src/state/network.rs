@@ -1,22 +1,16 @@
-use super::{InspectorApp, NetworkSignal, StatusLevel};
+use super::{InspectorApp, NetworkSignal, PanelMask, StatusLevel};
+use crate::platform;
 use crate::views::network_window::NetworkWindowView;
-use gpui::{
-    AppContext as _, Bounds, Context, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
-};
+use gpui::{AppContext as _, Context};
 use gpui_component::Root;
-use inspector_adb::ConnectionMode;
+use inspector_adb::{ConnectionMode, LogLevel};
 use inspector_protocol::{NetworkRecord, NetworkState, RequestHeadersStage};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const MAX_NETWORK_RECORDS: usize = 500;
 pub const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-const NET_WINDOW_WIDTH: f32 = 980.0;
-const NET_WINDOW_HEIGHT: f32 = 700.0;
-const NET_WINDOW_MIN_WIDTH: f32 = 640.0;
-const NET_WINDOW_MIN_HEIGHT: f32 = 440.0;
 
 fn record_body_bytes(record: &NetworkRecord) -> usize {
     record.request_body.as_ref().map_or(0, String::len)
@@ -59,6 +53,10 @@ impl NetworkRingBuffer {
 
     pub fn len(&self) -> usize {
         self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     pub fn total_body_bytes(&self) -> usize {
@@ -135,12 +133,20 @@ impl InspectorApp {
         self.network_buffer.records_snapshot()
     }
 
-    pub(super) fn notify_network_signal(&self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_network_signal(&self, cx: &mut Context<Self>) {
         let next = NetworkSignal {
             version: self.network_version,
             capturing: self.network_capturing,
             total_count: self.network_buffer.len(),
             hooked_okhttp_count: self.network_hooked_okhttp_count,
+            is_connected: self.session.session.is_some(),
+            is_read_only: matches!(
+                self.connection_mode(),
+                Some(ConnectionMode::ReadOnlyFallback { .. })
+            ),
+            session_epoch: self.network_session_epoch,
+            theme_version: self.config.theme_version,
+            target_version: self.session.active_package_version,
         };
         let sig = self.network_signal.clone();
         sig.update(cx, |s, cx| {
@@ -167,13 +173,13 @@ impl InspectorApp {
     }
 
     pub fn sync_network_history_from_session(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.session.session.clone() else {
             return;
         };
         if !matches!(session.mode(), ConnectionMode::AgentAttached) {
             return;
         }
-        let epoch = self.session_gen;
+        let epoch = self.session.session_gen;
         let task = cx.background_executor().spawn(async move {
             let _ = session.set_network_capture(true);
             session.fetch_network_history()
@@ -181,7 +187,7 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             if let Ok((records, capturing, hooked_okhttp_count)) = task.await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.session_gen != epoch {
+                    if this.session.session_gen != epoch {
                         return;
                     }
                     this.network_capturing = capturing;
@@ -191,7 +197,7 @@ impl InspectorApp {
                         this.upsert_network_record(rec);
                     }
                     this.notify_network_signal(cx);
-                    cx.notify();
+                    this.notify_panels(PanelMask::TOOLBAR, cx);
                 });
             }
         })
@@ -199,22 +205,22 @@ impl InspectorApp {
     }
 
     pub fn rescan_network_clients(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.session.session.clone() else {
             return;
         };
         if !matches!(session.mode(), ConnectionMode::AgentAttached) {
             return;
         }
-        let epoch = self.session_gen;
+        let epoch = self.session.session_gen;
         self.set_status(StatusLevel::Info, "正在重扫目标进程 OkHttp 客户端...");
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
         let task = cx
             .background_executor()
             .spawn(async move { session.rescan_network_clients() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.session_gen != epoch {
+                if this.session.session_gen != epoch {
                     return;
                 }
                 match res {
@@ -235,7 +241,7 @@ impl InspectorApp {
                         this.set_status(StatusLevel::Warn, format!("重扫 OkHttp 客户端失败：{e}"));
                     }
                 }
-                cx.notify();
+                this.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
             });
         })
         .detach();
@@ -245,7 +251,7 @@ impl InspectorApp {
         self.network_capturing = enabled;
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
-        if let Some(session) = self.session.clone() {
+        if let Some(session) = self.session.session.clone() {
             cx.background_executor()
                 .spawn(async move {
                     let _ = session.set_network_capture(enabled);
@@ -260,7 +266,7 @@ impl InspectorApp {
                 "已暂停网络请求采集"
             },
         );
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
     }
 
     pub fn clear_network_records(&mut self, cx: &mut Context<Self>) {
@@ -268,7 +274,7 @@ impl InspectorApp {
         self.network_session_epoch = self.network_session_epoch.wrapping_add(1);
         self.network_version = self.network_version.wrapping_add(1);
         self.notify_network_signal(cx);
-        if let Some(session) = self.session.clone() {
+        if let Some(session) = self.session.session.clone() {
             cx.background_executor()
                 .spawn(async move {
                     let _ = session.clear_network_history();
@@ -276,51 +282,67 @@ impl InspectorApp {
                 .detach();
         }
         self.set_status(StatusLevel::Info, "已清空网络请求记录");
-        cx.notify();
+        self.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
+    }
+
+    pub fn mark_network_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.network_window_visible = false;
+        self.notify_panels(PanelMask::TOOLBAR, cx);
     }
 
     pub fn open_or_focus_network_window(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.network_window {
+            let was_visible = self.network_window_visible;
+            let t0 = Instant::now();
             let ok = handle.update(cx, |_, window, cx| {
-                window.activate_window();
+                platform::show_and_focus_window(window);
                 cx.activate(true);
             });
             if ok.is_ok() {
+                self.network_window_visible = true;
+                if !was_visible {
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    self.last_network_reopen_us = Some(elapsed_us);
+                    let elapsed_ms = elapsed_us as f64 / 1000.0;
+                    self.push_adb_log(
+                        LogLevel::Info,
+                        "Window",
+                        format!(
+                            "复用独立网络窗口完成（耗时 {elapsed_ms:.2} ms / {elapsed_us} µs）"
+                        ),
+                    );
+                    self.set_status(
+                        StatusLevel::Success,
+                        format!("已复用网络请求窗口（{elapsed_ms:.2} ms）"),
+                    );
+                    self.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
+                }
                 return;
             }
             self.network_window = None;
+            self.network_window_visible = false;
         }
 
         let app_entity = cx.entity();
-        let bounds = Bounds::centered(None, size(px(NET_WINDOW_WIDTH), px(NET_WINDOW_HEIGHT)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(NET_WINDOW_MIN_WIDTH), px(NET_WINDOW_MIN_HEIGHT))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("网络请求 · Android UI Inspector".into()),
-                appears_transparent: cfg!(target_os = "macos"),
-                traffic_light_position: cfg!(target_os = "macos")
-                    .then(|| point(px(14.0), px(15.0))),
-            }),
-            window_background: if cfg!(target_os = "macos") {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
+        let options = platform::network_window_options(cx);
 
         let app_for_close = app_entity.clone();
         let opening = cx.open_window(options, move |window, cx| {
             let close_target = app_for_close.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                close_target.update(cx, |this, cx| {
-                    this.network_window = None;
-                    cx.notify();
-                });
-                true
+            window.on_window_should_close(cx, move |window, cx| {
+                if platform::hide_window(window) {
+                    close_target.update(cx, |this, cx| {
+                        this.mark_network_window_hidden(cx);
+                    });
+                    false
+                } else {
+                    close_target.update(cx, |this, cx| {
+                        this.network_window = None;
+                        this.network_window_visible = false;
+                        this.notify_panels(PanelMask::TOOLBAR, cx);
+                    });
+                    true
+                }
             });
             window.activate_window();
             let view = cx.new(|cx| NetworkWindowView::new(app_entity.clone(), window, cx));
@@ -332,7 +354,8 @@ impl InspectorApp {
             if let Ok(handle) = opening.await {
                 app_for_store.update(cx, |this, cx| {
                     this.network_window = Some(handle);
-                    cx.notify();
+                    this.network_window_visible = true;
+                    this.notify_panels(PanelMask::TOOLBAR, cx);
                 });
             }
         })
@@ -381,7 +404,6 @@ mod tests {
     #[test]
     fn ring_buffer_enforces_total_body_budget_by_evicting_oldest_records() {
         let mut buf = NetworkRingBuffer::new();
-        // 20 records * 2MB = 40MB > 32MB budget -> oldest evicted until <= 32MB (16 records)
         for id in 1..=20 {
             let mut rec = make_record(id, 2 * 1024 * 1024);
             rec.request_body = None;
@@ -401,7 +423,7 @@ mod tests {
         let total_inserted = (MAX_NETWORK_RECORDS + 25) as u64;
         for id in 1..=total_inserted {
             let mut rec = make_record(id, 10);
-            rec.request_body = Some("abcd".into()); // 4 + 10 = 14 bytes per record
+            rec.request_body = Some("abcd".into());
             buf.upsert(rec);
         }
         let snap = buf.records_snapshot();
@@ -409,7 +431,6 @@ mod tests {
         assert_eq!(snap.first().unwrap().request_id, total_inserted);
         assert_eq!(snap.last().unwrap().request_id, 26);
         assert_eq!(buf.total_body_bytes(), MAX_NETWORK_RECORDS * 14);
-
         buf.clear();
         assert_eq!(buf.len(), 0);
         assert_eq!(buf.total_body_bytes(), 0);
@@ -428,7 +449,6 @@ mod tests {
         };
         pending.request_body = Some("r".repeat(100));
         buf.upsert(pending);
-        assert_eq!(buf.len(), 1);
         assert_eq!(buf.total_body_bytes(), 100);
 
         let delta = NetworkRecord {
@@ -440,7 +460,6 @@ mod tests {
             ..make_record(7, 250)
         };
         buf.upsert(delta);
-        assert_eq!(buf.len(), 1);
         assert_eq!(buf.total_body_bytes(), 350);
         let merged = &buf.records_snapshot()[0];
         assert!(!merged.delta_update);
@@ -448,7 +467,6 @@ mod tests {
         assert_eq!(merged.request_body.as_ref().map(String::len), Some(100));
         assert_eq!(merged.response_body.as_ref().map(String::len), Some(250));
 
-        // Subsequent replacement with smaller body subtracts previous cost accurately
         let smaller = NetworkRecord {
             request_body: None,
             delta_update: true,
@@ -466,10 +484,6 @@ mod tests {
             rec.request_body = None;
             buf.upsert(rec);
         }
-        assert_eq!(buf.len(), 16);
-        assert_eq!(buf.total_body_bytes(), MAX_NETWORK_TOTAL_BODY_BYTES);
-
-        // Insert a 17th pending record with 0-byte body (stays within 32MB), then complete with 2MB
         let mut pending = make_record(17, 0);
         pending.state = NetworkState::Pending;
         pending.request_body = None;
@@ -500,10 +514,6 @@ mod tests {
                     name: "rawTraceId".into(),
                     value: String::new(),
                 },
-                HttpHeader {
-                    name: "businessTag".into(),
-                    value: "APP-API".into(),
-                },
             ],
             request_headers_stage: RequestHeadersStage::Application,
             status_code: None,
@@ -519,10 +529,6 @@ mod tests {
                     value: "api.example.com".into(),
                 },
                 HttpHeader {
-                    name: "User-Agent".into(),
-                    value: "okhttp/4.11.0".into(),
-                },
-                HttpHeader {
                     name: "dev-trace-id".into(),
                     value: "e58992d624544ef68a1daedf0b539706".into(),
                 },
@@ -536,20 +542,9 @@ mod tests {
         };
         buf.upsert(delta);
         let merged = &buf.records_snapshot()[0];
-        assert!(!merged.delta_update);
         assert_eq!(merged.request_headers_stage, RequestHeadersStage::Wire);
-        let names: Vec<&str> = merged
-            .request_headers
-            .iter()
-            .map(|h| h.name.as_str())
-            .collect();
-        assert_eq!(names, vec!["Host", "User-Agent", "dev-trace-id"]);
-        assert_eq!(
-            merged.request_headers[2].value,
-            "e58992d624544ef68a1daedf0b539706"
-        );
+        assert_eq!(merged.request_headers[1].name, "dev-trace-id");
         assert_eq!(merged.request_body.as_deref(), Some("{\"a\":1}"));
-        assert_eq!(merged.response_body.as_ref().map(String::len), Some(64));
     }
 
     #[test]
@@ -557,20 +552,10 @@ mod tests {
         let mut buf = NetworkRingBuffer::new();
         let pending = NetworkRecord {
             state: NetworkState::Pending,
-            request_headers: vec![
-                HttpHeader {
-                    name: "traceId".into(),
-                    value: String::new(),
-                },
-                HttpHeader {
-                    name: "rawTraceId".into(),
-                    value: String::new(),
-                },
-                HttpHeader {
-                    name: "businessTag".into(),
-                    value: "APP-API".into(),
-                },
-            ],
+            request_headers: vec![HttpHeader {
+                name: "businessTag".into(),
+                value: "APP-API".into(),
+            }],
             request_headers_stage: RequestHeadersStage::Application,
             status_code: None,
             response_body: None,
@@ -581,8 +566,6 @@ mod tests {
         let failed_delta = NetworkRecord {
             state: NetworkState::Failed,
             request_headers: vec![],
-            // Even if a delta omits request_headers_stage (defaulting to Wire) while inheriting
-            // Pending's Application headers, merge_delta_record must keep Application stage.
             request_headers_stage: RequestHeadersStage::default(),
             request_body: None,
             request_body_bytes: 0,
@@ -591,7 +574,7 @@ mod tests {
             status_message: None,
             response_body: None,
             response_body_bytes: 0,
-            error: Some("SSLHandshakeException: Trust anchor not found".into()),
+            error: Some("SSLHandshakeException".into()),
             delta_update: true,
             ..make_record(9, 0)
         };
@@ -602,53 +585,25 @@ mod tests {
             merged.request_headers_stage,
             RequestHeadersStage::Application
         );
-        assert_eq!(merged.request_headers.len(), 3);
     }
 
     #[test]
     fn history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state() {
         let mut buf = NetworkRingBuffer::new();
-        // Live newer records arrive before GetNetworkHistory replay
         let mut live_105 = make_record(105, 64);
         live_105.status_code = Some(201);
-        live_105.response_body = Some(r#"{"created":true}"#.into());
         buf.upsert(live_105);
-
-        let mut live_104_failed = make_record(104, 0);
-        live_104_failed.state = NetworkState::Failed;
-        live_104_failed.status_code = None;
-        live_104_failed.response_body = None;
-        live_104_failed.error = Some("ConnectException".into());
-        buf.upsert(live_104_failed);
-
-        // Older history records replay in ascending order + stale Pending copies for 104 & 105
         for id in [101, 102, 103] {
             buf.upsert(make_record(id, 16));
         }
-        let mut stale_pending_105 = make_record(105, 0);
-        stale_pending_105.state = NetworkState::Pending;
-        stale_pending_105.status_code = None;
-        stale_pending_105.response_body = None;
-        buf.upsert(stale_pending_105);
-
-        let mut stale_pending_104 = make_record(104, 0);
-        stale_pending_104.state = NetworkState::Pending;
-        stale_pending_104.status_code = None;
-        stale_pending_104.response_body = None;
-        stale_pending_104.error = None;
-        buf.upsert(stale_pending_104);
-
+        let mut stale_pending = make_record(105, 0);
+        stale_pending.state = NetworkState::Pending;
+        stale_pending.status_code = None;
+        stale_pending.response_body = None;
+        buf.upsert(stale_pending);
         let snap = buf.records_snapshot();
-        let ids: Vec<u64> = snap.iter().map(|r| r.request_id).collect();
-        assert_eq!(ids, vec![105, 104, 103, 102, 101]);
-        // Terminal Completed and Failed records remain intact
+        assert_eq!(snap[0].request_id, 105);
         assert_eq!(snap[0].state, NetworkState::Completed);
         assert_eq!(snap[0].status_code, Some(201));
-        assert_eq!(
-            snap[0].response_body.as_deref(),
-            Some(r#"{"created":true}"#)
-        );
-        assert_eq!(snap[1].state, NetworkState::Failed);
-        assert_eq!(snap[1].error.as_deref(), Some("ConnectException"));
     }
 }

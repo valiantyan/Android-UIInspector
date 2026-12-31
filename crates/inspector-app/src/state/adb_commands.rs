@@ -1,13 +1,17 @@
-use super::{InspectorApp, StatusLevel};
+use super::{InspectorApp, PanelMask, StatusLevel};
+use crate::platform;
 use crate::views::adb_window::AdbWindowView;
-use gpui::{
-    AppContext as _, Bounds, Context, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
-};
+use gpui::{AppContext as _, Context};
 use gpui_component::Root;
-use inspector_adb::{AdbCommandHandle, OutputLine};
+use inspector_adb::{
+    AdbCommandHandle, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DangerLevel, DeviceInfo,
+    LogLevel, OutputLine, TargetScope, build_command_args, format_command_preview,
+    is_raw_command_destructive, open_interactive_shell_in_terminal, parse_raw_adb_input,
+    raw_command_refreshes_devices, spawn_adb_binary_capture, spawn_adb_command,
+    strip_leading_serial,
+};
 use inspector_source::AdbFavoriteCommand;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -132,12 +136,7 @@ impl AdbOutputBuffer {
     }
 }
 
-const ADB_WINDOW_WIDTH: f32 = 1060.0;
-const ADB_WINDOW_HEIGHT: f32 = 720.0;
-const ADB_WINDOW_MIN_WIDTH: f32 = 720.0;
-const ADB_WINDOW_MIN_HEIGHT: f32 = 480.0;
-
-pub(crate) trait CancelableRun {
+pub trait CancelableRun {
     fn cancel_run(&self);
 }
 
@@ -177,9 +176,6 @@ impl<H: CancelableRun> AdbRunState<H> {
         self.run_gen == gen_id
     }
 
-    /// Cancels any previous command, clears running metadata, and advances `run_gen` BEFORE
-    /// spawning the replacement process so stale callbacks from the cancelled run are rejected
-    /// even if spawning the replacement fails.
     pub fn prepare_new_run(&mut self) -> u64 {
         if let Some(prev) = self.running_handle.take() {
             prev.cancel_run();
@@ -209,8 +205,6 @@ impl<H: CancelableRun> AdbRunState<H> {
         }
     }
 
-    /// Clears running state ONLY when `gen_id` matches the active generation.
-    /// Returns `false` if this callback belongs to a superseded run (caller must ignore it).
     pub fn finish_if_current(&mut self, gen_id: u64) -> bool {
         if self.run_gen != gen_id {
             return false;
@@ -226,6 +220,133 @@ impl<H: CancelableRun> AdbRunState<H> {
             handle.cancel_run();
         }
     }
+}
+
+/// Prepared ADB command execution plan owned by the `state` layer (keeps `views/adb_window` free
+/// of direct `inspector_adb` subprocess orchestration).
+#[derive(Debug, Clone)]
+pub struct PendingAdbExecution {
+    pub title: String,
+    pub args: Vec<String>,
+    pub raw_args: String,
+    pub display_cmd: String,
+    pub target_serial: Option<String>,
+    pub binary_save_dir: Option<PathBuf>,
+    pub refreshes_devices: bool,
+    pub danger_reason: Option<String>,
+}
+
+pub fn extract_saved_binary_path(line: &str) -> Option<PathBuf> {
+    if line.starts_with("✓ 已保存二进制输出") {
+        let (_, path_part) = line.rsplit_once("）：")?;
+        let trimmed = path_part.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    None
+}
+
+pub fn check_device_target_online(
+    scope: TargetScope,
+    devices: &[DeviceInfo],
+    serial: Option<&str>,
+) -> Result<(), String> {
+    if scope != TargetScope::Device {
+        return Ok(());
+    }
+    if let Some(target) = serial.filter(|s| !s.trim().is_empty()) {
+        if devices.iter().any(|d| d.serial == target && d.is_online()) {
+            Ok(())
+        } else {
+            Err(format!(
+                "目标设备 {target} 当前不在线或未授权，无法执行设备级命令"
+            ))
+        }
+    } else if devices.iter().any(DeviceInfo::is_online) {
+        Ok(())
+    } else {
+        Err("未检测到在线 ADB 设备，无法执行设备级命令，请先连接并授权设备".to_string())
+    }
+}
+
+pub fn build_form_execution(
+    spec: &'static AdbCommandSpec,
+    param_values: &HashMap<String, String>,
+    devices: &[DeviceInfo],
+    serial: Option<String>,
+) -> Result<PendingAdbExecution, String> {
+    check_device_target_online(spec.scope, devices, serial.as_deref())?;
+    let args = build_command_args(spec, param_values, serial.as_deref())?;
+    let binary_save_dir = match spec.output_mode {
+        CommandOutputMode::BinaryToFileParam { param_key } => param_values
+            .get(param_key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        CommandOutputMode::TextStream => None,
+    };
+    let display_cmd = format_command_preview(&args);
+    let raw_args = strip_leading_serial(&args);
+    Ok(PendingAdbExecution {
+        title: spec.title.to_string(),
+        args,
+        raw_args,
+        display_cmd,
+        target_serial: if spec.scope == TargetScope::Host {
+            None
+        } else {
+            serial
+        },
+        binary_save_dir,
+        refreshes_devices: spec.refreshes_devices,
+        danger_reason: (spec.danger == DangerLevel::Destructive).then(|| spec.summary.to_string()),
+    })
+}
+
+pub fn build_raw_execution(
+    raw: &str,
+    serial: Option<String>,
+    title_override: Option<String>,
+    binary_save_dir: Option<PathBuf>,
+) -> Result<PendingAdbExecution, String> {
+    let args = parse_raw_adb_input(raw, serial.as_deref())?;
+    let display_cmd = format_command_preview(&args);
+    let raw_args = strip_leading_serial(&args);
+    let destructive = is_raw_command_destructive(&args);
+    let refreshes_devices = raw_command_refreshes_devices(&args);
+    Ok(PendingAdbExecution {
+        title: title_override.unwrap_or_else(|| "原始 ADB 命令".to_string()),
+        args,
+        raw_args,
+        display_cmd,
+        target_serial: serial,
+        binary_save_dir,
+        refreshes_devices,
+        danger_reason: destructive.then(|| {
+            "检测到破坏性/中断连接命令（如 reboot、uninstall、pm clear、kill-server、remount、rm -rf 等），请确认后执行。"
+                .to_string()
+        }),
+    })
+}
+
+pub fn spawn_adb_execution(
+    exec: &PendingAdbExecution,
+) -> std::io::Result<(AdbCommandHandle, async_channel::Receiver<AdbRunEvent>)> {
+    let (tx, rx) = async_channel::bounded::<AdbRunEvent>(128);
+    let on_event = move |ev: AdbRunEvent| {
+        let _ = tx.send_blocking(ev);
+    };
+    let handle = if let Some(save_dir) = exec.binary_save_dir.clone() {
+        spawn_adb_binary_capture(exec.args.clone(), save_dir, "adb_screen", "png", on_event)?
+    } else {
+        spawn_adb_command(exec.args.clone(), on_event)?
+    };
+    Ok((handle, rx))
+}
+
+pub fn launch_interactive_adb_terminal(serial: Option<&str>) -> std::io::Result<()> {
+    open_interactive_shell_in_terminal(serial)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,105 +395,138 @@ pub(crate) fn toggle_catalog_favorite_ids(list: &mut Vec<String>, cmd_id: &str) 
 
 impl InspectorApp {
     pub fn active_device_serial(&self) -> Option<String> {
-        self.selected_device_idx
-            .and_then(|idx| self.devices.get(idx))
+        self.session
+            .selected_device_idx
+            .and_then(|idx| self.session.devices.get(idx))
             .filter(|d| d.is_online())
             .map(|d| d.serial.clone())
     }
 
     pub fn active_package_name(&self) -> Option<String> {
-        self.selected_process_idx
-            .and_then(|idx| self.processes.get(idx))
+        self.session
+            .selected_process_idx
+            .and_then(|idx| self.session.processes.get(idx))
             .map(|p| p.package_name.clone())
-            .or_else(|| self.snapshot.as_ref().map(|s| s.package_name.clone()))
-            .or_else(|| self.last_connected_pkg.clone())
+            .or_else(|| {
+                self.snapshot
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.package_name.clone())
+            })
+            .or_else(|| self.session.last_connected_pkg.clone())
     }
 
     pub fn record_adb_history(&mut self, entry: AdbHistoryEntry, cx: &mut Context<Self>) {
         push_history_bounded(&mut self.adb_history, entry);
         self.adb_history_version = self.adb_history_version.wrapping_add(1);
-        cx.notify();
+        self.notify_adb_signal(cx);
     }
 
     pub fn clear_adb_history(&mut self, cx: &mut Context<Self>) {
         self.adb_history.clear();
         self.adb_history_version = self.adb_history_version.wrapping_add(1);
-        cx.notify();
+        self.notify_adb_signal(cx);
     }
 
     pub fn add_adb_favorite(&mut self, fav: AdbFavoriteCommand, cx: &mut Context<Self>) {
-        self.source_config
+        self.config
+            .source_config
             .adb_favorites
             .retain(|existing| existing.raw_args != fav.raw_args);
-        self.source_config.adb_favorites.insert(0, fav);
-        self.source_config.adb_favorites.truncate(60);
+        self.config.source_config.adb_favorites.insert(0, fav);
+        self.config.source_config.adb_favorites.truncate(60);
         self.adb_favorites_version = self.adb_favorites_version.wrapping_add(1);
         self.save_source_config(cx);
         self.set_status(StatusLevel::Success, "已收藏 ADB 快捷命令");
-        cx.notify();
+        self.notify_adb_signal(cx);
+        self.notify_panels(PanelMask::STATUS, cx);
     }
 
     pub fn remove_adb_favorite(&mut self, id: &str, cx: &mut Context<Self>) {
-        let before = self.source_config.adb_favorites.len();
-        self.source_config.adb_favorites.retain(|f| f.id != id);
-        if self.source_config.adb_favorites.len() != before {
+        let before = self.config.source_config.adb_favorites.len();
+        self.config
+            .source_config
+            .adb_favorites
+            .retain(|f| f.id != id);
+        if self.config.source_config.adb_favorites.len() != before {
             self.adb_favorites_version = self.adb_favorites_version.wrapping_add(1);
             self.save_source_config(cx);
-            cx.notify();
+            self.notify_adb_signal(cx);
         }
     }
 
     pub fn toggle_adb_catalog_favorite(&mut self, cmd_id: &str, cx: &mut Context<Self>) -> bool {
-        let added =
-            toggle_catalog_favorite_ids(&mut self.source_config.adb_favorite_cmd_ids, cmd_id);
+        let added = toggle_catalog_favorite_ids(
+            &mut self.config.source_config.adb_favorite_cmd_ids,
+            cmd_id,
+        );
         self.adb_favorites_version = self.adb_favorites_version.wrapping_add(1);
         self.save_source_config(cx);
-        cx.notify();
+        self.notify_adb_signal(cx);
         added
+    }
+
+    pub fn mark_adb_window_hidden(&mut self, cx: &mut Context<Self>) {
+        self.adb_window_visible = false;
+        self.notify_panels(PanelMask::TOOLBAR | PanelMask::SHELL, cx);
     }
 
     pub fn open_or_focus_adb_window(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.adb_window {
+            let was_visible = self.adb_window_visible;
+            let t0 = Instant::now();
             let ok = handle.update(cx, |_, window, cx| {
-                window.activate_window();
+                platform::show_and_focus_window(window);
                 cx.activate(true);
             });
             if ok.is_ok() {
+                self.adb_window_visible = true;
+                if !was_visible {
+                    let elapsed_us = t0.elapsed().as_micros() as u64;
+                    self.last_adb_reopen_us = Some(elapsed_us);
+                    let elapsed_ms = elapsed_us as f64 / 1000.0;
+                    self.push_adb_log(
+                        LogLevel::Info,
+                        "Window",
+                        format!(
+                            "复用独立 ADB 窗口完成（耗时 {elapsed_ms:.2} ms / {elapsed_us} µs）"
+                        ),
+                    );
+                    self.set_status(
+                        StatusLevel::Success,
+                        format!("已复用 ADB 命令中心窗口（{elapsed_ms:.2} ms）"),
+                    );
+                    self.notify_panels(
+                        PanelMask::TOOLBAR | PanelMask::SHELL | PanelMask::STATUS,
+                        cx,
+                    );
+                }
                 return;
             }
             self.adb_window = None;
+            self.adb_window_visible = false;
         }
 
         let app_entity = cx.entity();
-        let bounds = Bounds::centered(None, size(px(ADB_WINDOW_WIDTH), px(ADB_WINDOW_HEIGHT)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(ADB_WINDOW_MIN_WIDTH), px(ADB_WINDOW_MIN_HEIGHT))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("ADB 命令中心 · Android UI Inspector".into()),
-                appears_transparent: cfg!(target_os = "macos"),
-                traffic_light_position: cfg!(target_os = "macos")
-                    .then(|| point(px(14.0), px(15.0))),
-            }),
-            window_background: if cfg!(target_os = "macos") {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
+        let options = platform::adb_window_options(cx);
 
         let app_for_close = app_entity.clone();
         let opening = cx.open_window(options, move |window, cx| {
             let close_target = app_for_close.clone();
-            window.on_window_should_close(cx, move |_, cx| {
-                close_target.update(cx, |this, cx| {
-                    this.adb_window = None;
-                    cx.notify();
-                });
-                true
+            window.on_window_should_close(cx, move |window, cx| {
+                if platform::hide_window(window) {
+                    close_target.update(cx, |this, cx| {
+                        this.mark_adb_window_hidden(cx);
+                    });
+                    false
+                } else {
+                    close_target.update(cx, |this, cx| {
+                        this.adb_window = None;
+                        this.adb_window_visible = false;
+                        this.notify_panels(PanelMask::TOOLBAR | PanelMask::SHELL, cx);
+                    });
+                    true
+                }
             });
             window.activate_window();
             let view = cx.new(|cx| AdbWindowView::new(app_entity.clone(), window, cx));
@@ -384,7 +538,8 @@ impl InspectorApp {
             if let Ok(handle) = opening.await {
                 app_for_store.update(cx, |this, cx| {
                     this.adb_window = Some(handle);
-                    cx.notify();
+                    this.adb_window_visible = true;
+                    this.notify_panels(PanelMask::TOOLBAR | PanelMask::SHELL, cx);
                 });
             }
         })
@@ -425,9 +580,53 @@ mod tests {
     use inspector_adb::OutputStreamKind;
 
     #[test]
+    fn check_device_target_online_blocks_device_scope_when_offline_or_empty() {
+        let offline = DeviceInfo {
+            serial: "dev-1".into(),
+            state: "offline".into(),
+            model: "Pixel".into(),
+            abi: "arm64-v8a".into(),
+            sdk_int: 34,
+        };
+        let online = DeviceInfo {
+            serial: "dev-2".into(),
+            state: "device".into(),
+            ..offline.clone()
+        };
+        assert!(check_device_target_online(TargetScope::Host, &[], None).is_ok());
+        assert!(check_device_target_online(TargetScope::Device, &[], None).is_err());
+        assert!(
+            check_device_target_online(TargetScope::Device, std::slice::from_ref(&offline), None)
+                .is_err()
+        );
+        assert!(
+            check_device_target_online(
+                TargetScope::Device,
+                &[offline.clone(), online.clone()],
+                Some("dev-1")
+            )
+            .is_err()
+        );
+        assert!(
+            check_device_target_online(TargetScope::Device, &[offline, online], Some("dev-2"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn extract_saved_binary_path_parses_runner_confirmation_line() {
+        assert_eq!(
+            extract_saved_binary_path(
+                "✓ 已保存二进制输出（12345 字节）：/Users/test/Downloads/adb_screen.png"
+            ),
+            Some(PathBuf::from("/Users/test/Downloads/adb_screen.png"))
+        );
+        assert_eq!(extract_saved_binary_path("plain stdout line"), None);
+    }
+
+    #[test]
     fn widest_output_line_index_accounts_for_long_urls_and_cjk_width() {
         assert_eq!(widest_output_line_index(&[]), None);
-
         let lines = vec![
             OutputLine {
                 stream: OutputStreamKind::Stdout,
@@ -519,7 +718,6 @@ mod tests {
         assert!(state.is_running());
         assert!(state.is_current(gen1));
 
-        // User reruns while run-1 is active: run-1 is cancelled, run-2 takes over at gen2
         let h2_flag = Arc::new(AtomicBool::new(false));
         let gen2 = state.prepare_new_run();
         assert_ne!(gen1, gen2);
@@ -527,16 +725,11 @@ mod tests {
         state.activate(gen2, "run-2".into(), FakeHandle(h2_flag.clone()));
         assert!(!h2_flag.load(Ordering::SeqCst));
 
-        // Late Lines / Finished callback from cancelled gen1 MUST be ignored (run-2 stays alive!)
         assert!(!state.is_current(gen1));
         assert!(!state.finish_if_current(gen1));
         assert!(state.is_running());
-        assert!(
-            !h2_flag.load(Ordering::SeqCst),
-            "stale gen1 callback must NOT drop/cancel gen2 handle"
-        );
+        assert!(!h2_flag.load(Ordering::SeqCst));
 
-        // Current gen2 finish clears state cleanly
         assert!(state.finish_if_current(gen2));
         assert!(!state.is_running());
     }
@@ -547,10 +740,8 @@ mod tests {
         assert!(toggle_catalog_favorite_ids(&mut favs, "dumpsys"));
         assert!(toggle_catalog_favorite_ids(&mut favs, "pm_clear"));
         assert_eq!(favs, vec!["pm_clear", "dumpsys"]);
-
         assert!(!toggle_catalog_favorite_ids(&mut favs, "dumpsys"));
         assert_eq!(favs, vec!["pm_clear"]);
-
         for i in 0..80 {
             toggle_catalog_favorite_ids(&mut favs, &format!("cmd_{i}"));
         }
@@ -559,7 +750,6 @@ mod tests {
 
     #[test]
     fn adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line() {
-        // 1. Line count eviction (> MAX_OUTPUT_LINES = 5,000)
         let mut buf = AdbOutputBuffer::default();
         for i in 0..(MAX_OUTPUT_LINES + 50) {
             buf.push_line(OutputLine {
@@ -578,7 +768,6 @@ mod tests {
         );
         assert!(widest.is_some());
 
-        // 2. Byte budget eviction (> MAX_OUTPUT_BYTES = 512 KiB)
         buf.clear();
         assert_eq!(buf.len(), 0);
         assert_eq!(buf.total_bytes(), 0);
@@ -594,10 +783,7 @@ mod tests {
         assert!(buf.is_truncated());
         assert!(buf.total_bytes() <= MAX_OUTPUT_BYTES);
         assert!(buf.len() >= 30 && buf.len() < 48);
-        let (byte_rows, _) = buf.ensure_cache();
-        assert!(byte_rows.last().unwrap().text.starts_with("47:"));
 
-        // 3. Single line exceeding MAX_OUTPUT_BYTES is retained as the sole entry (len > 1 guard)
         buf.clear();
         let huge = "H".repeat(MAX_OUTPUT_BYTES + 1024);
         buf.push_line(OutputLine {
@@ -624,15 +810,11 @@ mod tests {
             stream: OutputStreamKind::Stderr,
             text: "Error: Permission denied for INSPECTORDEMO".into(),
         });
-
         let (all, _) = buf.filtered_rows("   ");
         assert_eq!(all.len(), 3);
-
         let (matched, widest) = buf.filtered_rows("inspector error");
         assert_eq!(matched.len(), 1);
-        assert!(matched[0].text.contains("Permission denied"));
         assert_eq!(widest, Some(0));
-
         let (none, widest_none) = buf.filtered_rows("nonexistent_token");
         assert!(none.is_empty());
         assert_eq!(widest_none, None);

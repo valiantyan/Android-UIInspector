@@ -1,5 +1,5 @@
-use super::{InspectorApp, PageBadge, StatusLevel};
-use crate::views::window_kind_label;
+use super::{InspectorApp, PageBadge, PanelMask, StatusLevel};
+use crate::platform::window_kind_label;
 use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::LogLevel;
 use inspector_protocol::{Snapshot, UiNode};
@@ -21,7 +21,7 @@ pub enum SourceRootStatus {
 /// Pure non-blocking cache for `current_project_root().is_dir()` so GPUI `render()` never performs
 /// synchronous filesystem `stat(2)` calls.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct SourceRootValidityCache {
+pub struct SourceRootValidityCache {
     checked_root: Option<PathBuf>,
     valid: bool,
     epoch: u64,
@@ -90,11 +90,12 @@ impl SourceRootValidityCache {
 
 impl InspectorApp {
     pub fn current_package_name(&self) -> Option<String> {
-        if let Some(snap) = &self.snapshot {
+        if let Some(snap) = &self.snapshot.snapshot {
             return Some(snap.package_name.clone());
         }
-        self.selected_process_idx
-            .and_then(|i| self.processes.get(i))
+        self.session
+            .selected_process_idx
+            .and_then(|i| self.session.processes.get(i))
             .map(|p| {
                 p.package_name
                     .split(':')
@@ -106,7 +107,7 @@ impl InspectorApp {
 
     pub fn current_project_root(&self) -> Option<PathBuf> {
         if let Some(pkg) = self.current_package_name()
-            && let Some(p) = self.source_config.root_for_package(&pkg)
+            && let Some(p) = self.config.source_config.root_for_package(&pkg)
         {
             return Some(p.clone());
         }
@@ -115,7 +116,7 @@ impl InspectorApp {
 
     pub fn source_root_status(&self) -> SourceRootStatus {
         let root = self.current_project_root();
-        self.source_root_cache.status_for(root.as_deref())
+        self.config.source_root_cache.status_for(root.as_deref())
     }
 
     pub fn has_valid_source_root(&self) -> bool {
@@ -128,7 +129,11 @@ impl InspectorApp {
 
     pub fn refresh_source_root_validity(&mut self, force: bool, cx: &mut Context<Self>) {
         let root = self.current_project_root();
-        let Some((path, epoch)) = self.source_root_cache.begin_check(root.as_deref(), force) else {
+        let Some((path, epoch)) = self
+            .config
+            .source_root_cache
+            .begin_check(root.as_deref(), force)
+        else {
             return;
         };
         let path_for_bg = path.clone();
@@ -142,10 +147,17 @@ impl InspectorApp {
                     return;
                 }
                 if this
+                    .config
                     .source_root_cache
                     .apply_check_result(epoch, &path, is_dir)
                 {
-                    cx.notify();
+                    this.notify_panels(
+                        PanelMask::SHELL
+                            | PanelMask::TOOLBAR
+                            | PanelMask::TREE
+                            | PanelMask::PROPERTY,
+                        cx,
+                    );
                 }
             });
         })
@@ -159,16 +171,16 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let ides = task.await;
             let _ = this.update(cx, |this, cx| {
-                let mut changed = this.installed_ides != ides;
-                this.installed_ides = ides;
-                if this.source_config.ide_path.is_none()
-                    && let Some(default_ide) = this.installed_ides.first().cloned()
+                let mut changed = this.config.installed_ides != ides;
+                this.config.installed_ides = ides;
+                if this.config.source_config.ide_path.is_none()
+                    && let Some(default_ide) = this.config.installed_ides.first().cloned()
                 {
-                    this.source_config.ide_path = Some(default_ide);
+                    this.config.source_config.ide_path = Some(default_ide);
                     changed = true;
                 }
                 if changed {
-                    cx.notify();
+                    this.notify_panels(PanelMask::SHELL | PanelMask::TOOLBAR, cx);
                 }
             });
         })
@@ -179,13 +191,13 @@ impl InspectorApp {
         let Some(target_pkg) = self.current_package_name() else {
             return;
         };
-        self.source_root_validate_gen = self.source_root_validate_gen.wrapping_add(1);
-        let req_gen = self.source_root_validate_gen;
+        self.config.source_root_validate_gen = self.config.source_root_validate_gen.wrapping_add(1);
+        let req_gen = self.config.source_root_validate_gen;
         self.set_status(
             StatusLevel::Info,
             format!("正在校验源码目录: {}", dir.display()),
         );
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
 
         let dir_for_bg = dir.clone();
         let task = cx
@@ -194,28 +206,29 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let validation = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.source_root_validate_gen != req_gen {
+                if this.config.source_root_validate_gen != req_gen {
                     return;
                 }
                 if let Err(msg) = validation {
                     this.set_status(StatusLevel::Error, msg);
-                    cx.notify();
+                    this.notify_panels(PanelMask::STATUS, cx);
                     return;
                 }
-                this.source_config
+                this.config
+                    .source_config
                     .package_roots
                     .insert(target_pkg.clone(), dir.clone());
-                this.source_config.push_recent_root(dir.clone());
-                this.source_root_cache.mark_valid(dir.clone());
-                this.source_index = None;
-                this.source_index_building_root = None;
+                this.config.source_config.push_recent_root(dir.clone());
+                this.config.source_root_cache.mark_valid(dir.clone());
+                this.config.source_index = None;
+                this.config.source_index_building_root = None;
                 this.save_source_config(cx);
                 this.prewarm_source_index(dir.clone(), cx);
                 this.set_status(
                     StatusLevel::Success,
                     format!("已为 {target_pkg} 关联源码目录: {}", dir.display()),
                 );
-                cx.notify();
+                this.notify_panels(PanelMask::ALL, cx);
             });
         })
         .detach();
@@ -224,22 +237,22 @@ impl InspectorApp {
     pub fn rebuild_source_index(&mut self, cx: &mut Context<Self>) {
         self.refresh_source_root_validity(true, cx);
         if let Some(root) = self.current_project_root() {
-            self.source_index = None;
-            self.source_index_building_root = None;
+            self.config.source_index = None;
+            self.config.source_index_building_root = None;
             self.prewarm_source_index(root.clone(), cx);
             self.set_status(
                 StatusLevel::Info,
                 format!("正在重建源码索引: {}", root.display()),
             );
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
         }
     }
 
     pub fn save_source_config(&self, cx: &mut Context<Self>) {
-        let Some(path) = self.config_path.clone() else {
+        let Some(path) = self.config.config_path.clone() else {
             return;
         };
-        let cfg = self.source_config.clone();
+        let cfg = self.config.source_config.clone();
         let task = cx
             .background_executor()
             .spawn(async move { cfg.save_to(&path) });
@@ -247,7 +260,7 @@ impl InspectorApp {
             if let Err(e) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     this.push_adb_log(LogLevel::Warn, "Config", format!("保存配置失败: {e}"));
-                    cx.notify();
+                    this.notify_panels(PanelMask::STATUS, cx);
                 });
             }
         })
@@ -257,7 +270,7 @@ impl InspectorApp {
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_package_name().is_none() {
             self.set_status(StatusLevel::Warn, "请先选择一个 Debug App 再关联源码目录");
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -280,12 +293,12 @@ impl InspectorApp {
 
     pub fn clear_project_root(&mut self, cx: &mut Context<Self>) {
         if let Some(pkg) = self.current_package_name() {
-            self.source_config.package_roots.remove(&pkg);
-            self.source_root_cache.clear();
-            self.source_index = None;
+            self.config.source_config.package_roots.remove(&pkg);
+            self.config.source_root_cache.clear();
+            self.config.source_index = None;
             self.save_source_config(cx);
             self.set_status(StatusLevel::Info, format!("已清除 {pkg} 的源码目录关联"));
-            cx.notify();
+            self.notify_panels(PanelMask::ALL, cx);
         }
     }
 
@@ -301,14 +314,17 @@ impl InspectorApp {
                 && let Some(ide_path) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |this, _window, cx| {
-                    this.source_config.ide_path = Some(ide_path);
+                    this.config.source_config.ide_path = Some(ide_path);
                     this.save_source_config(cx);
-                    let ide_name = this.source_config.ide_display_name();
+                    let ide_name = this.config.source_config.ide_display_name();
                     this.set_status(
                         StatusLevel::Success,
                         format!("代码跳转 IDE 已设为 {ide_name}"),
                     );
-                    cx.notify();
+                    this.notify_panels(
+                        PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS,
+                        cx,
+                    );
                 });
             }
         })
@@ -317,14 +333,15 @@ impl InspectorApp {
 
     pub fn prewarm_source_index(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         if self
+            .config
             .source_index
             .as_ref()
             .is_some_and(|idx| idx.root == root)
-            || self.source_index_building_root.as_ref() == Some(&root)
+            || self.config.source_index_building_root.as_ref() == Some(&root)
         {
             return;
         }
-        self.source_index_building_root = Some(root.clone());
+        self.config.source_index_building_root = Some(root.clone());
         let target_root = root.clone();
         let task = cx
             .background_executor()
@@ -332,11 +349,11 @@ impl InspectorApp {
         cx.spawn(async move |this, cx| {
             let built = task.await;
             let _ = this.update(cx, |this, _| {
-                if this.source_index_building_root.as_ref() == Some(&root) {
-                    this.source_index_building_root = None;
+                if this.config.source_index_building_root.as_ref() == Some(&root) {
+                    this.config.source_index_building_root = None;
                 }
                 if this.current_project_root().as_deref() == Some(root.as_path()) {
-                    this.source_index = Some(built);
+                    this.config.source_index = Some(built);
                 }
             });
         })
@@ -345,9 +362,9 @@ impl InspectorApp {
 
     /// O(depth) owner page lookup using SnapshotIndex (nearest concrete Fragment, else enclosing Window).
     pub fn selected_owner_page(&self) -> Option<(String, String)> {
-        let id = self.selected_node_id?;
-        let snap = self.snapshot.as_ref()?;
-        let (win, chain) = if let Some(idx) = &self.snapshot_index {
+        let id = self.selection.selected_node_id?;
+        let snap = self.snapshot.snapshot.as_ref()?;
+        let (win, chain) = if let Some(idx) = &self.snapshot.snapshot_index {
             idx.node_path_with_window(snap, id)?
         } else {
             snap.node_path_with_window(id)?
@@ -365,9 +382,9 @@ impl InspectorApp {
     }
 
     fn selected_window_fqcn(&self) -> Option<String> {
-        let id = self.selected_node_id?;
-        let snap = self.snapshot.as_ref()?;
-        if let Some(idx) = &self.snapshot_index {
+        let id = self.selection.selected_node_id?;
+        let snap = self.snapshot.snapshot.as_ref()?;
+        if let Some(idx) = &self.snapshot.snapshot_index {
             let win_idx = idx.window_idx(id)?;
             return snap.windows.get(win_idx).map(|w| normalize_fqcn(&w.title));
         }
@@ -392,20 +409,24 @@ impl InspectorApp {
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
         let clean = normalize_fqcn(fqcn);
         let label_owned = label.to_string();
-        let cached = self.source_index.clone().filter(|idx| idx.root == root);
-        let ide_path = self.source_config.ide_path.clone();
-        let ide_name = self.source_config.ide_display_name();
+        let cached = self
+            .config
+            .source_index
+            .clone()
+            .filter(|idx| idx.root == root);
+        let ide_path = self.config.source_config.ide_path.clone();
+        let ide_name = self.config.source_config.ide_display_name();
 
         self.set_status(
             StatusLevel::Info,
             format!("正在定位 {label_owned} {clean} ..."),
         );
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
 
         let task = cx.background_executor().spawn(async move {
             if !root.is_dir() {
@@ -424,16 +445,19 @@ impl InspectorApp {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
                 Err(missing_root) => {
-                    this.source_root_cache.mark_invalid(&missing_root);
+                    this.config.source_root_cache.mark_invalid(&missing_root);
                     this.set_status(
                         StatusLevel::Warn,
                         "关联的源码目录已不存在，请在顶部页面条右侧「关联源码目录…」中重新关联",
                     );
-                    cx.notify();
+                    this.notify_panels(
+                        PanelMask::TOOLBAR | PanelMask::PROPERTY | PanelMask::STATUS,
+                        cx,
+                    );
                 }
                 Ok((idx, loc, launch_res, clean, label_owned, ide_name)) => {
                     if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
-                        this.source_index = Some(idx);
+                        this.config.source_index = Some(idx);
                     }
                     this.apply_jump_result(
                         loc,
@@ -460,7 +484,7 @@ impl InspectorApp {
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
 
@@ -468,9 +492,10 @@ impl InspectorApp {
         let win_fqcn = self.selected_window_fqcn();
         let ancestors: Vec<UiNode> = self
             .snapshot
+            .snapshot
             .as_ref()
             .and_then(|s| {
-                if let Some(idx) = &self.snapshot_index {
+                if let Some(idx) = &self.snapshot.snapshot_index {
                     idx.node_path_with_window(s, node.node_id)
                 } else {
                     s.node_path_with_window(node.node_id)
@@ -478,16 +503,20 @@ impl InspectorApp {
             })
             .map(|(_, chain)| chain.into_iter().skip(1).cloned().collect())
             .unwrap_or_default();
-        let cached = self.source_index.clone().filter(|idx| idx.root == root);
-        let ide_path = self.source_config.ide_path.clone();
-        let ide_name = self.source_config.ide_display_name();
+        let cached = self
+            .config
+            .source_index
+            .clone()
+            .filter(|idx| idx.root == root);
+        let ide_path = self.config.source_config.ide_path.clone();
+        let ide_name = self.config.source_config.ide_display_name();
         let hint_name = node
             .res_id_name
             .clone()
             .unwrap_or_else(|| node.simple_name.clone());
 
         self.set_status(StatusLevel::Info, format!("正在定位 {hint_name} 源码..."));
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
 
         let task = cx.background_executor().spawn(async move {
             if !root.is_dir() {
@@ -513,16 +542,19 @@ impl InspectorApp {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
                 Err(missing_root) => {
-                    this.source_root_cache.mark_invalid(&missing_root);
+                    this.config.source_root_cache.mark_invalid(&missing_root);
                     this.set_status(
                         StatusLevel::Warn,
                         "关联的源码目录已不存在，请在顶部页面条右侧「关联源码目录…」中重新关联",
                     );
-                    cx.notify();
+                    this.notify_panels(
+                        PanelMask::TOOLBAR | PanelMask::PROPERTY | PanelMask::STATUS,
+                        cx,
+                    );
                 }
                 Ok((idx, loc, launch_res, hint_name, ide_name)) => {
                     if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
-                        this.source_index = Some(idx);
+                        this.config.source_index = Some(idx);
                     }
                     this.apply_jump_result(
                         loc,
@@ -546,11 +578,10 @@ impl InspectorApp {
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         }
 
-        // Prefer non-framework custom class -> enclosing Fragment -> enclosing Window
         let target_fqcn = if !is_framework_class(&node.class_name) {
             Some(node.class_name.clone())
         } else {
@@ -564,7 +595,7 @@ impl InspectorApp {
                 StatusLevel::Warn,
                 "当前选中节点为系统控件，无对应项目类定义",
             );
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
         self.jump_to_fqcn(&fqcn, "Class", window, cx);
@@ -580,7 +611,7 @@ impl InspectorApp {
     ) {
         let Some(loc) = loc else {
             self.set_status(StatusLevel::Warn, not_found_msg);
-            cx.notify();
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
         match launch_res {
@@ -616,7 +647,7 @@ impl InspectorApp {
                 );
             }
         }
-        cx.notify();
+        self.notify_panels(PanelMask::STATUS, cx);
     }
 }
 
@@ -627,7 +658,7 @@ fn is_placeholder_fragment(fqcn: &str) -> bool {
         || short.contains("ReportFragment")
 }
 
-pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
+pub(crate) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
     let mut badges = Vec::new();
     let mut seen = HashSet::new();
     let mut frag_badges = Vec::new();
@@ -638,7 +669,6 @@ pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
         }
         let kind = window_kind_label(win.kind);
         let fqcn = normalize_fqcn(&win.title);
-        // Skip synthetic system window labels like `PopupWindow:abcd123` with no class dot
         if !fqcn.contains('.') || fqcn.contains(':') {
             collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
             continue;
@@ -654,7 +684,6 @@ pub(super) fn collect_page_badges(snap: &Snapshot) -> Vec<PageBadge> {
         collect_fragment_badges(&win.root, &mut seen, &mut frag_badges);
     }
 
-    // Hide pure plumbing Fragments (NavHostFragment / Glide / Lifecycle) when concrete pages exist
     let has_concrete_frag = frag_badges
         .iter()
         .any(|b| !is_placeholder_fragment(&b.fqcn));
@@ -783,14 +812,11 @@ mod tests {
         assert_eq!(p1, dir);
         assert!(cache.apply_check_result(g1, &dir, true));
         assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Valid);
-        // Non-forced repeat check is a no-op once cached.
         assert!(cache.begin_check(Some(&dir), false).is_none());
 
-        // Delete dir on disk: cached status MUST NOT re-stat until an explicit async refresh runs.
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Valid);
 
-        // Forced refresh detects deletion; stale generation result is ignored.
         let (_, g2) = cache.begin_check(Some(&dir), true).expect("forced check");
         assert!(!cache.apply_check_result(g1, &dir, true));
         assert!(cache.apply_check_result(g2, &dir, dir.is_dir()));

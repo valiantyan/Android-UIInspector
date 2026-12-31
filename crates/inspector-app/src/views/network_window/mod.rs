@@ -1,5 +1,4 @@
 mod export;
-mod export_stream;
 mod json_tree;
 mod request_card;
 mod response_view;
@@ -11,7 +10,8 @@ use self::request_card::{CardRenderCtx, render_empty_list, render_request_card};
 use self::store::{
     CachedResponseBody, NetworkWindowStore, ResponseCacheLookup, parse_response_body,
 };
-use crate::state::InspectorApp;
+use crate::platform;
+use crate::state::{InspectorApp, NetworkSignal, PanelMask};
 use crate::views::action_btn;
 use crate::views::glass_chrome::{
     TOAST_AUTO_DISMISS, ToastTone, glass_icon_btn, glass_segment_item, window_status_bar,
@@ -39,38 +39,6 @@ use std::sync::Arc;
 const COLLAPSED_CARD_ESTIMATE_H: f32 = 108.0;
 const LIST_OVERDRAW_PX: f32 = 240.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ObservedAppState {
-    network_version: u64,
-    network_capturing: bool,
-    hooked_okhttp_count: u32,
-    is_connected: bool,
-    is_read_only: bool,
-    network_session_epoch: u64,
-    glass_theme: GlassThemeMode,
-    selected_process_idx: Option<usize>,
-    has_snapshot: bool,
-}
-
-impl ObservedAppState {
-    fn from_app(app: &InspectorApp) -> Self {
-        Self {
-            network_version: app.network_version,
-            network_capturing: app.network_capturing,
-            hooked_okhttp_count: app.network_hooked_okhttp_count,
-            is_connected: app.session.is_some(),
-            is_read_only: matches!(
-                app.connection_mode(),
-                Some(ConnectionMode::ReadOnlyFallback { .. })
-            ),
-            network_session_epoch: app.network_session_epoch,
-            glass_theme: app.glass_theme,
-            selected_process_idx: app.selected_process_idx,
-            has_snapshot: app.snapshot.is_some(),
-        }
-    }
-}
-
 struct AppSnapshot {
     p: GlassPalette,
     glass_theme: GlassThemeMode,
@@ -87,9 +55,8 @@ struct AppSnapshot {
 
 pub struct NetworkWindowView {
     app: Entity<InspectorApp>,
-    _app_obs: Subscription,
     _net_sig_obs: Subscription,
-    observed_app: ObservedAppState,
+    observed_signal: NetworkSignal,
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     _search_sub: Subscription,
@@ -108,21 +75,16 @@ impl Focusable for NetworkWindowView {
 
 impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_observed = ObservedAppState::from_app(app.read(cx));
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let net_sig = app.read(cx).network_signal.clone();
-        let net_sig_obs = cx.observe(&net_sig, |this, _, cx| {
-            let next = ObservedAppState::from_app(this.app.read(cx));
-            if next != this.observed_app {
-                this.observed_app = next;
-                cx.notify();
-            }
-        });
-        let app_obs = cx.observe(&app, |this, app, cx| {
-            let next = ObservedAppState::from_app(app.read(cx));
-            if next != this.observed_app {
-                this.observed_app = next;
+        let initial_signal = *net_sig.read(cx);
+        // Observe ONLY `NetworkSignal` so unrelated tree/canvas/property/logcat updates on the
+        // main window never wake the standalone Network window.
+        let net_sig_obs = cx.observe(&net_sig, |this, sig, cx| {
+            let next = *sig.read(cx);
+            if next != this.observed_signal {
+                this.observed_signal = next;
                 cx.notify();
             }
         });
@@ -144,9 +106,8 @@ impl NetworkWindowView {
 
         Self {
             app,
-            _app_obs: app_obs,
             _net_sig_obs: net_sig_obs,
-            observed_app: initial_observed,
+            observed_signal: initial_signal,
             focus_handle,
             search_input,
             _search_sub: search_sub,
@@ -187,11 +148,19 @@ impl NetworkWindowView {
             return;
         }
         if primary && key.eq_ignore_ascii_case("w") {
-            self.app.update(cx, |app, cx| {
-                app.network_window = None;
-                cx.notify();
-            });
-            window.remove_window();
+            self.store.show_export_menu = false;
+            if platform::hide_window(window) {
+                self.app.update(cx, |app, cx| {
+                    app.mark_network_window_hidden(cx);
+                });
+            } else {
+                self.app.update(cx, |app, cx| {
+                    app.network_window = None;
+                    app.network_window_visible = false;
+                    app.notify_panels(PanelMask::TOOLBAR, cx);
+                });
+                window.remove_window();
+            }
             cx.stop_propagation();
             return;
         }
@@ -319,11 +288,13 @@ impl NetworkWindowView {
             Some(ConnectionMode::ReadOnlyFallback { .. })
         );
         let target_label = app_ref
+            .session
             .selected_process_idx
-            .and_then(|i| app_ref.processes.get(i))
+            .and_then(|i| app_ref.session.processes.get(i))
             .map(|proc_info| format!("{} (PID {})", proc_info.package_name, proc_info.pid))
             .or_else(|| {
                 app_ref
+                    .snapshot
                     .snapshot
                     .as_ref()
                     .map(|s| format!("{} (PID {})", s.package_name, s.pid))
@@ -331,10 +302,10 @@ impl NetworkWindowView {
             .unwrap_or_else(|| "未连接进程".into());
         AppSnapshot {
             p,
-            glass_theme: app_ref.glass_theme,
+            glass_theme: app_ref.config.glass_theme,
             network_session_epoch: app_ref.network_session_epoch,
             is_read_only,
-            is_connected: app_ref.session.is_some(),
+            is_connected: app_ref.session.session.is_some(),
             capturing: app_ref.network_capturing,
             hooked_okhttp_count: app_ref.network_hooked_okhttp_count,
             total_records: app_ref.network_record_count(),

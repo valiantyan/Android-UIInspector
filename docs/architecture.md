@@ -22,11 +22,11 @@
 
 为避免文档随文件增删漂移，此处只记录高层次职责边界；具体文件以实际目录结构为准，关键底层权衡见 `docs/adr/`。
 
-- `crates/inspector-app/src/main.rs`：GPUI 应用初始化、主题配置与主窗口生命周期。
-- `crates/inspector-app/src/state/`（状态与异步编排层）：统一持有 `InspectorApp` 状态、设备/探针会话、属性热改/还原、源码索引配置、事件泵（`async-channel` 零空转唤醒）与网络请求有界缓冲（500 条 / 32MB）。
-- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、环境体检、工具栏、共享 Liquid Glass Chrome（`glass_chrome.rs`）、画布、视图树、属性面板、日志抽屉、独立网络窗口与独立 ADB 命令中心窗口；高频局部更新经独立 GPUI 实体隔离（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
+- `crates/inspector-app/src/{lib,main,platform}.rs`：应用库导出、GPUI 生命周期初始化、主窗关闭保护（仅在存在其他可见子窗时最小化保活）与统一三窗创建模板/macOS `orderOut:` 隐藏复用原语。
+- `crates/inspector-app/src/state/`（状态与异步编排层）：由 6 个无 UI 领域 Store（`SessionStore`、`SnapshotStore`、`SelectionStore`、`OptimisticEditStore`、`StatusLogStore`、`SourceConfigStore`）与独立信号（`CanvasHoverState`、`NetworkSignal`、`AdbSignal`）驱动；涵盖设备/进程发现（`discovery.rs`）、探针会话（`session.rs`）、快照与选区（`snapshot.rs`）、零拷贝 NV12/BGRA 截屏管线（`screenshot.rs`）、8B 零克隆树行模型与 50ms 搜索防抖（`tree_model.rs`）、Click-to-Edit 属性热改（`properties.rs`）、`WakeCallback` 零转发线程事件泵（`events.rs`）、网络缓冲与流式导出引擎（`network.rs` / `network_export*.rs`）、ADB 命令执行编排（`adb_commands.rs`）及零依赖渲染阶段探针（`render_profiler.rs`）。
+- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、环境体检、5 大定尺寸 `.cached()` 防火墙面板（`ToolbarPanel`、`ScreenCanvasPanel`、`HierarchyTreePanel`、`PropertyPanel`、`StatusBarPanel`）、共享 Liquid Glass Chrome（`glass_chrome.rs`）、画布隔离浮层与取色读数（`canvas_overlay.rs`）、Click-to-Edit 属性行与窄栏间距网格（`property_row.rs` / `spacing_grid.rs`）、抽屉、独立网络窗口与独立 ADB 命令中心窗口（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
 - `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引与惰性 `.kt` `testTag` 索引、定位 Compose（含祖先回溯）/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 自动发现及唤起。
-- `crates/inspector-app/examples/e2e.rs`：端侧探针参数化实机冒烟入口；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
+- `crates/inspector-app/examples/{e2e,verify_render_isolation}.rs`：端侧探针参数化实机冒烟入口与真实 macOS GPUI Metal 窗口渲染隔离验证示例；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
 
 **运行时主链路**：桌面端经 ADB Smart Socket（`127.0.0.1:5037`）推送按内容哈希命名的探针到目标 `code_cache` 并挂载 `localabstract:aui_<pid>`；端侧采集 **Skeleton Snapshot** 经 `FastJsonWriter` 与可选 Zlib 帧回传，选中节点后按需拉取 **Node Properties**；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**。
 

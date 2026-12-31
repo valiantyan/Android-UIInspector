@@ -1,3 +1,4 @@
+use crate::WakeCallback;
 use crate::adb_client;
 use crate::agent_assets::{AGENT_DEX, loader_for_abi, short_hash};
 use crate::discovery::{DeviceInfo, ProcessInfo};
@@ -196,6 +197,7 @@ impl AgentClient {
     fn attach(
         device: &DeviceInfo,
         proc: &ProcessInfo,
+        wake: Option<WakeCallback>,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, ProbeHandshake)> {
         validate_process_name(&proc.package_name)?;
         let base_pkg = proc
@@ -208,7 +210,7 @@ impl AgentClient {
 
         // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~4ms
         if let Ok((stream, handshake)) = connect_and_ping_direct(&device.serial, &socket_name) {
-            let (client, rx) = Self::from_connected_stream(stream)?;
+            let (client, rx) = Self::from_connected_stream(stream, wake)?;
             return Ok((client, rx, handshake));
         }
 
@@ -252,7 +254,7 @@ impl AgentClient {
                         Duration::from_millis(2400),
                     ) {
                         Ok((stream, handshake)) => {
-                            let (client, rx) = Self::from_connected_stream(stream)?;
+                            let (client, rx) = Self::from_connected_stream(stream, wake)?;
                             return Ok((client, rx, handshake));
                         }
                         Err(e) => {
@@ -361,6 +363,7 @@ impl AgentClient {
 
     fn from_connected_stream(
         stream: TcpStream,
+        wake: Option<WakeCallback>,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(None);
@@ -371,6 +374,14 @@ impl AgentClient {
         let (resp_tx, resp_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
 
+        let emit_event = move |ev: SessionEvent| {
+            if event_tx.send(ev).is_ok()
+                && let Some(cb) = &wake
+            {
+                cb();
+            }
+        };
+
         thread::spawn(move || {
             let mut reader = BufReader::with_capacity(64 * 1024, reader_sock);
             loop {
@@ -378,10 +389,10 @@ impl AgentClient {
                     Ok((kind @ (FRAME_JSON | FRAME_JSON_ZLIB), payload)) => {
                         match decode_json_payload::<AgentMessage>(kind, &payload) {
                             Ok(AgentMessage::PageChanged { reason }) => {
-                                let _ = event_tx.send(SessionEvent::PageChanged { reason });
+                                emit_event(SessionEvent::PageChanged { reason });
                             }
                             Ok(AgentMessage::NetworkEvent { record }) => {
-                                let _ = event_tx.send(SessionEvent::NetworkEvent(Box::new(record)));
+                                emit_event(SessionEvent::NetworkEvent(Box::new(record)));
                             }
                             Ok(msg) => {
                                 let needs_png = matches!(
@@ -398,14 +409,14 @@ impl AgentClient {
                                             let reason = format!(
                                                 "Expected screenshot frame, got kind {other}"
                                             );
-                                            let _ = event_tx.send(SessionEvent::Disconnected {
+                                            emit_event(SessionEvent::Disconnected {
                                                 reason: reason.clone(),
                                             });
                                             let _ = resp_tx.send(ResponseItem::Error(reason));
                                             break;
                                         }
                                         Err(e) => {
-                                            let _ = event_tx.send(SessionEvent::Disconnected {
+                                            emit_event(SessionEvent::Disconnected {
                                                 reason: e.to_string(),
                                             });
                                             let _ =
@@ -423,7 +434,7 @@ impl AgentClient {
                             }
                             Err(e) => {
                                 let reason = format!("Decode error: {e}");
-                                let _ = event_tx.send(SessionEvent::Disconnected {
+                                emit_event(SessionEvent::Disconnected {
                                     reason: reason.clone(),
                                 });
                                 let _ = resp_tx.send(ResponseItem::Error(reason));
@@ -433,7 +444,7 @@ impl AgentClient {
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        let _ = event_tx.send(SessionEvent::Disconnected {
+                        emit_event(SessionEvent::Disconnected {
                             reason: e.to_string(),
                         });
                         let _ = resp_tx.send(ResponseItem::Error(e.to_string()));
@@ -616,6 +627,16 @@ impl InspectorSession {
         device: &DeviceInfo,
         proc: &ProcessInfo,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        Self::connect_auto_with_wake(device, proc, None)
+    }
+
+    /// Like [`connect_auto`], invoking `wake` directly on the socket reader thread whenever a
+    /// `SessionEvent` is enqueued so desktop callers need no forwarding OS thread.
+    pub fn connect_auto_with_wake(
+        device: &DeviceInfo,
+        proc: &ProcessInfo,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
         if device.sdk_int > 0 && device.sdk_int < 26 {
             return Ok(Self::fallback_session(
                 device,
@@ -627,7 +648,7 @@ impl InspectorSession {
             ));
         }
         if proc.debuggable {
-            match AgentClient::attach(device, proc) {
+            match AgentClient::attach(device, proc, wake) {
                 Ok((client, rx, handshake)) => {
                     let expected_hash = short_hash(AGENT_DEX);
                     let probe_mismatch =
@@ -931,7 +952,7 @@ mod tests {
             thread::sleep(Duration::from_millis(250));
         });
         let stream = TcpStream::connect(addr).unwrap();
-        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream, None).unwrap();
         let err = client
             .request_with_timeout(&AgentRequest::ResetAll, Duration::from_millis(50))
             .unwrap_err();
@@ -1045,7 +1066,12 @@ mod tests {
         let (stream, handshake) = ping_stream(stream).unwrap();
         assert_eq!(handshake.protocol_version, PROTOCOL_VERSION);
         assert_eq!(handshake.probe_hash.as_deref(), Some("deadbeef"));
-        let (client, event_rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let wake_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count_cb = wake_count.clone();
+        let wake_cb: WakeCallback = std::sync::Arc::new(move || {
+            wake_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (client, event_rx) = AgentClient::from_connected_stream(stream, Some(wake_cb)).unwrap();
         let (msg, _) = client.request(&AgentRequest::ResetAll).unwrap();
         assert!(matches!(
             msg,
@@ -1064,6 +1090,10 @@ mod tests {
             ev2,
             SessionEvent::NetworkEvent(rec) if rec.request_id == 99 && rec.delta_update
         ));
+        assert!(
+            wake_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "reader thread must invoke WakeCallback directly for PageChanged and NetworkEvent"
+        );
         drop(client);
         server.join().unwrap();
     }
@@ -1182,7 +1212,7 @@ mod tests {
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let (stream, handshake) = ping_stream(stream).unwrap();
-        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream, None).unwrap();
         let session = InspectorSession {
             mode: ConnectionMode::AgentAttached,
             probe_handshake: Some(handshake),

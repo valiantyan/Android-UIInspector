@@ -1,3 +1,4 @@
+use crate::WakeCallback;
 use crate::adb_client;
 use crate::discovery::{adb_binary, configure_no_window};
 use std::io::{BufRead, BufReader};
@@ -40,6 +41,7 @@ impl LogcatWatcher {
         reader_io: R,
         stop_flag: Arc<AtomicBool>,
         tx: mpsc::SyncSender<AdbLogEntry>,
+        wake: Option<WakeCallback>,
     ) {
         thread::spawn(move || {
             let reader = BufReader::with_capacity(16 * 1024, reader_io);
@@ -62,7 +64,11 @@ impl LogcatWatcher {
                     message: trimmed.to_string(),
                     stack_fqcn,
                 }) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if let Some(cb) = &wake {
+                            cb();
+                        }
+                    }
                     Err(mpsc::TrySendError::Full(_)) => {
                         // Drop overflow bursts rather than growing memory unboundedly
                     }
@@ -73,6 +79,15 @@ impl LogcatWatcher {
     }
 
     pub fn start(serial: &str) -> (Self, mpsc::Receiver<AdbLogEntry>) {
+        Self::start_with_wake(serial, None)
+    }
+
+    /// Starts streaming logcat entries and invokes `wake` directly on the reader thread after each
+    /// enqueued entry, eliminating a redundant forwarding OS thread on the caller side.
+    pub fn start_with_wake(
+        serial: &str,
+        wake: Option<WakeCallback>,
+    ) -> (Self, mpsc::Receiver<AdbLogEntry>) {
         let (tx, rx) = mpsc::sync_channel(LOGCAT_CHANNEL_CAP);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
@@ -84,7 +99,7 @@ impl LogcatWatcher {
         ) {
             let _ = stream.set_read_timeout(None);
             let shutdown_handle = stream.try_clone().ok();
-            Self::spawn_reader(stream, stop_flag, tx);
+            Self::spawn_reader(stream, stop_flag, tx, wake);
             return (
                 Self {
                     stop,
@@ -121,13 +136,19 @@ impl LogcatWatcher {
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.try_send(AdbLogEntry {
-                    level: LogLevel::Error,
-                    source: "ADB Logcat".into(),
-                    pid: None,
-                    message: format!("无法启动 logcat 监听: {e}"),
-                    stack_fqcn: None,
-                });
+                if tx
+                    .try_send(AdbLogEntry {
+                        level: LogLevel::Error,
+                        source: "ADB Logcat".into(),
+                        pid: None,
+                        message: format!("无法启动 logcat 监听: {e}"),
+                        stack_fqcn: None,
+                    })
+                    .is_ok()
+                    && let Some(cb) = &wake
+                {
+                    cb();
+                }
                 return (
                     Self {
                         stop,
@@ -140,7 +161,7 @@ impl LogcatWatcher {
         };
 
         if let Some(stdout) = child.stdout.take() {
-            Self::spawn_reader(stdout, stop_flag, tx);
+            Self::spawn_reader(stdout, stop_flag, tx, wake);
         }
 
         (
@@ -379,5 +400,37 @@ mod tests {
             extract_stack_fqcn("Caused by: java.lang.NullPointerException"),
             None
         );
+    }
+
+    #[test]
+    fn spawn_reader_invokes_wake_callback_directly_without_bridge_thread() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicUsize;
+
+        let sample = concat!(
+            "--------- beginning of main\n",
+            "12-30 10:00:01.000 I/AuiAgent( 42): attached\n",
+            "12-30 10:00:02.000 E/AndroidRuntime( 42): FATAL EXCEPTION: main\n",
+        );
+        let (tx, rx) = mpsc::sync_channel(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let cb: WakeCallback = Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        LogcatWatcher::spawn_reader(Cursor::new(sample.as_bytes()), stop, tx, Some(cb));
+
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Wait for the reader thread to reach EOF and drop `tx` so its final `cb()` has completed.
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(first.level, LogLevel::Info);
+        assert_eq!(second.level, LogLevel::Error);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 }

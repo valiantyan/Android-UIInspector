@@ -2596,12 +2596,19 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "image",
  "inspector-adb",
  "inspector-protocol",
  "inspector-source",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-video",
+ "raw-window-handle",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

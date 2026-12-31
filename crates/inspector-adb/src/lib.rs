@@ -7,6 +7,12 @@ mod fallback;
 mod logcat;
 mod session;
 
+use std::sync::Arc;
+
+/// Lightweight producer-side wakeup callback invoked immediately after enqueuing an event
+/// into an `mpsc` channel, eliminating extra forwarding OS threads in desktop event loops.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 pub use adb_client::host_version;
 pub use command_catalog::{
     AdbCategory, AdbCommandSpec, CommandOutputMode, DangerLevel, FEATURED_COMMAND_IDS, ParamKind,
@@ -22,6 +28,7 @@ pub use discovery::{
     AdbHealthReport, DeviceInfo, ProcessInfo, adb_binary, check_adb_health,
     connect_wireless_device, list_devices, list_processes, restart_adb_server, run_adb,
     set_custom_adb_path, validate_wireless_endpoint, watch_device_changes,
+    watch_device_changes_with_wake,
 };
 pub use logcat::{AdbLogEntry, LogLevel, LogcatWatcher, extract_stack_fqcn};
 pub use session::{

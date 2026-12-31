@@ -1,0 +1,32 @@
+[e2e-project] step=wp09-wake-callback mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-adb --lib discovery::tests::track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread -- --nocapture; cargo test --locked -p inspector-adb --lib logcat::tests::spawn_reader_invokes_wake_callback_directly_without_bridge_thread -- --nocapture; cargo test --locked -p inspector-app --lib state::events::tests -- --nocapture; ! grep -rn '"'"'bridge_with_wake'"'"' crates/; echo '"'"'WP09_AC03_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 1 test
+test discovery::tests::track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 1 test
+test logcat::tests::spawn_reader_invokes_wake_callback_directly_without_bridge_thread ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 3 tests
+test state::events::tests::make_wake_callback_delivers_directly_and_coalesces_on_bounded_channel ... ok
+test state::events::tests::push_adb_log_bounded_enforces_250_cap_and_filters_unread_errors_by_pid_and_panel ... ok
+test state::events::tests::drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 0.00s
+
+WP09_AC03_OK
+
+[e2e-project] exit_code=0

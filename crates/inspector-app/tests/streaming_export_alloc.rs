@@ -1,7 +1,7 @@
 //! Isolated integration test with a custom `CountingAlloc` global allocator measuring real peak
 //! extra heap allocation across 16x2MB full-load TXT / Excel (.xlsx) / JSON streaming exports.
 
-#[path = "../src/views/network_window/export_stream.rs"]
+#[path = "../src/state/network_export_stream.rs"]
 mod export_stream;
 
 use export_stream::{

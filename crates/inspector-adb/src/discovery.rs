@@ -1,3 +1,4 @@
+use crate::WakeCallback;
 use crate::adb_client;
 use std::collections::HashSet;
 use std::io::{self, Read};
@@ -598,6 +599,68 @@ fn list_jdwp_pids(serial: &str, max_timeout: Duration) -> HashSet<u32> {
 /// Watches `host:track-devices` directly over TCP in a background thread and emits `()` whenever
 /// the attached device list or authorization state changes.
 pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
+    watch_device_changes_with_wake(stop, None)
+}
+
+fn pump_track_devices_stream<R: Read>(
+    stream: &mut R,
+    stop: &AtomicBool,
+    tx: &mpsc::Sender<()>,
+    wake: Option<&WakeCallback>,
+) {
+    let mut last_payload = String::new();
+    let mut len_buf = [0u8; 4];
+    let mut first = true;
+    while !stop.load(Ordering::Acquire) {
+        match stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        let Ok(len_str) = std::str::from_utf8(&len_buf) else {
+            break;
+        };
+        let Ok(len) = usize::from_str_radix(len_str, 16) else {
+            break;
+        };
+        if len > 256 * 1024 {
+            break;
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 && stream.read_exact(&mut payload).is_err() {
+            break;
+        }
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        if first {
+            first = false;
+            last_payload = text;
+            continue;
+        }
+        if text != last_payload {
+            last_payload = text;
+            if tx.send(()).is_err() {
+                break;
+            }
+            if let Some(cb) = wake {
+                cb();
+            }
+        }
+    }
+}
+
+/// Like [`watch_device_changes`], invoking `wake` directly on the watcher thread whenever a
+/// device change is enqueued so callers need no extra forwarding OS thread.
+pub fn watch_device_changes_with_wake(
+    stop: Arc<AtomicBool>,
+    wake: Option<WakeCallback>,
+) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
@@ -605,48 +668,7 @@ pub fn watch_device_changes(stop: Arc<AtomicBool>) -> mpsc::Receiver<()> {
                 thread::sleep(Duration::from_secs(3));
                 continue;
             };
-            let mut last_payload = String::new();
-            let mut len_buf = [0u8; 4];
-            let mut first = true;
-            while !stop.load(Ordering::Acquire) {
-                match stream.read_exact(&mut len_buf) {
-                    Ok(()) => {}
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                }
-                let Ok(len_str) = std::str::from_utf8(&len_buf) else {
-                    break;
-                };
-                let Ok(len) = usize::from_str_radix(len_str, 16) else {
-                    break;
-                };
-                if len > 256 * 1024 {
-                    break;
-                }
-                let mut payload = vec![0u8; len];
-                if len > 0 && stream.read_exact(&mut payload).is_err() {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&payload).into_owned();
-                if first {
-                    first = false;
-                    last_payload = text;
-                    continue;
-                }
-                if text != last_payload {
-                    last_payload = text;
-                    if tx.send(()).is_err() {
-                        break;
-                    }
-                }
-            }
+            pump_track_devices_stream(&mut stream, &stop, &tx, wake.as_ref());
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -838,5 +860,37 @@ mod tests {
         assert!(validate_wireless_endpoint("192.168.1.25:abc").is_err());
         assert!(validate_wireless_endpoint(":5555").is_err());
         assert!(validate_wireless_endpoint("192.168.1.25:5555;id").is_err());
+    }
+
+    #[test]
+    fn track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicUsize;
+
+        let p1 = b"emulator-5554\tdevice\n";
+        let p2 = b"emulator-5554\tdevice\ndev2\tdevice\n";
+        let mut wire = Vec::new();
+        // Initial frame (baseline -> no event)
+        wire.extend_from_slice(format!("{:04x}", p1.len()).as_bytes());
+        wire.extend_from_slice(p1);
+        // Duplicate frame -> no event
+        wire.extend_from_slice(format!("{:04x}", p1.len()).as_bytes());
+        wire.extend_from_slice(p1);
+        // Changed frame -> 1 event + 1 wake
+        wire.extend_from_slice(format!("{:04x}", p2.len()).as_bytes());
+        wire.extend_from_slice(p2);
+
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let cb: WakeCallback = Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        pump_track_devices_stream(&mut Cursor::new(wire), &stop, &tx, Some(&cb));
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }
