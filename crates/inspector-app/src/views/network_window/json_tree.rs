@@ -1,18 +1,15 @@
+use super::json_tape::JsonNodeKind;
 use gpui::{Pixels, Point, point, px};
 use inspector_protocol::NetworkRecord;
-use serde_json::Value as JsonValue;
-use std::collections::HashSet;
 
 /// Caps rendered JSON tree rows so expanding a multi-megabyte payload stays responsive on the UI thread.
 pub(super) const MAX_JSON_TREE_ROWS: usize = 20_000;
-/// Caps paths collected by "全部展开" so pathological payloads cannot freeze the window.
+/// Caps containers collected by "全部展开" so pathological payloads cannot freeze the window.
 pub(super) const MAX_EXPAND_ALL_PATHS: usize = 2_000;
 /// Caps non-JSON / truncated plain-text response lines rendered in the virtualized viewer.
 pub(super) const MAX_PLAIN_DISPLAY_LINES: usize = 20_000;
 /// Soft-wrap threshold for single plain-text lines (e.g. minified 2MB truncated JSON).
 pub(super) const PLAIN_LINE_WRAP_CHARS: usize = 240;
-/// Display cap for a single JSON string literal row so huge base64 values never stall text shaping.
-pub(super) const MAX_JSON_STRING_DISPLAY_CHARS: usize = 4_096;
 pub(super) const JSON_ROW_HEIGHT: f32 = 22.0;
 pub(super) const RESP_SCROLL_MAX_H: f32 = 380.0;
 pub(super) const RESP_BOX_VPAD: f32 = 16.0;
@@ -58,42 +55,6 @@ impl MethodFilter {
             Self::Delete => method.eq_ignore_ascii_case("DELETE"),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum JsonPrimitive {
-    Null,
-    Bool(bool),
-    Number(String),
-    StringLiteral(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum JsonRowKind {
-    CollapsedContainer {
-        open_delim: &'static str,
-        close_delim: &'static str,
-        summary: String,
-    },
-    OpenContainer {
-        open_delim: &'static str,
-    },
-    CloseContainer {
-        close_delim: &'static str,
-    },
-    EmptyContainer {
-        delims: &'static str,
-    },
-    Primitive(JsonPrimitive),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct JsonTreeRow {
-    pub(super) path: String,
-    pub(super) depth: usize,
-    pub(super) key: Option<String>,
-    pub(super) kind: JsonRowKind,
-    pub(super) trailing_comma: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,264 +141,6 @@ pub(super) fn compute_response_viewport_height(total_rows: usize) -> f32 {
         .clamp(JSON_ROW_HEIGHT + RESP_BOX_VPAD, RESP_SCROLL_MAX_H)
 }
 
-pub(super) fn find_widest_json_row(rows: &[JsonTreeRow]) -> usize {
-    let mut best_idx = 0usize;
-    let mut best_score = 0usize;
-    for (idx, row) in rows.iter().enumerate() {
-        let key_len = row.key.as_ref().map_or(0, |k| k.len() + 4);
-        let val_len = match &row.kind {
-            JsonRowKind::CollapsedContainer { summary, .. } => summary.len() + 6,
-            JsonRowKind::OpenContainer { .. }
-            | JsonRowKind::CloseContainer { .. }
-            | JsonRowKind::EmptyContainer { .. } => 3,
-            JsonRowKind::Primitive(JsonPrimitive::Null) => 4,
-            JsonRowKind::Primitive(JsonPrimitive::Bool(_)) => 5,
-            JsonRowKind::Primitive(JsonPrimitive::Number(n)) => n.len(),
-            JsonRowKind::Primitive(JsonPrimitive::StringLiteral(s)) => {
-                s.len().min(MAX_JSON_STRING_DISPLAY_CHARS)
-            }
-        };
-        let score = row.depth * 2 + key_len + val_len + 4;
-        if score > best_score {
-            best_score = score;
-            best_idx = idx;
-        }
-    }
-    best_idx
-}
-
-pub(super) fn parse_response_json(raw: &str) -> Option<JsonValue> {
-    let trimmed = raw.trim();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return None;
-    }
-    serde_json::from_str::<JsonValue>(trimmed).ok()
-}
-
-pub(super) fn collect_expandable_json_paths(
-    value: &JsonValue,
-    max_paths: usize,
-) -> HashSet<String> {
-    fn walk(val: &JsonValue, path: &str, out: &mut HashSet<String>, max_paths: usize) {
-        if out.len() >= max_paths {
-            return;
-        }
-        match val {
-            JsonValue::Object(map) if !map.is_empty() => {
-                out.insert(path.to_string());
-                for (k, v) in map {
-                    if out.len() >= max_paths {
-                        break;
-                    }
-                    walk(v, &format!("{path}.{k}"), out, max_paths);
-                }
-            }
-            JsonValue::Array(arr) if !arr.is_empty() => {
-                out.insert(path.to_string());
-                for (idx, v) in arr.iter().enumerate() {
-                    if out.len() >= max_paths {
-                        break;
-                    }
-                    walk(v, &format!("{path}[{idx}]"), out, max_paths);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = HashSet::new();
-    walk(value, "$", &mut out, max_paths);
-    out
-}
-
-pub(super) fn flatten_json_tree(
-    value: &JsonValue,
-    expanded: &HashSet<String>,
-    max_rows: usize,
-) -> (Vec<JsonTreeRow>, bool) {
-    struct Ctx<'a> {
-        expanded: &'a HashSet<String>,
-        max_rows: usize,
-        rows: Vec<JsonTreeRow>,
-        truncated: bool,
-    }
-
-    struct ContainerSpec {
-        open: &'static str,
-        close: &'static str,
-        empty: &'static str,
-        summary: String,
-        len: usize,
-    }
-
-    fn push_container<'a>(
-        ctx: &mut Ctx<'_>,
-        key: Option<String>,
-        path: String,
-        depth: usize,
-        trailing_comma: bool,
-        spec: ContainerSpec,
-        items: impl Iterator<Item = (Option<String>, String, &'a JsonValue)>,
-    ) {
-        if spec.len == 0 {
-            ctx.rows.push(JsonTreeRow {
-                path,
-                depth,
-                key,
-                kind: JsonRowKind::EmptyContainer { delims: spec.empty },
-                trailing_comma,
-            });
-            return;
-        }
-        if !ctx.expanded.contains(&path) {
-            ctx.rows.push(JsonTreeRow {
-                path,
-                depth,
-                key,
-                kind: JsonRowKind::CollapsedContainer {
-                    open_delim: spec.open,
-                    close_delim: spec.close,
-                    summary: spec.summary,
-                },
-                trailing_comma,
-            });
-            return;
-        }
-        ctx.rows.push(JsonTreeRow {
-            path: path.clone(),
-            depth,
-            key,
-            kind: JsonRowKind::OpenContainer {
-                open_delim: spec.open,
-            },
-            trailing_comma: false,
-        });
-        for (idx, (child_key, child_path, child_val)) in items.enumerate() {
-            if ctx.rows.len() >= ctx.max_rows {
-                ctx.truncated = true;
-                return;
-            }
-            walk(
-                ctx,
-                child_key,
-                child_val,
-                child_path,
-                depth + 1,
-                idx + 1 < spec.len,
-            );
-        }
-        if ctx.rows.len() < ctx.max_rows {
-            ctx.rows.push(JsonTreeRow {
-                path: format!("{path}#close"),
-                depth,
-                key: None,
-                kind: JsonRowKind::CloseContainer {
-                    close_delim: spec.close,
-                },
-                trailing_comma,
-            });
-        } else {
-            ctx.truncated = true;
-        }
-    }
-
-    fn walk(
-        ctx: &mut Ctx<'_>,
-        key: Option<String>,
-        val: &JsonValue,
-        path: String,
-        depth: usize,
-        trailing_comma: bool,
-    ) {
-        if ctx.rows.len() >= ctx.max_rows {
-            ctx.truncated = true;
-            return;
-        }
-        match val {
-            JsonValue::Null => ctx.rows.push(JsonTreeRow {
-                path,
-                depth,
-                key,
-                kind: JsonRowKind::Primitive(JsonPrimitive::Null),
-                trailing_comma,
-            }),
-            JsonValue::Bool(b) => ctx.rows.push(JsonTreeRow {
-                path,
-                depth,
-                key,
-                kind: JsonRowKind::Primitive(JsonPrimitive::Bool(*b)),
-                trailing_comma,
-            }),
-            JsonValue::Number(n) => ctx.rows.push(JsonTreeRow {
-                path,
-                depth,
-                key,
-                kind: JsonRowKind::Primitive(JsonPrimitive::Number(n.to_string())),
-                trailing_comma,
-            }),
-            JsonValue::String(s) => {
-                let literal = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
-                ctx.rows.push(JsonTreeRow {
-                    path,
-                    depth,
-                    key,
-                    kind: JsonRowKind::Primitive(JsonPrimitive::StringLiteral(literal)),
-                    trailing_comma,
-                });
-            }
-            JsonValue::Object(map) => {
-                let len = map.len();
-                let prefix = path.clone();
-                push_container(
-                    ctx,
-                    key,
-                    path,
-                    depth,
-                    trailing_comma,
-                    ContainerSpec {
-                        open: "{",
-                        close: "}",
-                        empty: "{}",
-                        summary: format!("{len} keys"),
-                        len,
-                    },
-                    map.iter()
-                        .map(|(k, v)| (Some(k.clone()), format!("{prefix}.{k}"), v)),
-                );
-            }
-            JsonValue::Array(arr) => {
-                let len = arr.len();
-                let prefix = path.clone();
-                push_container(
-                    ctx,
-                    key,
-                    path,
-                    depth,
-                    trailing_comma,
-                    ContainerSpec {
-                        open: "[",
-                        close: "]",
-                        empty: "[]",
-                        summary: format!("{len} items"),
-                        len,
-                    },
-                    arr.iter()
-                        .enumerate()
-                        .map(|(idx, v)| (None, format!("{prefix}[{idx}]"), v)),
-                );
-            }
-        }
-    }
-
-    let mut ctx = Ctx {
-        expanded,
-        max_rows,
-        rows: Vec::new(),
-        truncated: false,
-    };
-    walk(&mut ctx, None, value, "$".to_string(), 0, false);
-    (ctx.rows, ctx.truncated)
-}
-
 pub(super) fn format_timestamp_hms(ms: i64, tz_offset_ms: i32) -> String {
     if ms <= 0 {
         return "--:--:--".to_string();
@@ -449,81 +152,6 @@ pub(super) fn format_timestamp_hms(ms: i64, tz_offset_ms: i32) -> String {
     let m = (total_secs % 3600) / 60;
     let s = total_secs % 60;
     format!("{h:02}:{m:02}:{s:02}.{millis:03}")
-}
-
-/// Splits non-JSON or truncated plain-text responses into fixed-height single lines for `uniform_list`,
-/// soft-wrapping ultra-long single lines (e.g. minified 2MB payloads) so text shaping stays instant.
-pub(super) fn split_plain_display_lines(
-    text: &str,
-    max_lines: usize,
-    wrap_chars: usize,
-) -> (Vec<String>, bool, usize) {
-    let wrap_limit = wrap_chars.max(32);
-    let mut out = Vec::new();
-    let mut truncated = false;
-    let mut widest_idx = 0usize;
-    let mut widest_len = 0usize;
-
-    'outer: for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            if out.len() >= max_lines {
-                truncated = true;
-                break;
-            }
-            out.push(String::new());
-            continue;
-        }
-        let mut start = 0usize;
-        let mut char_count = 0usize;
-        for (byte_idx, _) in line.char_indices() {
-            if char_count == wrap_limit {
-                if out.len() >= max_lines {
-                    truncated = true;
-                    break 'outer;
-                }
-                let slice = &line[start..byte_idx];
-                if slice.len() > widest_len {
-                    widest_len = slice.len();
-                    widest_idx = out.len();
-                }
-                out.push(slice.to_string());
-                start = byte_idx;
-                char_count = 0;
-            }
-            char_count += 1;
-        }
-        if start < line.len() {
-            if out.len() >= max_lines {
-                truncated = true;
-                break;
-            }
-            let slice = &line[start..];
-            if slice.len() > widest_len {
-                widest_len = slice.len();
-                widest_idx = out.len();
-            }
-            out.push(slice.to_string());
-        }
-    }
-
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    (out, truncated, widest_idx)
-}
-
-pub(super) fn format_json_string_display(literal: &str) -> String {
-    let mut iter = literal.char_indices();
-    if let Some((cut_byte, _)) = iter.nth(MAX_JSON_STRING_DISPLAY_CHARS) {
-        let total_chars = MAX_JSON_STRING_DISPLAY_CHARS + 1 + iter.count();
-        format!(
-            "{}… (共 {total_chars} 字符，点击「复制结果」获取完整内容)",
-            &literal[..cut_byte]
-        )
-    } else {
-        literal.to_string()
-    }
 }
 
 /// Case-insensitive fuzzy search strictly against the request URL (supports space-separated tokens).
@@ -546,10 +174,67 @@ pub(super) fn matches_network_url_tokens(rec: &NetworkRecord, tokens_lower: &[St
         .all(|tok| inspector_protocol::contains_ignore_ascii_case(&rec.url, tok))
 }
 
+/// Formats a pre-quoted JSON object key literal (`"data"`) and colon separator with zero leading
+/// space before `:` and zero re-serialization allocation.
+pub(super) fn format_json_key_literal_parts(key_literal: &str) -> (&str, &'static str) {
+    (key_literal, ": ")
+}
+
+/// Formats accessible label for a collapsible/open JSON container row (`JSON 节点 "data": { ... }`).
+pub(super) fn format_json_container_aria(
+    key_literal: Option<&str>,
+    open_delim: &str,
+    summary_and_close: Option<(&str, &str)>,
+) -> String {
+    let prefix = match key_literal {
+        Some(lit) => {
+            let (k, sep) = format_json_key_literal_parts(lit);
+            format!("{k}{sep}")
+        }
+        None => String::new(),
+    };
+    match summary_and_close {
+        Some((summary, close_delim)) => {
+            format!("JSON 节点 {prefix}{open_delim} {summary} {close_delim}")
+        }
+        None => format!("JSON 节点 {prefix}{open_delim}"),
+    }
+}
+
+pub(super) fn container_delims(kind: JsonNodeKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        JsonNodeKind::Array => ("[", "]", "[]"),
+        _ => ("{", "}", "{}"),
+    }
+}
+
+pub(super) fn container_summary(kind: JsonNodeKind, child_count: u32) -> String {
+    match kind {
+        JsonNodeKind::Array => format!("{child_count} items"),
+        _ => format!("{child_count} keys"),
+    }
+}
+
+pub(super) fn truncate_aria_copy_preview(val: &str) -> String {
+    const MAX_ARIA_CHARS: usize = 256;
+    if val.len() <= MAX_ARIA_CHARS {
+        return val.to_string();
+    }
+    match val.char_indices().nth(MAX_ARIA_CHARS) {
+        Some((cut, _)) => format!("{}…", &val[..cut]),
+        None => val.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::network_window::json_tape::{
+        JsonNodeKind, JsonTape, VisibleRowKind, split_plain_line_ranges,
+    };
     use inspector_protocol::{HttpHeader, NetworkState};
+    use std::collections::HashSet;
+    use std::sync::Arc;
 
     fn sample_rec_with_id(id: u64, url: &str) -> NetworkRecord {
         NetworkRecord {
@@ -603,60 +288,65 @@ mod tests {
     }
 
     #[test]
-    fn json_tree_starts_all_collapsed_and_expands_node_by_node() {
-        let raw =
-            r#"{"code":"0000","data":{"items":[{"id":"HASHTAG_102","flag":false}],"total":1}}"#;
-        let val = parse_response_json(raw).expect("valid json");
+    fn json_tape_starts_all_collapsed_and_expands_node_by_node() {
+        let raw: Arc<str> = Arc::from(
+            r#"{"code":"0000","data":{"items":[{"id":"HASHTAG_102","flag":false}],"total":1}}"#,
+        );
+        let tape = JsonTape::parse(raw).expect("valid json");
 
         let mut expanded = HashSet::new();
-        let (rows, truncated) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
+        let (rows, truncated, _) = tape.build_visible_rows(&expanded, MAX_JSON_TREE_ROWS);
         assert!(!truncated);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].path, "$");
-        assert_eq!(
-            rows[0].kind,
-            JsonRowKind::CollapsedContainer {
-                open_delim: "{",
-                close_delim: "}",
-                summary: "2 keys".into(),
-            }
-        );
+        assert_eq!(rows[0].node_idx, 0);
+        assert_eq!(rows[0].kind, VisibleRowKind::CollapsedContainer);
+        assert_eq!(tape.nodes()[0].kind(), JsonNodeKind::Object);
+        assert_eq!(tape.nodes()[0].child_count(), 2);
 
-        expanded.insert("$".into());
-        let (rows, _) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
+        expanded.insert(0u32);
+        let (rows, _, _) = tape.build_visible_rows(&expanded, MAX_JSON_TREE_ROWS);
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[1].key.as_deref(), Some("code"));
-        assert_eq!(rows[2].path, "$.data");
-        assert!(matches!(
-            rows[2].kind,
-            JsonRowKind::CollapsedContainer { .. }
-        ));
+        assert_eq!(
+            tape.nodes()[rows[1].node_idx as usize].key_literal(tape.raw_str()),
+            Some("\"code\"")
+        );
+        let data_idx = rows[2].node_idx;
+        assert_eq!(
+            tape.nodes()[data_idx as usize].key_literal(tape.raw_str()),
+            Some("\"data\"")
+        );
+        assert_eq!(rows[2].kind, VisibleRowKind::CollapsedContainer);
 
-        expanded.insert("$.data".into());
-        let (rows, _) = flatten_json_tree(&val, &expanded, MAX_JSON_TREE_ROWS);
-        assert!(rows.iter().any(|r| r.path == "$.data.items"
-            && matches!(
-                &r.kind,
-                JsonRowKind::CollapsedContainer { summary, .. } if summary == "1 items"
-            )));
-        assert!(!rows.iter().any(|r| r.path == "$.data.items[0]"));
+        expanded.insert(data_idx);
+        let (rows, _, _) = tape.build_visible_rows(&expanded, MAX_JSON_TREE_ROWS);
+        assert!(rows.iter().any(|r| {
+            let n = tape.nodes()[r.node_idx as usize];
+            n.key_literal(tape.raw_str()) == Some("\"items\"")
+                && r.kind == VisibleRowKind::CollapsedContainer
+                && n.kind() == JsonNodeKind::Array
+                && n.child_count() == 1
+        }));
+        assert!(!rows.iter().any(|r| {
+            tape.nodes()[r.node_idx as usize].key_literal(tape.raw_str()) == Some("\"id\"")
+        }));
 
-        let all_paths = collect_expandable_json_paths(&val, MAX_EXPAND_ALL_PATHS);
-        assert!(all_paths.contains("$"));
-        assert!(all_paths.contains("$.data"));
-        assert!(all_paths.contains("$.data.items"));
-        assert!(all_paths.contains("$.data.items[0]"));
-        let (rows, _) = flatten_json_tree(&val, &all_paths, MAX_JSON_TREE_ROWS);
-        assert!(rows.iter().any(|r| r.path == "$.data.items[0].id"));
-        assert!(rows.iter().any(|r| r.path == "$.data.items[0].flag"));
+        let all_nodes = tape.collect_expandable_nodes(MAX_EXPAND_ALL_PATHS);
+        assert_eq!(all_nodes.len(), 4);
+        let (rows, _, _) = tape.build_visible_rows(&all_nodes, MAX_JSON_TREE_ROWS);
+        assert!(rows.iter().any(|r| {
+            tape.nodes()[r.node_idx as usize].key_literal(tape.raw_str()) == Some("\"id\"")
+        }));
+        assert!(rows.iter().any(|r| {
+            tape.nodes()[r.node_idx as usize].key_literal(tape.raw_str()) == Some("\"flag\"")
+        }));
     }
 
     #[test]
-    fn json_tree_respects_row_cap_and_rejects_non_json() {
-        assert!(parse_response_json("<html>not json</html>").is_none());
-        let val = parse_response_json(r#"{"a":1,"b":2,"c":3,"d":4}"#).unwrap();
-        let expanded = collect_expandable_json_paths(&val, 10);
-        let (rows, truncated) = flatten_json_tree(&val, &expanded, 3);
+    fn json_tape_respects_row_cap_and_rejects_non_json() {
+        assert!(JsonTape::parse(Arc::from("<html>not json</html>")).is_none());
+        let tape = JsonTape::parse(Arc::from(r#"{"a":1,"b":2,"c":3,"d":4}"#)).unwrap();
+        let expanded = tape.collect_expandable_nodes(10);
+        let (rows, truncated, _) = tape.build_visible_rows(&expanded, 3);
         assert!(truncated);
         assert_eq!(rows.len(), 3);
     }
@@ -734,19 +424,24 @@ mod tests {
     }
 
     #[test]
-    fn plain_display_lines_soft_wrap_long_single_lines_and_respect_cap() {
+    fn plain_line_ranges_soft_wrap_long_single_lines_and_respect_cap() {
         let long_line = "a".repeat(100);
-        let (lines, truncated, widest) = split_plain_display_lines(&long_line, 10, 40);
+        let (ranges, truncated, widest) = split_plain_line_ranges(&long_line, 10, 40);
         assert!(!truncated);
-        assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].len(), 40);
-        assert_eq!(lines[1].len(), 40);
-        assert_eq!(lines[2].len(), 20);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[0], (0, 40));
+        assert_eq!(ranges[1], (40, 80));
+        assert_eq!(ranges[2], (80, 100));
         assert_eq!(widest, 0);
 
-        let (capped, was_truncated, _) = split_plain_display_lines("1\n2\n3\n4\n5", 3, 80);
+        let sample = "1\n2\n3\n4\n5";
+        let (capped, was_truncated, _) = split_plain_line_ranges(sample, 3, 80);
         assert!(was_truncated);
-        assert_eq!(capped, vec!["1", "2", "3"]);
+        let slices: Vec<&str> = capped
+            .iter()
+            .map(|&(s, e)| &sample[s as usize..e as usize])
+            .collect();
+        assert_eq!(slices, vec!["1", "2", "3"]);
     }
 
     #[test]

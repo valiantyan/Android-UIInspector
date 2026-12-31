@@ -175,6 +175,27 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     expect(respBox).not.toBeNull();
     expect(respBox!.height).toBeGreaterThan(20);
     expect(respBox!.height).toBeLessThanOrEqual(400);
+
+    // Verify zero-copy JsonTape leaf click-to-copy and background "复制结果" pretty formatting
+    const firstJsonLeaf = screen.getByRole('button', /^复制字段值 /).first();
+    await expect(firstJsonLeaf).toBeVisible({ timeout: 10_000 });
+    await firstJsonLeaf.tap();
+    await expect(screen.getByTestId('net-status-toast')).toContainText('已复制 JSON 值', {
+      timeout: 10_000,
+    });
+    expect(readClipboard().length).toBeGreaterThan(0);
+
+    const copyRespBtn = screen.getByRole('button', '复制结果').first();
+    await expect(copyRespBtn).toBeVisible({ timeout: 10_000 });
+    await copyRespBtn.tap();
+    await expect(screen.getByTestId('net-status-toast')).toContainText('已复制响应结果', {
+      timeout: 10_000,
+    });
+    const copiedResp = readClipboard();
+    expect(copiedResp).toContain('\n');
+    const parsedCopied = JSON.parse(copiedResp) as Record<string, unknown>;
+    expect(Object.keys(parsedCopied).length).toBeGreaterThan(0);
+
     await expect(screen.getByRole('button', '全部收起').first()).toBeVisible();
     await screen.getByRole('button', '全部收起').first().tap();
     await expect(rootJsonNode).toContainText(/keys|items/, { timeout: 10_000 });

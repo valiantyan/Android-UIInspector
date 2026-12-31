@@ -1,8 +1,11 @@
 use super::NetworkWindowView;
+use super::json_tape::{
+    JsonNodeKind, JsonTape, VisibleRowKind, VisibleTapeRow, format_json_string_display,
+};
 use super::json_tree::{
-    JSON_ROW_HEIGHT, JsonPrimitive, JsonRowKind, JsonTreeRow, MAX_JSON_TREE_ROWS,
-    MAX_PLAIN_DISPLAY_LINES, compute_nested_scroll_decision, compute_response_viewport_height,
-    format_json_string_display,
+    JSON_ROW_HEIGHT, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES, compute_nested_scroll_decision,
+    compute_response_viewport_height, container_delims, container_summary,
+    format_json_container_aria, format_json_key_literal_parts, truncate_aria_copy_preview,
 };
 use super::store::{CachedCurlPreview, CachedResponseBody, CurlPreviewRow};
 use crate::views::theme::{GlassPalette, GlassRadius, GlassType, MONO_FONT};
@@ -245,35 +248,8 @@ pub(super) fn render_curl_syntax_block(
     }
 }
 
-/// Formats a JSON object key literal and colon separator with zero leading space before `:`.
-pub(super) fn format_json_key_parts(key: &str) -> (String, &'static str) {
-    let key_lit = serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
-    (key_lit, ": ")
-}
-
-/// Formats accessible label for a collapsible/open JSON container row (`JSON 节点 "data": { ... }`).
-pub(super) fn format_json_container_aria(
-    key: Option<&str>,
-    open_delim: &str,
-    summary_and_close: Option<(&str, &str)>,
-) -> String {
-    let prefix = match key {
-        Some(k) => {
-            let (lit, sep) = format_json_key_parts(k);
-            format!("{lit}{sep}")
-        }
-        None => String::new(),
-    };
-    match summary_and_close {
-        Some((summary, close_delim)) => {
-            format!("JSON 节点 {prefix}{open_delim} {summary} {close_delim}")
-        }
-        None => format!("JSON 节点 {prefix}{open_delim}"),
-    }
-}
-
-fn render_json_key_prefix(p: GlassPalette, key: &str) -> gpui::Div {
-    let (key_lit, sep) = format_json_key_parts(key);
+fn render_json_key_prefix(p: GlassPalette, key_literal: &str) -> gpui::Div {
+    let (key_lit, sep) = format_json_key_literal_parts(key_literal);
     div()
         .flex_shrink_0()
         .flex()
@@ -282,7 +258,7 @@ fn render_json_key_prefix(p: GlassPalette, key: &str) -> gpui::Div {
             div()
                 .flex_shrink_0()
                 .text_color(p.purple_text)
-                .child(key_lit),
+                .child(key_lit.to_string()),
         )
         .child(
             div()
@@ -292,45 +268,33 @@ fn render_json_key_prefix(p: GlassPalette, key: &str) -> gpui::Div {
         )
 }
 
-pub(super) fn json_primitive_copy_value(prim: &JsonPrimitive) -> String {
-    match prim {
-        JsonPrimitive::Null => "null".to_string(),
-        JsonPrimitive::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        JsonPrimitive::Number(n) => n.clone(),
-        JsonPrimitive::StringLiteral(s) => {
-            serde_json::from_str::<String>(s).unwrap_or_else(|_| s.clone())
-        }
-    }
-}
-
 fn render_json_tree_row(
     p: GlassPalette,
     req_id: u64,
     row_idx: usize,
-    row: &JsonTreeRow,
+    row: VisibleTapeRow,
+    tape: &Arc<JsonTape>,
     view: Entity<NetworkWindowView>,
 ) -> AnyElement {
+    let raw = tape.raw_str();
+    let node_idx = row.node_idx;
+    let node = tape.nodes()[node_idx as usize];
     let indent_px = px((row.depth as f32) * 16.0);
-    let comma_el = row.trailing_comma.then(|| {
+    let comma_el = row.trailing_comma().then(|| {
         div()
             .flex_shrink_0()
             .text_color(p.text_secondary)
             .child(",")
     });
-    let key_prefix = row.key.as_deref().map(|k| render_json_key_prefix(p, k));
+    let key_lit = node.key_literal(raw);
+    let key_prefix = key_lit.map(|k| render_json_key_prefix(p, k));
 
-    match &row.kind {
-        JsonRowKind::CollapsedContainer {
-            open_delim,
-            close_delim,
-            summary,
-        } => {
-            let toggle_path = row.path.clone();
-            let aria_name = format_json_container_aria(
-                row.key.as_deref(),
-                open_delim,
-                Some((summary.as_str(), close_delim)),
-            );
+    match row.kind {
+        VisibleRowKind::CollapsedContainer => {
+            let (open_delim, close_delim, _) = container_delims(node.kind());
+            let summary = container_summary(node.kind(), node.child_count());
+            let aria_name =
+                format_json_container_aria(key_lit, open_delim, Some((&summary, close_delim)));
             let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
@@ -347,8 +311,7 @@ fn render_json_tree_row(
                 .hover(move |s| s.bg(p.row_hover_bg))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let path = toggle_path.clone();
-                    view.update(cx, |this, cx| this.toggle_json_node(req_id, path, cx));
+                    view.update(cx, |this, cx| this.toggle_json_node(req_id, node_idx, cx));
                 })
                 .flex()
                 .items_center()
@@ -366,7 +329,7 @@ fn render_json_tree_row(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(*open_delim),
+                        .child(open_delim),
                 )
                 .child(
                     div()
@@ -378,20 +341,20 @@ fn render_json_tree_row(
                         .border_1()
                         .border_color(p.border_hairline)
                         .text_color(p.text_secondary)
-                        .child(summary.clone()),
+                        .child(summary),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(*close_delim),
+                        .child(close_delim),
                 )
                 .children(comma_el)
                 .into_any_element()
         }
-        JsonRowKind::OpenContainer { open_delim } => {
-            let toggle_path = row.path.clone();
-            let aria_name = format_json_container_aria(row.key.as_deref(), open_delim, None);
+        VisibleRowKind::OpenContainer => {
+            let (open_delim, _, _) = container_delims(node.kind());
+            let aria_name = format_json_container_aria(key_lit, open_delim, None);
             let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
@@ -408,8 +371,7 @@ fn render_json_tree_row(
                 .hover(move |s| s.bg(p.row_hover_bg))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let path = toggle_path.clone();
-                    view.update(cx, |this, cx| this.toggle_json_node(req_id, path, cx));
+                    view.update(cx, |this, cx| this.toggle_json_node(req_id, node_idx, cx));
                 })
                 .flex()
                 .items_center()
@@ -427,71 +389,93 @@ fn render_json_tree_row(
                     div()
                         .flex_shrink_0()
                         .text_color(p.text_secondary)
-                        .child(*open_delim),
+                        .child(open_delim),
                 )
                 .into_any_element()
         }
-        JsonRowKind::CloseContainer { close_delim } => div()
-            .h(px(JSON_ROW_HEIGHT))
-            .min_w_full()
-            .pl(indent_px + px(16.0))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(p.text_secondary)
-                    .child(*close_delim),
-            )
-            .children(comma_el)
-            .into_any_element(),
-        JsonRowKind::EmptyContainer { delims } => div()
-            .h(px(JSON_ROW_HEIGHT))
-            .min_w_full()
-            .pl(indent_px + px(16.0))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .children(key_prefix)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(p.text_secondary)
-                    .child(*delims),
-            )
-            .children(comma_el)
-            .into_any_element(),
-        JsonRowKind::Primitive(prim) => {
-            let copy_val = json_primitive_copy_value(prim);
+        VisibleRowKind::CloseContainer => {
+            let (_, close_delim, _) = container_delims(node.kind());
+            div()
+                .h(px(JSON_ROW_HEIGHT))
+                .min_w_full()
+                .pl(indent_px + px(16.0))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(close_delim),
+                )
+                .children(comma_el)
+                .into_any_element()
+        }
+        VisibleRowKind::EmptyContainer => {
+            let (_, _, delims) = container_delims(node.kind());
+            div()
+                .h(px(JSON_ROW_HEIGHT))
+                .min_w_full()
+                .pl(indent_px + px(16.0))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .children(key_prefix)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(delims),
+                )
+                .children(comma_el)
+                .into_any_element()
+        }
+        VisibleRowKind::Primitive => {
+            let raw_val = node.value_raw(raw);
+            let aria_copy = if node.kind() == JsonNodeKind::String && raw_val.len() > 512 {
+                truncate_aria_copy_preview(raw_val)
+            } else {
+                truncate_aria_copy_preview(&tape.primitive_copy_value(node_idx))
+            };
+            let tape_for_copy = tape.clone();
             let leaf_id = SharedString::from(format!("net-json-leaf-{req_id}-{row_idx}"));
-            let val_el = match prim {
-                JsonPrimitive::Null => div()
+            let val_el = match node.kind() {
+                JsonNodeKind::Null => div()
                     .flex_shrink_0()
                     .text_color(p.text_tertiary)
                     .child("null")
                     .into_any_element(),
-                JsonPrimitive::Bool(b) => div()
+                JsonNodeKind::True => div()
                     .flex_shrink_0()
                     .text_color(p.amber_text)
-                    .child(if *b { "true" } else { "false" })
+                    .child("true")
                     .into_any_element(),
-                JsonPrimitive::Number(n) => div()
+                JsonNodeKind::False => div()
+                    .flex_shrink_0()
+                    .text_color(p.amber_text)
+                    .child("false")
+                    .into_any_element(),
+                JsonNodeKind::Number => div()
                     .flex_shrink_0()
                     .text_color(p.accent_text)
-                    .child(n.clone())
+                    .child(raw_val.to_string())
                     .into_any_element(),
-                JsonPrimitive::StringLiteral(s) => div()
+                JsonNodeKind::String => div()
                     .flex_shrink_0()
                     .text_color(p.green_text)
-                    .child(format_json_string_display(s))
+                    .child(format_json_string_display(raw_val).into_owned())
+                    .into_any_element(),
+                JsonNodeKind::Object | JsonNodeKind::Array => div()
+                    .flex_shrink_0()
+                    .text_color(p.text_secondary)
+                    .child(raw_val.to_string())
                     .into_any_element(),
             };
             div()
                 .id(leaf_id.clone())
                 .role(Role::Button)
                 .accessibility_id(leaf_id)
-                .aria_label(format!("复制字段值 {copy_val}"))
+                .aria_label(format!("复制字段值 {aria_copy}"))
                 .h(px(JSON_ROW_HEIGHT))
                 .min_w_full()
                 .pl(indent_px + px(16.0))
@@ -501,7 +485,7 @@ fn render_json_tree_row(
                 .hover(move |s| s.bg(p.row_hover_bg))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let v = copy_val.clone();
+                    let v = tape_for_copy.primitive_copy_value(node_idx);
                     view.update(cx, |this, cx| this.copy_text(v, " JSON 值", cx));
                 })
                 .flex()
@@ -680,12 +664,14 @@ pub(super) fn render_response_drawer(
     } else {
         match resp_body {
             CachedResponseBody::Json {
+                tape,
                 rows,
                 truncated,
                 widest_idx,
                 ..
             } => {
                 let total_rows = rows.len() + usize::from(*truncated);
+                let tape_for_list = tape.clone();
                 let rows_for_list = rows.clone();
                 let view_for_rows = view_entity;
                 render_virtual_response_scroller(
@@ -695,8 +681,15 @@ pub(super) fn render_response_drawer(
                     *widest_idx,
                     resp_handle,
                     move |idx| {
-                        if let Some(row) = rows_for_list.get(idx) {
-                            render_json_tree_row(p, req_id, idx, row, view_for_rows.clone())
+                        if let Some(&row) = rows_for_list.get(idx) {
+                            render_json_tree_row(
+                                p,
+                                req_id,
+                                idx,
+                                row,
+                                &tape_for_list,
+                                view_for_rows.clone(),
+                            )
                         } else {
                             render_truncation_row(
                                 p,
@@ -710,12 +703,14 @@ pub(super) fn render_response_drawer(
                 )
             }
             CachedResponseBody::Plain {
-                lines,
+                raw,
+                line_ranges,
                 truncated,
                 widest_idx,
             } => {
-                let total_rows = lines.len() + usize::from(*truncated);
-                let lines_for_list = lines.clone();
+                let total_rows = line_ranges.len() + usize::from(*truncated);
+                let raw_for_list = raw.clone();
+                let ranges_for_list = line_ranges.clone();
                 render_virtual_response_scroller(
                     p,
                     req_id,
@@ -723,14 +718,15 @@ pub(super) fn render_response_drawer(
                     *widest_idx,
                     resp_handle,
                     move |idx| {
-                        if let Some(line) = lines_for_list.get(idx) {
+                        if let Some(&(start, end)) = ranges_for_list.get(idx) {
+                            let slice = &raw_for_list[start as usize..end as usize];
                             div()
                                 .h(px(JSON_ROW_HEIGHT))
                                 .min_w_full()
                                 .flex()
                                 .items_center()
                                 .whitespace_nowrap()
-                                .child(line.clone())
+                                .child(slice.to_string())
                                 .into_any_element()
                         } else {
                             render_truncation_row(
@@ -883,11 +879,10 @@ pub(super) fn render_response_drawer(
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            if let Some(pretty) = rec_for_copy_resp.pretty_response_body() {
-                                view_copy_resp.update(cx, |this, cx| {
-                                    this.copy_text(pretty, "响应结果", cx);
-                                });
-                            }
+                            let rec_ref = rec_for_copy_resp.clone();
+                            view_copy_resp.update(cx, |this, cx| {
+                                this.copy_response_body(req_id, rec_ref, cx);
+                            });
                         })
                         .child("复制结果")
                 })),
@@ -952,15 +947,16 @@ mod tests {
 
     #[test]
     fn json_tree_key_and_container_formatting_has_no_leading_space_before_colon() {
-        let (lit, sep) = format_json_key_parts("data");
+        let (lit, sep) = format_json_key_literal_parts("\"data\"");
         assert_eq!(format!("{lit}{sep}"), "\"data\": ");
         assert!(!sep.starts_with(' '));
 
-        let open_aria = format_json_container_aria(Some("data"), "{", None);
+        let open_aria = format_json_container_aria(Some("\"data\""), "{", None);
         assert_eq!(open_aria, "JSON 节点 \"data\": {");
         assert!(!open_aria.contains("\" :"));
 
-        let collapsed_aria = format_json_container_aria(Some("items"), "[", Some(("3 items", "]")));
+        let collapsed_aria =
+            format_json_container_aria(Some("\"items\""), "[", Some(("3 items", "]")));
         assert_eq!(collapsed_aria, "JSON 节点 \"items\": [ 3 items ]");
         assert!(!collapsed_aria.contains("\" :"));
         assert_eq!(
@@ -970,19 +966,14 @@ mod tests {
     }
 
     #[test]
-    fn json_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
-        assert_eq!(
-            json_primitive_copy_value(&JsonPrimitive::StringLiteral(r#""hello \"world\"""#.into())),
-            "hello \"world\""
-        );
-        assert_eq!(
-            json_primitive_copy_value(&JsonPrimitive::Number("42.5".into())),
-            "42.5"
-        );
-        assert_eq!(
-            json_primitive_copy_value(&JsonPrimitive::Bool(true)),
-            "true"
-        );
-        assert_eq!(json_primitive_copy_value(&JsonPrimitive::Null), "null");
+    fn json_tape_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
+        let tape = JsonTape::parse(Arc::from(
+            r#"{"str":"hello \"world\"","num":42.50,"flag":true,"nil":null}"#,
+        ))
+        .expect("valid json");
+        assert_eq!(tape.primitive_copy_value(1), "hello \"world\"");
+        assert_eq!(tape.primitive_copy_value(2), "42.50");
+        assert_eq!(tape.primitive_copy_value(3), "true");
+        assert_eq!(tape.primitive_copy_value(4), "null");
     }
 }

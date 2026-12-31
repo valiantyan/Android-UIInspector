@@ -1,0 +1,24 @@
+[e2e-project] step=wp10-counting-alloc-release-bench mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked --release -p inspector-app --test json_tape_bench -- --nocapture; echo '"'"'WP10_AC03_OK'"'"''
+    Finished `release` profile [optimized] target(s) in 0.34s
+     Running tests/json_tape_bench.rs (target/release/build/inspector-app/49be6f59bd4a6cdd/out/json_tape_bench-49be6f59bd4a6cdd)
+
+running 1 test
+[WP-10 Sizes] size_of::<serde_json::Value>()=72B, size_of::<JsonTapeNode>()=24B, size_of::<VisibleTapeRow>()=8B
+[WP-10 Bench][2MiB API JSON (2097427 B, 90010 nodes, 5009 expanded rows)]
+  serde_json::Value : malloc=150034 | retained=12.70 MiB | peak=12.70 MiB | parse=5.606 ms
+  JsonTape (24B)    : malloc=1 | retained=2.08 MiB | peak=2.08 MiB | parse=0.732 ms (first=0.852 ms) | expand=0.0340 ms | collapse=0.0000 ms | mem_reduction=6.10x
+[WP-10 Bench][2MiB Numeric Array (2120001 B, 265001 nodes, 20000 capped rows)]
+  serde_json::Value : malloc=18 (+59012 rows) | dom=36.00 MiB | dom+20k_rows=40.13 MiB | parse=4.257 ms | expand_20k=1.605 ms
+  JsonTape (24B)    : malloc=1 (+1 rows) | tape=6.16 MiB | tape+20k_rows=6.31 MiB | parse=1.212 ms (first=1.433 ms) | expand_20k=0.0339 ms | pure_dom_ratio=5.84x (theory_max=6.00x @ 72B Value) | full_index_ratio=6.36x
+[WP-10 Bench][2MiB Plain Mode (8739 lines @ 240 wrap)]
+  Legacy Vec<String>      : malloc=8752 | retained=2432.0 KiB | elapsed=1.198 ms
+  Plain Vec<(u32, u32)>   : malloc=1 | retained=68.4 KiB | elapsed=0.499 ms | mem_reduction=35.6x
+test json_tape_2mb_api_and_numeric_array_meet_wp10_budgets ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+WP10_AC03_OK
+
+[e2e-project] exit_code=0

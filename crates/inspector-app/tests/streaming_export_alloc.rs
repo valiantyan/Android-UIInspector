@@ -144,7 +144,7 @@ fn build_16x2mb_records() -> Vec<Arc<NetworkRecord>> {
                 },
             ],
             request_headers_stage: RequestHeadersStage::Wire,
-            request_body: Some(req_body),
+            request_body: Some(req_body.into()),
             request_body_bytes: req_bytes,
             request_body_truncated: false,
             request_body_binary: false,
@@ -159,7 +159,7 @@ fn build_16x2mb_records() -> Vec<Arc<NetworkRecord>> {
                     "application/json".into()
                 },
             }],
-            response_body: resp_body,
+            response_body: resp_body.map(Arc::from),
             response_body_bytes: resp_bytes,
             response_body_truncated: false,
             response_body_binary: resp_binary,

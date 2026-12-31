@@ -1,13 +1,11 @@
+use super::json_tape::{JsonTape, VisibleTapeRow, split_plain_line_ranges};
 use super::json_tree::{
-    JsonTreeRow, ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
-    MethodFilter, PLAIN_LINE_WRAP_CHARS, collect_expandable_json_paths, compute_list_sync_action,
-    find_widest_json_row, flatten_json_tree, matches_network_url_tokens, parse_response_json,
-    split_plain_display_lines,
+    ListSyncAction, MAX_EXPAND_ALL_PATHS, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
+    MethodFilter, PLAIN_LINE_WRAP_CHARS, compute_list_sync_action, matches_network_url_tokens,
 };
 use crate::state::network_export::{NetworkExportFormat, RecordOutcome, classify_outcome};
 use crate::views::glass_chrome::{ToastState, ToastTone};
 use inspector_protocol::{CurlDisplayLine, NetworkRecord};
-use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -242,14 +240,15 @@ pub(super) fn build_curl_preview(rec: &NetworkRecord) -> CachedCurlPreview {
 #[derive(Clone)]
 pub(super) enum CachedResponseBody {
     Json {
-        parsed: Arc<JsonValue>,
+        tape: Arc<JsonTape>,
         expand_gen: u64,
-        rows: Arc<Vec<JsonTreeRow>>,
+        rows: Arc<Vec<VisibleTapeRow>>,
         truncated: bool,
         widest_idx: usize,
     },
     Plain {
-        lines: Arc<Vec<String>>,
+        raw: Arc<str>,
+        line_ranges: Arc<Vec<(u32, u32)>>,
         truncated: bool,
         widest_idx: usize,
     },
@@ -273,7 +272,7 @@ pub(super) enum ResponseCacheLookup {
     Ready(CachedResponseBody),
     StartAsync {
         expand_gen: u64,
-        expanded_paths: HashSet<String>,
+        expanded_nodes: HashSet<u32>,
     },
 }
 
@@ -307,8 +306,8 @@ pub(super) struct NetworkWindowStore {
     pub(super) expanded_resp_ids: HashSet<u64>,
     /// Request IDs whose response headers block is expanded.
     pub(super) expanded_header_ids: HashSet<u64>,
-    /// Per-request expanded JSON node paths (default: empty = all collapsed).
-    pub(super) expanded_json_paths: HashMap<u64, HashSet<String>>,
+    /// Per-request expanded JSON tape node indices (default: empty = all collapsed).
+    pub(super) expanded_json_nodes: HashMap<u64, HashSet<u32>>,
     /// Per-request generation counter bumped whenever JSON expand/collapse changes.
     pub(super) json_expand_gens: HashMap<u64, u64>,
     /// When set, the visible request list is frozen to `frozen_records` so live incoming
@@ -338,7 +337,7 @@ impl Default for NetworkWindowStore {
             expanded_curl_ids: HashSet::new(),
             expanded_resp_ids: HashSet::new(),
             expanded_header_ids: HashSet::new(),
-            expanded_json_paths: HashMap::new(),
+            expanded_json_nodes: HashMap::new(),
             json_expand_gens: HashMap::new(),
             pinned_request_id: None,
             frozen_records: Vec::new(),
@@ -361,7 +360,7 @@ impl NetworkWindowStore {
             || !self.expanded_curl_ids.is_empty()
             || !self.expanded_resp_ids.is_empty()
             || !self.expanded_header_ids.is_empty()
-            || !self.expanded_json_paths.is_empty()
+            || !self.expanded_json_nodes.is_empty()
             || !self.json_expand_gens.is_empty()
             || !self.rendered_row_ids.is_empty()
             || !self.resp_cache.is_empty()
@@ -372,7 +371,7 @@ impl NetworkWindowStore {
         self.expanded_curl_ids.clear();
         self.expanded_resp_ids.clear();
         self.expanded_header_ids.clear();
-        self.expanded_json_paths.clear();
+        self.expanded_json_nodes.clear();
         self.json_expand_gens.clear();
         self.pinned_request_id = None;
         self.frozen_records.clear();
@@ -613,7 +612,7 @@ impl NetworkWindowStore {
             .chain(self.expanded_curl_ids.iter())
             .chain(self.expanded_resp_ids.iter())
             .chain(self.expanded_header_ids.iter())
-            .chain(self.expanded_json_paths.keys())
+            .chain(self.expanded_json_nodes.keys())
             .chain(self.json_expand_gens.keys())
         {
             if !active_ids.contains(id) {
@@ -629,7 +628,7 @@ impl NetworkWindowStore {
         self.expanded_resp_ids.retain(|id| active_ids.contains(id));
         self.expanded_header_ids
             .retain(|id| active_ids.contains(id));
-        self.expanded_json_paths
+        self.expanded_json_nodes
             .retain(|id, _| active_ids.contains(id));
         self.json_expand_gens
             .retain(|id, _| active_ids.contains(id));
@@ -673,39 +672,45 @@ impl NetworkWindowStore {
         self.dirty_list_ids.insert(request_id);
     }
 
-    pub(super) fn toggle_json_node(&mut self, request_id: u64, path: String) {
-        let set = self.expanded_json_paths.entry(request_id).or_default();
-        if !set.remove(&path) {
-            set.insert(path);
+    pub(super) fn toggle_json_node(&mut self, request_id: u64, node_idx: u32) {
+        let set = self.expanded_json_nodes.entry(request_id).or_default();
+        if !set.remove(&node_idx) {
+            set.insert(node_idx);
         }
         self.bump_json_expand_gen(request_id);
     }
 
-    pub(super) fn expand_all_json(&mut self, request_id: u64, rec: &Arc<NetworkRecord>) {
-        let parsed = self
-            .resp_cache
+    pub(super) fn cached_json_tape(
+        &self,
+        request_id: u64,
+        rec: &Arc<NetworkRecord>,
+    ) -> Option<Arc<JsonTape>> {
+        self.resp_cache
             .get(&request_id)
             .and_then(|entry| match &entry.body {
-                CachedResponseBody::Json { parsed, .. } if Arc::ptr_eq(&entry.record, rec) => {
-                    Some(parsed.clone())
+                CachedResponseBody::Json { tape, .. } if Arc::ptr_eq(&entry.record, rec) => {
+                    Some(tape.clone())
                 }
                 _ => None,
             })
-            .or_else(|| {
-                rec.response_body
-                    .as_deref()
-                    .and_then(parse_response_json)
-                    .map(Arc::new)
-            });
-        if let Some(val) = parsed {
-            let paths = collect_expandable_json_paths(&val, MAX_EXPAND_ALL_PATHS);
-            self.expanded_json_paths.insert(request_id, paths);
+    }
+
+    pub(super) fn expand_all_json(&mut self, request_id: u64, rec: &Arc<NetworkRecord>) {
+        let tape = self.cached_json_tape(request_id, rec).or_else(|| {
+            rec.response_body
+                .as_ref()
+                .and_then(|raw| JsonTape::parse(Arc::clone(raw)))
+                .map(Arc::new)
+        });
+        if let Some(tape) = tape {
+            let nodes = tape.collect_expandable_nodes(MAX_EXPAND_ALL_PATHS);
+            self.expanded_json_nodes.insert(request_id, nodes);
             self.bump_json_expand_gen(request_id);
         }
     }
 
     pub(super) fn collapse_all_json(&mut self, request_id: u64) {
-        if let Some(set) = self.expanded_json_paths.get_mut(&request_id) {
+        if let Some(set) = self.expanded_json_nodes.get_mut(&request_id) {
             set.clear();
         }
         self.bump_json_expand_gen(request_id);
@@ -770,18 +775,17 @@ impl NetworkWindowStore {
         {
             match &entry.body {
                 CachedResponseBody::Json {
-                    parsed,
+                    tape,
                     expand_gen: cached_gen,
                     ..
                 } if *cached_gen != expand_gen => {
-                    let parsed = parsed.clone();
+                    let tape = tape.clone();
                     let empty_set = HashSet::new();
-                    let expanded_set = self.expanded_json_paths.get(&req_id).unwrap_or(&empty_set);
-                    let (rows, truncated) =
-                        flatten_json_tree(&parsed, expanded_set, MAX_JSON_TREE_ROWS);
-                    let widest_idx = find_widest_json_row(&rows);
+                    let expanded_set = self.expanded_json_nodes.get(&req_id).unwrap_or(&empty_set);
+                    let (rows, truncated, widest_idx) =
+                        tape.build_visible_rows(expanded_set, MAX_JSON_TREE_ROWS);
                     let body = CachedResponseBody::Json {
-                        parsed,
+                        tape,
                         expand_gen,
                         rows: Arc::new(rows),
                         truncated,
@@ -805,8 +809,8 @@ impl NetworkWindowStore {
             && let Some(raw) = rec.response_body.as_deref()
             && raw.len() > ASYNC_PARSE_THRESHOLD_BYTES
         {
-            let expanded_paths = self
-                .expanded_json_paths
+            let expanded_nodes = self
+                .expanded_json_nodes
                 .get(&req_id)
                 .cloned()
                 .unwrap_or_default();
@@ -819,12 +823,12 @@ impl NetworkWindowStore {
             );
             return ResponseCacheLookup::StartAsync {
                 expand_gen,
-                expanded_paths,
+                expanded_nodes,
             };
         }
 
         let empty_set = HashSet::new();
-        let expanded_set = self.expanded_json_paths.get(&req_id).unwrap_or(&empty_set);
+        let expanded_set = self.expanded_json_nodes.get(&req_id).unwrap_or(&empty_set);
         let body = parse_response_body(rec, expand_gen, expanded_set);
         self.resp_cache.insert(
             req_id,
@@ -853,15 +857,14 @@ impl NetworkWindowStore {
         let cur_gen = self.json_expand_gens.get(&req_id).copied().unwrap_or(0);
         let final_body = match body {
             CachedResponseBody::Json {
-                parsed, expand_gen, ..
+                tape, expand_gen, ..
             } if expand_gen != cur_gen => {
                 let empty_set = HashSet::new();
-                let expanded_set = self.expanded_json_paths.get(&req_id).unwrap_or(&empty_set);
-                let (rows, truncated) =
-                    flatten_json_tree(&parsed, expanded_set, MAX_JSON_TREE_ROWS);
-                let widest_idx = find_widest_json_row(&rows);
+                let expanded_set = self.expanded_json_nodes.get(&req_id).unwrap_or(&empty_set);
+                let (rows, truncated, widest_idx) =
+                    tape.build_visible_rows(expanded_set, MAX_JSON_TREE_ROWS);
                 CachedResponseBody::Json {
-                    parsed,
+                    tape,
                     expand_gen: cur_gen,
                     rows: Arc::new(rows),
                     truncated,
@@ -885,30 +888,31 @@ impl NetworkWindowStore {
 pub(super) fn parse_response_body(
     rec: &NetworkRecord,
     expand_gen: u64,
-    expanded_paths: &HashSet<String>,
+    expanded_nodes: &HashSet<u32>,
 ) -> CachedResponseBody {
     if rec.response_body_binary {
         return CachedResponseBody::Empty;
     }
-    let Some(raw) = rec.response_body.as_deref() else {
+    let Some(raw) = rec.response_body.as_ref() else {
         return CachedResponseBody::Empty;
     };
-    if let Some(json_val) = parse_response_json(raw) {
-        let parsed = Arc::new(json_val);
-        let (rows, truncated) = flatten_json_tree(&parsed, expanded_paths, MAX_JSON_TREE_ROWS);
-        let widest_idx = find_widest_json_row(&rows);
+    if let Some(tape) = JsonTape::parse(Arc::clone(raw)) {
+        let tape = Arc::new(tape);
+        let (rows, truncated, widest_idx) =
+            tape.build_visible_rows(expanded_nodes, MAX_JSON_TREE_ROWS);
         CachedResponseBody::Json {
-            parsed,
+            tape,
             expand_gen,
             rows: Arc::new(rows),
             truncated,
             widest_idx,
         }
     } else {
-        let (lines, truncated, widest_idx) =
-            split_plain_display_lines(raw, MAX_PLAIN_DISPLAY_LINES, PLAIN_LINE_WRAP_CHARS);
+        let (line_ranges, truncated, widest_idx) =
+            split_plain_line_ranges(raw, MAX_PLAIN_DISPLAY_LINES, PLAIN_LINE_WRAP_CHARS);
         CachedResponseBody::Plain {
-            lines: Arc::new(lines),
+            raw: Arc::clone(raw),
+            line_ranges: Arc::new(line_ranges),
             truncated,
             widest_idx,
         }
@@ -1023,7 +1027,7 @@ mod tests {
         store.toggle_curl(1);
         store.toggle_response(1);
         store.toggle_headers(1);
-        store.toggle_json_node(1, "$".into());
+        store.toggle_json_node(1, 0);
         store.ensure_cached_curl(&r1);
         let _ = store.prepare_cached_response(&r1);
         store.toggle_pin(1, live1);
@@ -1040,7 +1044,7 @@ mod tests {
         assert!(store.expanded_curl_ids.is_empty());
         assert!(store.expanded_resp_ids.is_empty());
         assert!(store.expanded_header_ids.is_empty());
-        assert!(store.expanded_json_paths.is_empty());
+        assert!(store.expanded_json_nodes.is_empty());
         assert!(store.json_expand_gens.is_empty());
         assert_eq!(store.pinned_request_id, None);
         assert!(store.frozen_records.is_empty());
@@ -1102,7 +1106,7 @@ mod tests {
             store.toggle_curl(rec.request_id);
             store.toggle_response(rec.request_id);
             store.toggle_headers(rec.request_id);
-            store.toggle_json_node(rec.request_id, "$".into());
+            store.toggle_json_node(rec.request_id, 0);
             store.ensure_cached_curl(rec);
             let _ = store.prepare_cached_response(rec);
         }
@@ -1116,7 +1120,7 @@ mod tests {
         assert!(!store.expanded_curl_ids.contains(&1));
         assert!(!store.expanded_resp_ids.contains(&1));
         assert!(!store.expanded_header_ids.contains(&1));
-        assert!(!store.expanded_json_paths.contains_key(&1));
+        assert!(!store.expanded_json_nodes.contains_key(&1));
         assert!(!store.json_expand_gens.contains_key(&1));
 
         // Active request 2 remains completely intact.
@@ -1125,7 +1129,7 @@ mod tests {
         assert!(store.expanded_curl_ids.contains(&2));
         assert!(store.expanded_resp_ids.contains(&2));
         assert!(store.expanded_header_ids.contains(&2));
-        assert!(store.expanded_json_paths.contains_key(&2));
+        assert!(store.expanded_json_nodes.contains_key(&2));
         assert!(store.json_expand_gens.contains_key(&2));
     }
 
@@ -1205,7 +1209,7 @@ mod tests {
 
         let mut rec = (*sample_rec(99, "https://api.example.com/v2/batch")).clone();
         rec.method = "POST".into();
-        rec.request_body = Some(big_json);
+        rec.request_body = Some(big_json.into());
         rec.request_body_bytes = body_len as u64;
 
         assert!(should_copy_curl_async(&rec));
@@ -1302,5 +1306,47 @@ mod tests {
             .map(|r| r.rec.request_id)
             .collect();
         assert_eq!(patch_ids, vec![2]);
+    }
+
+    #[test]
+    fn cached_json_and_plain_responses_share_arc_str_zero_copy_with_network_record() {
+        let mut store = NetworkWindowStore::default();
+        let json_rec = sample_rec(10, "https://api.example.com/json");
+        let _ = store.sync(1, std::slice::from_ref(&json_rec));
+        let ResponseCacheLookup::Ready(CachedResponseBody::Json { tape, rows, .. }) =
+            store.prepare_cached_response(&json_rec)
+        else {
+            panic!("expected cached JsonTape response");
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(Arc::ptr_eq(
+            tape.raw(),
+            json_rec.response_body.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &store.cached_json_tape(10, &json_rec).unwrap(),
+            &tape
+        ));
+
+        let mut plain_inner = (*sample_rec(11, "https://api.example.com/plain")).clone();
+        plain_inner.response_body = Some(Arc::from("plain line 1\nplain line 2"));
+        let plain_rec = Arc::new(plain_inner);
+        let _ = store.sync(1, &[plain_rec.clone(), json_rec]);
+        let ResponseCacheLookup::Ready(CachedResponseBody::Plain {
+            raw, line_ranges, ..
+        }) = store.prepare_cached_response(&plain_rec)
+        else {
+            panic!("expected cached Plain response");
+        };
+        assert!(Arc::ptr_eq(&raw, plain_rec.response_body.as_ref().unwrap()));
+        assert_eq!(line_ranges.len(), 2);
+        assert_eq!(
+            &raw[line_ranges[0].0 as usize..line_ranges[0].1 as usize],
+            "plain line 1"
+        );
+        assert_eq!(
+            &raw[line_ranges[1].0 as usize..line_ranges[1].1 as usize],
+            "plain line 2"
+        );
     }
 }

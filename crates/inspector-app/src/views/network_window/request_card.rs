@@ -1,4 +1,5 @@
 use super::NetworkWindowView;
+use super::json_tape::JsonTape;
 use super::json_tree::format_timestamp_hms;
 use super::response_view::{render_curl_syntax_block, render_response_drawer};
 use super::store::{CachedCurlPreview, CachedResponseBody, DisplayRow, should_copy_curl_async};
@@ -122,9 +123,44 @@ impl NetworkWindowView {
         cx.notify();
     }
 
-    pub(super) fn toggle_json_node(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
-        self.store.toggle_json_node(id, path);
+    pub(super) fn toggle_json_node(&mut self, id: u64, node_idx: u32, cx: &mut Context<Self>) {
+        self.store.toggle_json_node(id, node_idx);
         cx.notify();
+    }
+
+    pub(super) fn copy_response_body(
+        &mut self,
+        req_id: u64,
+        rec: Arc<NetworkRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        if rec.response_body_binary {
+            return;
+        }
+        let tape_opt = self.store.cached_json_tape(req_id, &rec);
+        let raw_opt = rec.response_body.clone();
+        if tape_opt.is_none() && raw_opt.is_none() {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move {
+            if let Some(tape) = tape_opt {
+                Some(tape.format_pretty())
+            } else {
+                raw_opt.map(|raw| {
+                    JsonTape::parse(Arc::clone(&raw))
+                        .map(|tape| tape.format_pretty())
+                        .unwrap_or_else(|| raw.to_string())
+                })
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(pretty) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.copy_text(pretty, "响应结果", cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn expand_all_json(

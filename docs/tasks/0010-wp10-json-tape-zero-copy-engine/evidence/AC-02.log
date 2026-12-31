@@ -1,0 +1,41 @@
+[e2e-project] step=wp10-json-tape-unit-tests mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib views::network_window:: -- --nocapture; ! grep -rn '"'"'serde_json::Value'"'"' crates/inspector-app/src/views/network_window/json_tape.rs crates/inspector-app/src/views/network_window/json_tree.rs crates/inspector-app/src/views/network_window/store.rs crates/inspector-app/src/views/network_window/response_view.rs crates/inspector-app/src/views/network_window/request_card.rs crates/inspector-app/src/views/network_window/mod.rs; echo '"'"'WP10_AC02_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 26 tests
+test views::network_window::json_tree::tests::nested_scroll_decision_consumes_inside_bounds_and_hands_off_at_edges ... ok
+test views::network_window::json_tree::tests::list_sync_action_patches_prepend_and_eviction_without_full_reset ... ok
+test views::network_window::json_tape_view::tests::rejects_malformed_truncated_and_invalid_escape_json_safely ... ok
+test views::network_window::json_tree::tests::json_tape_respects_row_cap_and_rejects_non_json ... ok
+test views::network_window::json_tree::tests::json_tape_starts_all_collapsed_and_expands_node_by_node ... ok
+test views::network_window::json_tape_view::tests::handles_string_escapes_surrogate_pair_emoji_empty_containers_and_leaf_copy ... ok
+test views::network_window::json_tree::tests::plain_line_ranges_soft_wrap_long_single_lines_and_respect_cap ... ok
+test views::network_window::json_tape_view::tests::plain_line_ranges_soft_wrap_utf8_safely_strip_crlf_and_respect_cap ... ok
+test views::network_window::json_tape_view::tests::preserves_key_order_64bit_integers_trailing_zeros_and_scientific_numbers_losslessly ... ok
+test views::network_window::json_tree::tests::response_viewport_height_clamps_between_single_row_and_max_height ... ok
+test views::network_window::json_tree::tests::search_matches_url_only_and_ignores_headers_or_response_body ... ok
+test views::network_window::request_card::tests::pre_wire_notice_distinguishes_application_headers_from_wire_headers ... ok
+test views::network_window::response_view::tests::json_tape_primitive_copy_value_unquotes_strings_and_preserves_scalars ... ok
+test views::network_window::response_view::tests::json_tree_key_and_container_formatting_has_no_leading_space_before_colon ... ok
+test views::network_window::request_card::tests::split_url_highlight_spans_marks_case_insensitive_tokens_without_dropping_chars ... ok
+test views::network_window::store::tests::pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place ... ok
+test views::network_window::json_tape_view::tests::handles_deep_128_level_nesting_without_stack_overflow_and_collapses_in_o1 ... ok
+test views::network_window::store::tests::visible_export_records_respect_method_search_only_matches_and_pin_freeze ... ok
+test views::network_window::store::tests::cached_json_and_plain_responses_share_arc_str_zero_copy_with_network_record ... ok
+test views::network_window::store::tests::only_failed_and_patch_filters_narrow_display_and_export_rows ... ok
+test views::network_window::store::tests::disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records ... ok
+test views::network_window::store::tests::external_clear_drops_pin_freeze_and_caches ... ok
+test views::network_window::store::tests::ring_buffer_eviction_symmetrically_prunes_caches_and_reports_evicted_ids ... ok
+test views::network_window::store::tests::session_gen_change_resets_caches_expanded_state_and_pin_freeze ... ok
+test views::network_window::json_tape_view::tests::format_pretty_matches_serde_json_pretty_and_collapsed_skip_works_on_siblings ... ok
+[WP-03 Bench] 2MB POST curl preview build: 1.548 ms
+test views::network_window::store::tests::large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.01s
+
+crates/inspector-app/src/views/network_window/json_tape.rs:3://! Eliminates `serde_json::Value` DOM bloat (72–80B/node under `preserve_order`), recursive stack
+WP10_AC02_OK
+
+[e2e-project] exit_code=0

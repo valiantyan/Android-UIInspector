@@ -1041,7 +1041,7 @@ mod tests {
                         status_code: Some(200),
                         status_message: Some("OK".into()),
                         response_headers: vec![],
-                        response_body: Some("x".repeat(2048)),
+                        response_body: Some("x".repeat(2048).into()),
                         response_body_bytes: 2048,
                         response_body_truncated: false,
                         response_body_binary: false,

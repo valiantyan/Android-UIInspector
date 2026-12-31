@@ -13,8 +13,8 @@ pub const MAX_NETWORK_RECORDS: usize = 500;
 pub const MAX_NETWORK_TOTAL_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 fn record_body_bytes(record: &NetworkRecord) -> usize {
-    record.request_body.as_ref().map_or(0, String::len)
-        + record.response_body.as_ref().map_or(0, String::len)
+    record.request_body.as_deref().map_or(0, str::len)
+        + record.response_body.as_deref().map_or(0, str::len)
 }
 
 fn merge_delta_record(prev: &NetworkRecord, mut next: NetworkRecord) -> NetworkRecord {
@@ -391,7 +391,7 @@ mod tests {
             status_code: Some(200),
             status_message: Some("OK".into()),
             response_headers: vec![],
-            response_body: Some("x".repeat(body_len)),
+            response_body: Some("x".repeat(body_len).into()),
             response_body_bytes: body_len as u64,
             response_body_truncated: false,
             response_body_binary: false,
@@ -447,7 +447,7 @@ mod tests {
             response_body_bytes: 0,
             ..make_record(7, 0)
         };
-        pending.request_body = Some("r".repeat(100));
+        pending.request_body = Some("r".repeat(100).into());
         buf.upsert(pending);
         assert_eq!(buf.total_body_bytes(), 100);
 
@@ -464,8 +464,8 @@ mod tests {
         let merged = &buf.records_snapshot()[0];
         assert!(!merged.delta_update);
         assert_eq!(merged.request_headers.len(), 1);
-        assert_eq!(merged.request_body.as_ref().map(String::len), Some(100));
-        assert_eq!(merged.response_body.as_ref().map(String::len), Some(250));
+        assert_eq!(merged.request_body.as_deref().map(str::len), Some(100));
+        assert_eq!(merged.response_body.as_deref().map(str::len), Some(250));
 
         let smaller = NetworkRecord {
             request_body: None,
@@ -605,5 +605,46 @@ mod tests {
         assert_eq!(snap[0].request_id, 105);
         assert_eq!(snap[0].state, NetworkState::Completed);
         assert_eq!(snap[0].status_code, Some(201));
+    }
+
+    #[test]
+    fn merge_delta_record_reuses_request_body_arc_without_deep_copy() {
+        let mut buf = NetworkRingBuffer::new();
+        let big_body: Arc<str> = Arc::from("x".repeat(2 * 1024 * 1024));
+        let mut pending = NetworkRecord {
+            state: NetworkState::Pending,
+            status_code: None,
+            response_body: None,
+            response_body_bytes: 0,
+            ..make_record(42, 0)
+        };
+        pending.request_body = Some(Arc::clone(&big_body));
+        pending.request_body_bytes = big_body.len() as u64;
+        buf.upsert(pending);
+
+        let resp_body: Arc<str> = Arc::from(r#"{"status":"ok"}"#);
+        let delta = NetworkRecord {
+            request_headers: vec![],
+            request_body: None,
+            request_body_bytes: 0,
+            request_content_type: None,
+            response_body: Some(Arc::clone(&resp_body)),
+            response_body_bytes: resp_body.len() as u64,
+            delta_update: true,
+            ..make_record(42, 0)
+        };
+        buf.upsert(delta);
+
+        let merged = &buf.records_snapshot()[0];
+        let merged_req = merged.request_body.as_ref().expect("merged request_body");
+        let merged_resp = merged.response_body.as_ref().expect("merged response_body");
+        assert!(
+            Arc::ptr_eq(merged_req, &big_body),
+            "merge_delta_record must reuse Arc<str> pointer without 2MB deep copy"
+        );
+        assert!(
+            Arc::ptr_eq(merged_resp, &resp_body),
+            "response_body Arc<str> must be retained without deep copy"
+        );
     }
 }

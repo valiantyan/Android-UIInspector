@@ -1,4 +1,6 @@
 mod export;
+pub mod json_tape;
+mod json_tape_view;
 mod json_tree;
 mod request_card;
 mod response_view;
@@ -258,12 +260,12 @@ impl NetworkWindowView {
             ResponseCacheLookup::Ready(body) => body,
             ResponseCacheLookup::StartAsync {
                 expand_gen,
-                expanded_paths,
+                expanded_nodes,
             } => {
                 let req_id = rec.request_id;
                 let rec_for_bg = rec.clone();
                 let task = cx.background_executor().spawn(async move {
-                    let body = parse_response_body(&rec_for_bg, expand_gen, &expanded_paths);
+                    let body = parse_response_body(&rec_for_bg, expand_gen, &expanded_nodes);
                     (rec_for_bg, body)
                 });
                 cx.spawn(async move |this, cx| {
