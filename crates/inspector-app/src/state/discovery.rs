@@ -1,11 +1,26 @@
 use super::{AppScreen, BusyOp, InspectorApp, PanelMask, StatusLevel};
 use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::{
-    AdbHealthReport, LogLevel, ProcessInfo, check_adb_health, connect_wireless_device,
+    AdbHealthReport, DeviceInfo, LogLevel, ProcessInfo, check_adb_health, connect_wireless_device,
     list_devices, list_processes, restart_adb_server, set_custom_adb_path,
     validate_wireless_endpoint,
 };
 use std::sync::Arc;
+use std::time::Duration;
+
+enum StartupPipelineOutcome {
+    Unhealthy(AdbHealthReport),
+    ScanError {
+        health: AdbHealthReport,
+        error: String,
+    },
+    Ready {
+        health: AdbHealthReport,
+        devices: Vec<DeviceInfo>,
+        selected_idx: Option<usize>,
+        processes: Option<(String, std::io::Result<Vec<ProcessInfo>>)>,
+    },
+}
 
 impl InspectorApp {
     pub fn toggle_show_release_apps(&mut self, cx: &mut Context<Self>) {
@@ -79,12 +94,297 @@ impl InspectorApp {
         self.run_adb_health_check(window, cx, self.session.adb_gate_blocked);
     }
 
+    /// Single merged background startup pipeline: Smart Socket `check_adb_health` (~0.15ms) +
+    /// persistent `DeviceRegistry` device table + preferred device process prewarm, eliminating
+    /// the 3-stage UI-thread serial waterfall on Launcher startup.
+    pub fn run_startup_pipeline(&mut self, cx: &mut Context<Self>) {
+        self.session.scan_gen = self.session.scan_gen.wrapping_add(1);
+        let epoch = self.session.scan_gen;
+        self.session.adb_health_checking = true;
+        self.session.busy_op = BusyOp::ScanningDevices;
+        self.set_status(StatusLevel::Info, "正在检查 ADB 环境并发现设备...");
+        self.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
+
+        let registry = self.device_registry.clone();
+        let last_serial = self.config.source_config.last_device_serial.clone();
+        let task = cx.background_executor().spawn(async move {
+            let health = check_adb_health();
+            if !health.is_ready() {
+                return StartupPipelineOutcome::Unhealthy(health);
+            }
+            let devs_res = if let Some(ref reg) = registry {
+                let _ = reg.wait_until_devices_ready(Duration::from_millis(1200));
+                if reg.has_device_snapshot() {
+                    Ok(reg.devices())
+                } else {
+                    reg.refresh_devices_now()
+                }
+            } else {
+                list_devices()
+            };
+            let devices = match devs_res {
+                Ok(devs) => devs,
+                Err(e) => {
+                    return StartupPipelineOutcome::ScanError {
+                        health,
+                        error: e.to_string(),
+                    };
+                }
+            };
+            let selected_idx = last_serial
+                .as_deref()
+                .and_then(|s| devices.iter().position(|d| d.serial == s && d.is_online()))
+                .or_else(|| devices.iter().position(|d| d.is_online()));
+            let processes = selected_idx.map(|idx| {
+                let serial = devices[idx].serial.clone();
+                let res = if let Some(ref reg) = registry {
+                    let _ = reg.wait_until_processes_ready(&serial, Duration::from_millis(1200));
+                    if reg.has_process_snapshot(&serial) {
+                        Ok(reg.processes(&serial))
+                    } else {
+                        reg.refresh_processes_now(&serial)
+                    }
+                } else {
+                    list_processes(&serial)
+                };
+                (serial, res)
+            });
+            StartupPipelineOutcome::Ready {
+                health,
+                devices,
+                selected_idx,
+                processes,
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.session.scan_gen != epoch {
+                    return;
+                }
+                this.session.adb_health_checking = false;
+                this.session.busy_op = BusyOp::Idle;
+                match outcome {
+                    StartupPipelineOutcome::Unhealthy(report) => {
+                        let err_msg = report
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "未检测到可用的 adb 或服务未响应".into());
+                        this.session.adb_gate_blocked = true;
+                        this.session.screen = AppScreen::SetupGuide;
+                        this.session.adb_health = Some(report);
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("ADB 环境检查未通过：{err_msg}"),
+                        );
+                    }
+                    StartupPipelineOutcome::ScanError { health, error } => {
+                        this.session.adb_gate_blocked = false;
+                        this.session.adb_health = Some(health);
+                        this.session.screen = AppScreen::Launcher;
+                        this.session.last_scan_error = Some(error.clone());
+                        this.session.devices.clear();
+                        this.session.all_processes.clear();
+                        this.session.processes.clear();
+                        this.session.devices_version = this.session.devices_version.wrapping_add(1);
+                        this.push_adb_log(LogLevel::Error, "ADB", format!("扫描设备失败: {error}"));
+                        this.set_status(StatusLevel::Error, format!("ADB 扫描失败: {error}"));
+                    }
+                    StartupPipelineOutcome::Ready {
+                        health,
+                        devices,
+                        selected_idx,
+                        processes,
+                    } => {
+                        this.session.adb_gate_blocked = false;
+                        this.session.last_scan_error = None;
+                        this.session.adb_health = Some(health);
+                        this.session.screen = AppScreen::Launcher;
+                        this.session.devices = devices;
+                        this.session.devices_version = this.session.devices_version.wrapping_add(1);
+                        if this.session.devices.is_empty() {
+                            this.session.selected_device_idx = None;
+                            this.session.selected_process_idx = None;
+                            this.session.all_processes.clear();
+                            this.session.processes.clear();
+                            this.stop_logcat();
+                            this.set_status(
+                                StatusLevel::Warn,
+                                "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）",
+                            );
+                        } else if let Some(online_idx) = selected_idx {
+                            this.session.selected_device_idx = Some(online_idx);
+                            if let Some((serial, proc_res)) = processes {
+                                this.start_logcat_for(&serial, cx);
+                                match proc_res {
+                                    Ok(procs) => this.apply_loaded_processes(procs, cx),
+                                    Err(e) => {
+                                        this.push_adb_log(
+                                            LogLevel::Error,
+                                            "ADB",
+                                            format!("获取进程列表失败: {e}"),
+                                        );
+                                        this.set_status(
+                                            StatusLevel::Error,
+                                            format!("获取进程列表失败: {e}"),
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            this.session.selected_device_idx = Some(0);
+                            this.session.selected_process_idx = None;
+                            this.session.all_processes.clear();
+                            this.session.processes.clear();
+                            this.stop_logcat();
+                            let state = &this.session.devices[0].state;
+                            let msg = if state == "unauthorized" {
+                                "检测到未授权设备：请在手机屏幕上点击「允许 USB 调试」后重新扫描"
+                                    .into()
+                            } else {
+                                format!(
+                                    "设备处于 {state} 状态，请重新插拔数据线或执行 adb reconnect"
+                                )
+                            };
+                            this.set_status(StatusLevel::Warn, msg);
+                        }
+                    }
+                }
+                this.notify_adb_signal(cx);
+                this.notify_panels(
+                    PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_loaded_processes(
+        &mut self,
+        procs: Vec<ProcessInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.all_processes = procs;
+        self.apply_process_filter(cx);
+        let count = self.session.processes.len();
+        if count == 0 {
+            let release_cnt = self
+                .session
+                .all_processes
+                .iter()
+                .filter(|p| !p.debuggable)
+                .count();
+            let msg = if release_cnt > 0 && !self.session.show_release_apps {
+                format!(
+                    "未发现运行中的 Debug 包（检测到 {release_cnt} 个 Release 应用，可展开只读检视）"
+                )
+            } else {
+                "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）".into()
+            };
+            self.set_status(StatusLevel::Warn, msg);
+        } else {
+            self.set_status(
+                StatusLevel::Success,
+                format!("已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"),
+            );
+        }
+    }
+
+    /// Hot-applies updated `DeviceRegistry` device list on Launcher (`< 0.2 ms`, 0 IPC).
+    pub(crate) fn apply_registry_devices_hot(&mut self, cx: &mut Context<Self>) {
+        let Some(reg) = self.device_registry.clone() else {
+            return;
+        };
+        if !reg.has_device_snapshot() {
+            return;
+        }
+        let devs = reg.devices();
+        let prev_serial = self
+            .session
+            .selected_device_idx
+            .and_then(|i| self.session.devices.get(i))
+            .map(|d| d.serial.clone());
+        self.session.last_scan_error = None;
+        self.session.devices = devs;
+        self.session.devices_version = self.session.devices_version.wrapping_add(1);
+
+        if self.session.devices.is_empty() {
+            self.session.selected_device_idx = None;
+            self.session.selected_process_idx = None;
+            self.session.all_processes.clear();
+            self.session.processes.clear();
+            self.stop_logcat();
+            self.set_status(
+                StatusLevel::Warn,
+                "未检测到在线 ADB 设备（请开启 USB 调试并连接设备）",
+            );
+        } else {
+            let idx = prev_serial
+                .as_deref()
+                .or(self.config.source_config.last_device_serial.as_deref())
+                .and_then(|s| {
+                    self.session
+                        .devices
+                        .iter()
+                        .position(|d| d.serial == s && d.is_online())
+                })
+                .or_else(|| self.session.devices.iter().position(|d| d.is_online()));
+            if let Some(online_idx) = idx {
+                self.session.selected_device_idx = Some(online_idx);
+                let serial = self.session.devices[online_idx].serial.clone();
+                self.start_logcat_for(&serial, cx);
+                if reg.has_process_snapshot(&serial) {
+                    let procs = reg.processes(&serial);
+                    self.apply_loaded_processes(procs, cx);
+                }
+            } else {
+                self.session.selected_device_idx = Some(0);
+                self.session.selected_process_idx = None;
+                self.session.all_processes.clear();
+                self.session.processes.clear();
+                self.stop_logcat();
+            }
+        }
+        self.notify_adb_signal(cx);
+        self.notify_panels(
+            PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS,
+            cx,
+        );
+    }
+
+    /// Hot-applies updated `DeviceRegistry` process list for the active Launcher device (`< 0.2 ms`, 0 IPC).
+    pub(crate) fn apply_registry_processes_hot(&mut self, serial: &str, cx: &mut Context<Self>) {
+        let Some(reg) = self.device_registry.clone() else {
+            return;
+        };
+        let active_serial = self
+            .session
+            .selected_device_idx
+            .and_then(|i| self.session.devices.get(i))
+            .map(|d| d.serial.as_str());
+        if active_serial != Some(serial) {
+            return;
+        }
+        let procs = reg.processes(serial);
+        self.apply_loaded_processes(procs, cx);
+        self.notify_panels(
+            PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS,
+            cx,
+        );
+    }
+
     pub fn run_adb_health_check(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
         auto_enter_launcher: bool,
     ) {
+        if auto_enter_launcher {
+            self.run_startup_pipeline(cx);
+            return;
+        }
         self.session.adb_health_checking = true;
         self.set_status(StatusLevel::Info, "正在检查 ADB 运行环境...");
         self.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
@@ -106,7 +406,7 @@ impl InspectorApp {
                         .clone()
                         .unwrap_or_else(|| "已就绪".into());
                     this.session.adb_health = Some(report);
-                    if auto_enter_launcher || was_blocked {
+                    if was_blocked {
                         this.session.screen = AppScreen::Launcher;
                         this.refresh_devices(cx);
                     } else {
@@ -163,9 +463,13 @@ impl InspectorApp {
         self.set_status(StatusLevel::Info, "正在扫描 ADB 设备...");
         self.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { list_devices() });
+        let registry = self.device_registry.clone();
+        let task = cx.background_executor().spawn(async move {
+            match registry {
+                Some(reg) => reg.refresh_devices_now(),
+                None => list_devices(),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -288,9 +592,13 @@ impl InspectorApp {
         self.session.busy_op = BusyOp::ScanningProcesses;
         self.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
 
-        let task = cx
-            .background_executor()
-            .spawn(async move { list_processes(&serial) });
+        let registry = self.device_registry.clone();
+        let task = cx.background_executor().spawn(async move {
+            match registry {
+                Some(reg) => reg.refresh_processes_now(&serial),
+                None => list_processes(&serial),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -299,41 +607,16 @@ impl InspectorApp {
                 }
                 this.session.busy_op = BusyOp::Idle;
                 match res {
-                    Ok(procs) => {
-                        this.session.all_processes = procs;
-                        this.apply_process_filter(cx);
-                        let count = this.session.processes.len();
-                        if count == 0 {
-                            let release_cnt = this
-                                .session
-                                .all_processes
-                                .iter()
-                                .filter(|p| !p.debuggable)
-                                .count();
-                            let msg = if release_cnt > 0 && !this.session.show_release_apps {
-                                format!(
-                                    "未发现运行中的 Debug 包（检测到 {release_cnt} 个 Release 应用，可展开只读检视）"
-                                )
-                            } else {
-                                "未发现运行中的 Debug 包 App（已自动过滤 Release 与系统应用）"
-                                    .into()
-                            };
-                            this.set_status(StatusLevel::Warn, msg);
-                        } else {
-                            this.set_status(
-                                StatusLevel::Success,
-                                format!(
-                                    "已发现 {count} 个可调试 Debug App，双击应用或按 Enter 立即开始调试"
-                                ),
-                            );
-                        }
-                    }
+                    Ok(procs) => this.apply_loaded_processes(procs, cx),
                     Err(e) => {
                         this.push_adb_log(LogLevel::Error, "ADB", format!("获取进程列表失败: {e}"));
                         this.set_status(StatusLevel::Error, format!("获取进程列表失败: {e}"));
                     }
                 }
-                this.notify_panels(PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS, cx);
+                this.notify_panels(
+                    PanelMask::SHELL | PanelMask::TOOLBAR | PanelMask::STATUS,
+                    cx,
+                );
             });
         })
         .detach();
@@ -455,9 +738,13 @@ impl InspectorApp {
         };
         let active_pkg = self.active_package_name();
         let active_pid = self.snapshot.snapshot.as_ref().map(|s| s.pid);
-        let task = cx
-            .background_executor()
-            .spawn(async move { list_processes(&serial) });
+        let registry = self.device_registry.clone();
+        let task = cx.background_executor().spawn(async move {
+            match registry {
+                Some(reg) => reg.refresh_processes_now(&serial),
+                None => list_processes(&serial),
+            }
+        });
         cx.spawn(async move |this, cx| {
             if let Ok(procs) = task.await {
                 let _ = this.update(cx, |this, cx| {
@@ -492,9 +779,12 @@ impl InspectorApp {
     }
 
     /// Checks whether the currently attached device is still online after a USB/ADB hotplug event;
-    /// proactively marks the Workspace session disconnected (critical for ReadOnlyFallback mode).
+    /// uses `DeviceRegistry` hot snapshot (<0.2ms) when available and proactively marks the
+    /// Workspace session disconnected (critical for ReadOnlyFallback mode and unplug abort).
     pub(crate) fn verify_workspace_device_online(&mut self, cx: &mut Context<Self>) {
-        if self.session.screen != AppScreen::Workspace || self.session.session.is_none() {
+        if self.session.screen != AppScreen::Workspace
+            || (self.session.session.is_none() && !self.session.supervisor.is_healing())
+        {
             return;
         }
         let Some(target_serial) = self
@@ -506,9 +796,15 @@ impl InspectorApp {
             return;
         };
         let epoch = self.session.session_gen;
-        let task = cx
-            .background_executor()
-            .spawn(async move { list_devices() });
+        let registry = self.device_registry.clone();
+        let task = cx.background_executor().spawn(async move {
+            if let Some(reg) = registry
+                && reg.has_device_snapshot()
+            {
+                return Ok(reg.devices());
+            }
+            list_devices()
+        });
         cx.spawn(async move |this, cx| {
             if let Ok(devs) = task.await {
                 let _ = this.update(cx, |this, cx| {
@@ -529,10 +825,11 @@ impl InspectorApp {
                         .position(|d| d.serial == target_serial);
                     if this.session.session_gen != epoch
                         || this.session.screen != AppScreen::Workspace
-                        || this.session.session.is_none()
+                        || (this.session.session.is_none() && !this.session.supervisor.is_healing())
                     {
                         return;
                     }
+                    this.session.supervisor.mark_user_cancelled();
                     this.session.session_gen = this.session.session_gen.wrapping_add(1);
                     this.session.busy_op = BusyOp::Idle;
                     this.event_rx = None;

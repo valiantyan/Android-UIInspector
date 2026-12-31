@@ -7,7 +7,7 @@
 | 层级 | 路径 | 职责说明 | 允许依赖 |
 | --- | --- | --- | --- |
 | 桌面 UI 应用 | `crates/inspector-app` | GPUI 窗口生命周期、状态编排、异步事件泵、各业务视图渲染与 E2E 示例 | `inspector-adb`, `inspector-source`, `inspector-protocol` |
-| ADB 与探针会话 | `crates/inspector-adb` | 设备与可调试进程发现、探针二进制内嵌、JVMTI 挂载与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与流式执行器 | `inspector-protocol` |
+| ADB 与探针会话 | `crates/inspector-adb` | Smart Socket 首查健康检查、常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推）、单 `shell:` 原子冷部署与直连重连、探针二进制内嵌与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与 Smart Socket/CLI 双路径流式执行器 | `inspector-protocol` |
 | 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
 | 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`（含 `truncated` 截断标志）、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含多行 POSIX cURL 格式化、2MB 零 DOM 边界预览与 JSON 美化）、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
 | Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`NativeBridge`、`WindowCollector`（含浮窗节点保底预算）、`FastJsonWriter`、`ViewInspector`、`ComposeInspector`、`ComposeNodeNamer`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
@@ -23,12 +23,12 @@
 为避免文档随文件增删漂移，此处只记录高层次职责边界；具体文件以实际目录结构为准，关键底层权衡见 `docs/adr/`。
 
 - `crates/inspector-app/src/{lib,main,platform}.rs`：应用库导出、GPUI 生命周期初始化、主窗关闭保护（仅在存在其他可见子窗时最小化保活）与统一三窗创建模板/macOS `orderOut:` 隐藏复用原语。
-- `crates/inspector-app/src/state/`（状态与异步编排层）：由 6 个无 UI 领域 Store（`SessionStore`、`SnapshotStore`、`SelectionStore`、`OptimisticEditStore`、`StatusLogStore`、`SourceConfigStore`）与独立信号（`CanvasHoverState`、`NetworkSignal`、`AdbSignal`）驱动；涵盖设备/进程发现（`discovery.rs`）、探针会话（`session.rs`）、快照与选区（`snapshot.rs`）、零拷贝 NV12/BGRA 截屏管线（`screenshot.rs`）、8B 零克隆树行模型与 50ms 搜索防抖（`tree_model.rs`）、Click-to-Edit 属性热改（`properties.rs`）、`WakeCallback` 零转发线程事件泵（`events.rs`）、网络缓冲与流式导出引擎（`network.rs` / `network_export*.rs`）、ADB 命令执行编排（`adb_commands.rs`）及零依赖渲染阶段探针（`render_profiler.rs`）。
+- `crates/inspector-app/src/state/`（状态与异步编排层）：由 6 个无 UI 领域 Store（`SessionStore`、`SnapshotStore`、`SelectionStore`、`OptimisticEditStore`、`StatusLogStore`、`SourceConfigStore`）与独立信号（`CanvasHoverState`、`NetworkSignal`、`AdbSignal`）驱动；涵盖单后台启动管线与常驻 `DeviceRegistry` 接入（`discovery.rs`）、探针会话（`session.rs`）、指数退避自动自愈监督器（`supervisor.rs`）、快照与选区（`snapshot.rs`）、零拷贝 NV12/BGRA 截屏管线（`screenshot.rs`）、8B 零克隆树行模型与 50ms 搜索防抖（`tree_model.rs`）、Click-to-Edit 属性热改（`properties.rs`）、`WakeCallback` 零转发线程事件泵（`events.rs`）、网络缓冲与流式导出引擎（`network.rs` / `network_export*.rs`）、ADB 命令执行编排（`adb_commands.rs`）及零依赖渲染阶段探针（`render_profiler.rs`）。
 - `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、环境体检、5 大定尺寸 `.cached()` 防火墙面板（`ToolbarPanel`、`ScreenCanvasPanel`、`HierarchyTreePanel`、`PropertyPanel`、`StatusBarPanel`）、共享 Liquid Glass Chrome（`glass_chrome.rs`）、画布隔离浮层与取色读数（`canvas_overlay.rs`）、Click-to-Edit 属性行与窄栏间距网格（`property_row.rs` / `spacing_grid.rs`）、抽屉、独立网络窗口（含 24B `JsonTapeNode` + 8B `VisibleTapeRow` 零拷贝 JSON 响应引擎、`Vec<(u32, u32)>` 零 `String` 纯文本行索引与后台流式「复制结果」）与独立 ADB 命令中心窗口（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
 - `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引与惰性 `.kt` `testTag` 索引、定位 Compose（含祖先回溯）/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 自动发现及唤起。
-- `crates/inspector-app/examples/{e2e,verify_render_isolation}.rs`：端侧探针参数化实机冒烟入口与真实 macOS GPUI Metal 窗口渲染隔离验证示例；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
+- `crates/inspector-app/examples/{e2e,verify_render_isolation,bench_wp11}.rs`：端侧探针参数化实机冒烟入口、真实 macOS GPUI Metal 窗口渲染隔离验证示例与 WP-11 常驻发现/单 Shell 冷部署/直连自愈真机基准；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
 
-**运行时主链路**：桌面端经 ADB Smart Socket（`127.0.0.1:5037`）推送按内容哈希命名的探针到目标 `code_cache` 并挂载 `localabstract:aui_<pid>`；端侧采集 **Skeleton Snapshot** 经 `FastJsonWriter` 与可选 Zlib 帧回传，选中节点后按需拉取 **Node Properties**；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**。
+**运行时主链路**：桌面端通过 `check_adb_health` Smart Socket 首查与常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推内容哈希 `.so`/`.dex` 至 `/data/local/tmp/` 跨 App 复用）实现 `< 0.2 ms` 热发现；冷附着以单 `shell:` 完成 ABI 探测、原子只读拷贝至目标 `code_cache`（`.so` `555` / `.dex` `444`）与 `attach-agent`，并经紧凑轮询建立 `localabstract:aui_<pid>` 连接；会话意外闪断时由 `SessionSupervisor` 按 `[200, 500, 1000]ms` 退避自动恢复。端侧采集 **Skeleton Snapshot** 经 `FastJsonWriter` 与可选 Zlib 帧回传，选中节点后按需拉取 **Node Properties**；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**。
 
 ## 3. 端侧构建、图标与发布产物
 

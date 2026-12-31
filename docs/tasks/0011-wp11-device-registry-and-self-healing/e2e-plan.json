@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp11-adb-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-adb -- --nocapture; echo 'WP11_AC01_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*check_adb_health_at_uses_smart_socket_first_with_zero_cli_spawn_and_falls_back_on_refused \\.\\.\\. ok)(?=[\\s\\S]*registry_tracks_devices_l_caches_static_getprop_streams_jdwp_and_cleans_up_offline_device \\.\\.\\. ok)(?=[\\s\\S]*single_shell_deploy_script_preserves_safer_dcl_no_rm_f_multiuser_and_abi_detect \\.\\.\\. ok)(?=[\\s\\S]*compact_poll_backoff_sequence_starts_with_5_5_10_15_20_and_clamps \\.\\.\\. ok)(?=[\\s\\S]*prepush_uses_single_sync_stream_and_skips_matching_existing_files \\.\\.\\. ok)(?=[\\s\\S]*classifies_smart_socket_routes_keeps_cli_commands_on_cli_and_blocks_injected_serials \\.\\.\\. ok)(?=[\\s\\S]*smart_socket_streams_devices_shell_v2_and_cancels_streaming_logcat_promptly \\.\\.\\. ok)(?=[\\s\\S]*WP11_AC01_OK)",
+      "summary": "inspector-adb 离线单测全绿（45/45）：覆盖 check_adb_health_at Smart Socket 首查与回退、DeviceRegistry 回环 track-devices-l/静态 getprop/track-jdwp 增量与离线清理/<0.2ms 热读、单 Shell 冷部署（去 rm -f、chmod 555/444、多用户、防注入）与紧凑轮询、以及 command_runner Smart Socket 路由/流式/中止/二进制落盘/serial 防注入"
+    },
+    {
+      "id": "wp11-supervisor-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib state::supervisor::tests -- --nocapture; echo 'WP11_AC02_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*supervisor_follows_200_500_1000ms_exponential_backoff_and_exhausts_cleanly_after_3_attempts \\.\\.\\. ok)(?=[\\s\\S]*user_initiated_disconnect_cancels_in_flight_healing_and_blocks_subsequent_auto_heal \\.\\.\\. ok)(?=[\\s\\S]*stale_session_gen_is_rejected_while_matching_attempt_records_success \\.\\.\\. ok)(?=[\\s\\S]*WP11_AC02_OK)",
+      "summary": "inspector-app SessionSupervisor 状态机离线单测全绿：覆盖 [200, 500, 1000]ms 指数退避、主动断开取消、陈旧 session_gen/heal_gen 拦截、首跳自愈成功与 3 次耗尽干净收口"
+    },
+    {
+      "id": "wp11-real-device-bench",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo run --locked -p inspector-app --example bench_wp11 -- --pkg com.example.inspectordemo; echo 'WP11_AC03_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*\\[1\\] check_adb_health \\(Smart Socket\\))(?=[\\s\\S]*\\[2\\] DeviceRegistry)(?=[\\s\\S]*\\[3\\] Single-sync prepush)(?=[\\s\\S]*\\[5\\] Cold Single-Shell Deploy Breakdown:.*fallback_sync=0\\.00ms.*prepush_hit=true)(?=[\\s\\S]*\\[5b\\] /data/local/tmp cross-App reuse verified intact)(?=[\\s\\S]*\\[6\\] Live-Process Self-Heal:)(?=[\\s\\S]*\\[7\\] command_runner Smart Socket shell OK)(?=[\\s\\S]*=== WP-11 BENCH PASSED ===)(?=[\\s\\S]*WP11_AC03_OK)",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测 bench_wp11 全绿：check_adb_health < 1 ms、DeviceRegistry 热发现 < 0.2 ms、单 sync 预推幂等跳过与预推命中单 Shell 冷部署（0 fallback sync、保留 /data/local/tmp 复用）、真机闪断直连自愈与 Smart Socket 命令执行全部达标"
+    },
+    {
+      "id": "wp11-desktop-core-and-self-heal-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-04"],
+      "test": "tests/wp11-registry-and-self-healing.e2e.ts",
+      "args": [
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "tests/adb-command-center.e2e.ts",
+        "tests/desktop-inspector.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/wp11-registry-and-self-healing\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*tests/adb-command-center\\.e2e\\.ts)(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*21 passed)",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测通过 4 套桌面 E2E（21/21）：涵盖 WP-11 工作区存活闪断自动自愈恢复会话与快照、Smart Socket 命令中心执行与中止、WP-02 强杀 App 后网络窗断连保活及主工作区全链路零回归"
+    },
+    {
+      "id": "wp11-check-project-ci",
+      "mode": "command",
+      "ac_ids": ["AC-05"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; grep -q 'DeviceRegistry' docs/adr/0002-direct-adb-smart-socket-with-cli-fallback.md; grep -q 'DeviceRegistry' docs/architecture.md; grep -q 'SessionSupervisor\\|supervisor\\.rs' docs/architecture.md; CI=true ./scripts/check-project.sh; echo 'WP11_AC05_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[1-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP11_AC05_OK)",
+      "summary": "CI=true ./scripts/check-project.sh (--locked) 全绿：全仓 Rust 生产文件 < 1,000 行、Cargo.lock 零新增外部 crate、版本号保持 3.4.1、ADR-0002 与 architecture.md 同步更新、全部 11 个冻结任务与 E2E 校验通过"
+    }
+  ]
+}

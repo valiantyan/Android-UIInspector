@@ -1,6 +1,7 @@
 use super::network_export_stream::NetworkExportFormat;
 use super::screenshot::ScreenshotSurface;
 use super::source::SourceRootValidityCache;
+use super::supervisor::SessionSupervisor;
 use super::tree_model::{CachedTreeModel, SearchDebounceState};
 use crate::views::theme::GlassThemeMode;
 use gpui::{Entity, Subscription};
@@ -231,6 +232,7 @@ pub struct SessionStore {
     pub adb_restarting: bool,
     pub devices_version: u64,
     pub active_package_version: u64,
+    pub supervisor: SessionSupervisor,
 }
 
 /// Domain Store 2: Immutable `Arc<Snapshot>` / `Arc<SnapshotIndex>`, property cache, and zero-copy

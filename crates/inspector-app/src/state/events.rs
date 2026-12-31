@@ -1,6 +1,8 @@
-use super::{AppScreen, BusyOp, InspectorApp, PanelMask, StatusLevel, WakeSignal};
+use super::{AppScreen, InspectorApp, PanelMask, StatusLevel, WakeSignal};
 use gpui::{Context, Window};
-use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent, WakeCallback};
+use inspector_adb::{
+    AdbLogEntry, DeviceRegistryEvent, LogLevel, LogcatWatcher, SessionEvent, WakeCallback,
+};
 use std::sync::{Arc, mpsc};
 
 const MAX_ADB_LOGS: usize = 250;
@@ -154,27 +156,7 @@ impl InspectorApp {
                         }
                     }
                     if let Some(reason) = disconnected {
-                        this.session.session_gen = this.session.session_gen.wrapping_add(1);
-                        this.session.busy_op = BusyOp::Idle;
-                        this.event_rx = None;
-                        this.set_active_session(None, cx);
-                        this.edits.dirty_edits = false;
-                        Arc::make_mut(&mut this.edits.dirty_nodes).clear();
-                        this.edits.edit_diffs.clear();
-                        this.edits.edit_diff_seqs.clear();
-                        this.edits.pending_prop_values.clear();
-                        this.edits.show_diff_drawer = false;
-                        this.session.pending_refresh = None;
-                        this.push_adb_log(
-                            LogLevel::Error,
-                            "Session",
-                            format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
-                        );
-                        this.set_status(
-                            StatusLevel::Error,
-                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈"),
-                        );
-                        this.notify_network_signal(cx);
+                        this.handle_unexpected_disconnect(reason, window, cx);
                         dirty_mask = dirty_mask | PanelMask::ALL;
                     } else if let Some(reason) = latest_change
                         && this.session.auto_refresh
@@ -182,22 +164,35 @@ impl InspectorApp {
                         this.refresh_snapshot(Some(reason), window, cx);
                     }
 
-                    // Auto-rescan on USB hotplug / authorization changes on Launcher, and
-                    // proactively verify device online state on Workspace (critical for fallback).
-                    let mut device_changed = false;
-                    if let Some(drx) = &this.device_watch_rx {
-                        while drx.try_recv().is_ok() {
-                            device_changed = true;
+                    // Drain persistent `DeviceRegistry` incremental device/process events (<0.2ms hot read)
+                    let mut devices_changed = false;
+                    let mut changed_proc_serial: Option<String> = None;
+                    if let Some(drx) = &this.device_registry_rx {
+                        while let Ok(ev) = drx.try_recv() {
+                            match ev {
+                                DeviceRegistryEvent::DevicesChanged => {
+                                    devices_changed = true;
+                                }
+                                DeviceRegistryEvent::ProcessesChanged { serial } => {
+                                    changed_proc_serial = Some(serial);
+                                }
+                            }
                         }
                     }
-                    if device_changed {
+                    if devices_changed {
                         if this.session.screen == AppScreen::Launcher && !this.is_busy() {
-                            this.refresh_devices(cx);
+                            this.apply_registry_devices_hot(cx);
                         } else if this.session.screen == AppScreen::Workspace
-                            && this.session.session.is_some()
+                            && (this.session.session.is_some()
+                                || this.session.supervisor.is_healing())
                         {
                             this.verify_workspace_device_online(cx);
                         }
+                    } else if let Some(serial) = changed_proc_serial
+                        && this.session.screen == AppScreen::Launcher
+                        && !this.is_busy()
+                    {
+                        this.apply_registry_processes_hot(&serial, cx);
                     }
 
                     // Drain bounded batch of real-time logcat entries, re-waking if full

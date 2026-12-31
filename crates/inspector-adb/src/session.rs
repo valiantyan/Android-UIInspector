@@ -1,8 +1,14 @@
 use crate::WakeCallback;
 use crate::adb_client;
-use crate::agent_assets::{AGENT_DEX, loader_for_abi, short_hash};
+use crate::agent_assets::{AGENT_DEX, LOADER_ARM64, LOADER_ARMV7, loader_for_abi, short_hash};
 use crate::discovery::{DeviceInfo, ProcessInfo};
 use crate::fallback::capture_fallback_snapshot;
+use crate::probe_deploy::{
+    SingleShellAbiMode, agent_poll_backoff_ms, build_run_as_prefix,
+    build_single_shell_deploy_and_attach_cmd, dex_filename, format_attach_agent_invocation,
+    loader_filename, parse_need_push_abi, push_probe_pair_for_abi, validate_package_name,
+    validate_process_name,
+};
 use inspector_protocol::{
     AgentMessage, AgentRequest, FRAME_JSON, FRAME_JSON_ZLIB, FRAME_PNG, NetworkRecord,
     PROTOCOL_VERSION, PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload,
@@ -53,133 +59,24 @@ pub fn check_probe_mismatch(
     None
 }
 
+/// Phase timing breakdown captured during `connect_auto_with_breakdown` for WP-11 benchmarking.
+#[derive(Debug, Clone, Default)]
+pub struct AttachPhaseBreakdown {
+    pub reused_existing: bool,
+    pub prepush_hit: bool,
+    pub direct_probe_ms: f64,
+    pub single_shell_deploy_ms: f64,
+    pub fallback_sync_ms: f64,
+    pub wait_ready_ms: f64,
+    pub total_ms: f64,
+}
+
 enum ResponseItem {
     Message {
         msg: Box<AgentMessage>,
         png: Option<Vec<u8>>,
     },
     Error(String),
-}
-
-const MAX_PACKAGE_NAME_LEN: usize = 255;
-
-fn validate_package_name(pkg: &str) -> io::Result<()> {
-    if pkg.is_empty()
-        || pkg.len() > MAX_PACKAGE_NAME_LEN
-        || pkg.starts_with('.')
-        || pkg.ends_with('.')
-        || pkg.contains("..")
-        || !pkg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid Android package name: '{pkg}'"),
-        ));
-    }
-    Ok(())
-}
-
-/// Validates full Android process name (package plus optional `:suffix` segments) against shell injection.
-fn validate_process_name(proc_name: &str) -> io::Result<()> {
-    if proc_name.len() > MAX_PACKAGE_NAME_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Android process name exceeds {MAX_PACKAGE_NAME_LEN} bytes"),
-        ));
-    }
-    let mut parts = proc_name.split(':');
-    let Some(base) = parts.next() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Empty Android process name",
-        ));
-    };
-    validate_package_name(base)?;
-    for suffix in parts {
-        if suffix.is_empty()
-            || !suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid Android process name: '{proc_name}'"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn shell_single_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn build_run_as_prefix(base_pkg: &str, user_id: u32) -> io::Result<String> {
-    validate_package_name(base_pkg)?;
-    let quoted_base_pkg = shell_single_quote(base_pkg);
-    if user_id > 0 {
-        Ok(format!("run-as --user {user_id} {quoted_base_pkg}"))
-    } else {
-        Ok(format!("run-as {quoted_base_pkg}"))
-    }
-}
-
-fn build_fast_attach_cmd(
-    run_as_prefix: &str,
-    so_name: &str,
-    dex_name: &str,
-    socket_name: &str,
-    attach_invocation: &str,
-) -> String {
-    format!(
-        "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
-         if [ -n \"$APP_DIR\" ]; then \
-           ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-           {attach_invocation} && echo __AUI_ATTACHED__; \
-         else \
-           echo __AUI_NEED_PUSH__; \
-         fi"
-    )
-}
-
-fn build_atomic_deploy_and_attach_cmd(
-    run_as_prefix: &str,
-    so_name: &str,
-    dex_name: &str,
-    tmp_so: &str,
-    tmp_dex: &str,
-    socket_name: &str,
-    attach_invocation: &str,
-) -> String {
-    format!(
-        "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
-         ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
-         ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
-         rm -f {tmp_so} {tmp_dex}; \
-         if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
-         ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-         {attach_invocation} && echo __AUI_ATTACHED__"
-    )
-}
-
-fn format_attach_agent_invocation(pid: u32, proc_name: &str) -> io::Result<String> {
-    validate_process_name(proc_name)?;
-    let quoted_proc = shell_single_quote(proc_name);
-    Ok(format!(
-        "(cmd activity attach-agent {pid} \"$ARG\" || am attach-agent {quoted_proc} \"$ARG\")"
-    ))
 }
 
 struct RpcChannel {
@@ -198,7 +95,15 @@ impl AgentClient {
         device: &DeviceInfo,
         proc: &ProcessInfo,
         wake: Option<WakeCallback>,
-    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, ProbeHandshake)> {
+    ) -> io::Result<(
+        Self,
+        mpsc::Receiver<SessionEvent>,
+        ProbeHandshake,
+        AttachPhaseBreakdown,
+    )> {
+        let t_total = Instant::now();
+        let mut breakdown = AttachPhaseBreakdown::default();
+
         validate_process_name(&proc.package_name)?;
         let base_pkg = proc
             .package_name
@@ -208,134 +113,160 @@ impl AgentClient {
         validate_package_name(base_pkg)?;
         let socket_name = format!("aui_{}", proc.pid);
 
-        // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~4ms
+        // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~2-4ms
+        let t_direct = Instant::now();
         if let Ok((stream, handshake)) = connect_and_ping_direct(&device.serial, &socket_name) {
+            breakdown.direct_probe_ms = t_direct.elapsed().as_secs_f64() * 1000.0;
+            breakdown.reused_existing = true;
+            breakdown.prepush_hit = true;
+            breakdown.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
             let (client, rx) = Self::from_connected_stream(stream, wake)?;
-            return Ok((client, rx, handshake));
+            return Ok((client, rx, handshake, breakdown));
         }
-
-        // Probe target process bitness on 64-bit devices to pick the exact ABI first
-        let mut candidate_abis: Vec<&str> = Vec::new();
-        if device.abi == "arm64-v8a" {
-            let detected = detect_process_abi(&device.serial, proc.pid);
-            if detected == Some("armeabi-v7a") {
-                candidate_abis.push("armeabi-v7a");
-                candidate_abis.push("arm64-v8a");
-            } else {
-                candidate_abis.push("arm64-v8a");
-                if detected.is_none() {
-                    candidate_abis.push("armeabi-v7a");
-                }
-            }
-        } else {
-            candidate_abis.push(device.abi.as_str());
-        }
-
-        let mut first_err: Option<io::Error> = None;
-        for abi in candidate_abis {
-            let Some((abi_name, loader_bytes)) = loader_for_abi(abi) else {
-                first_err.get_or_insert_with(|| {
-                    io::Error::other(format!("Unsupported device ABI: '{abi}'"))
-                });
-                continue;
-            };
-            match Self::deploy_and_attach(
-                device,
-                proc,
-                base_pkg,
-                &socket_name,
-                abi_name,
-                loader_bytes,
-            ) {
-                Ok(()) => {
-                    match Self::wait_for_agent(
-                        &device.serial,
-                        &socket_name,
-                        Duration::from_millis(2400),
-                    ) {
-                        Ok((stream, handshake)) => {
-                            let (client, rx) = Self::from_connected_stream(stream, wake)?;
-                            return Ok((client, rx, handshake));
-                        }
-                        Err(e) => {
-                            first_err.get_or_insert(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-
-        Err(first_err.unwrap_or_else(|| io::Error::other("Failed to attach JVMTI agent")))
-    }
-
-    fn deploy_and_attach(
-        device: &DeviceInfo,
-        proc: &ProcessInfo,
-        base_pkg: &str,
-        socket_name: &str,
-        abi_name: &str,
-        loader_bytes: &[u8],
-    ) -> io::Result<()> {
-        let so_hash = short_hash(loader_bytes);
-        let dex_hash = short_hash(AGENT_DEX);
-        let so_name = format!("libaui_loader_{abi_name}_{so_hash}.so");
-        let dex_name = format!("aui_agent_{dex_hash}.dex");
+        breakdown.direct_probe_ms = t_direct.elapsed().as_secs_f64() * 1000.0;
 
         let run_as_prefix = build_run_as_prefix(base_pkg, proc.user_id)?;
         let attach_invocation = format_attach_agent_invocation(proc.pid, &proc.package_name)?;
+        let dex_name = dex_filename();
 
-        // Combined single-shell fast path: if matching-hash .so and .dex are already in code_cache,
-        // attach immediately in the same shell roundtrip (no extra push or attach subprocess).
-        let fast_cmd = build_fast_attach_cmd(
-            &run_as_prefix,
-            &so_name,
-            &dex_name,
+        let is_arm64_device = device.abi.trim().starts_with("arm64");
+        let so64 = loader_filename("arm64-v8a", LOADER_ARM64);
+        let so32 = loader_filename("armeabi-v7a", LOADER_ARMV7);
+
+        let primary_res = if is_arm64_device {
+            Self::single_shell_deploy_and_attach(
+                device,
+                proc,
+                &run_as_prefix,
+                SingleShellAbiMode::AutoArm64OrArmv7 {
+                    so64: &so64,
+                    so32: &so32,
+                },
+                &dex_name,
+                &socket_name,
+                &attach_invocation,
+                &mut breakdown,
+            )
+        } else {
+            let Some((abi_name, loader_bytes)) = loader_for_abi(&device.abi) else {
+                return Err(io::Error::other(format!(
+                    "Unsupported device ABI: '{}'",
+                    device.abi
+                )));
+            };
+            let so_name = loader_filename(abi_name, loader_bytes);
+            Self::single_shell_deploy_and_attach(
+                device,
+                proc,
+                &run_as_prefix,
+                SingleShellAbiMode::Fixed {
+                    abi: abi_name,
+                    so_name: &so_name,
+                },
+                &dex_name,
+                &socket_name,
+                &attach_invocation,
+                &mut breakdown,
+            )
+        };
+
+        let mut first_err: Option<io::Error> = None;
+        if let Err(err) = primary_res {
+            first_err = Some(err);
+            // Rare fallback on strict SELinux ROMs where `readlink /proc/<pid>/exe` is empty
+            // for a 32-bit process running on an arm64-v8a device.
+            if is_arm64_device {
+                match Self::single_shell_deploy_and_attach(
+                    device,
+                    proc,
+                    &run_as_prefix,
+                    SingleShellAbiMode::Fixed {
+                        abi: "armeabi-v7a",
+                        so_name: &so32,
+                    },
+                    &dex_name,
+                    &socket_name,
+                    &attach_invocation,
+                    &mut breakdown,
+                ) {
+                    Ok(()) => first_err = None,
+                    Err(e2) => {
+                        first_err.get_or_insert(e2);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        let t_wait = Instant::now();
+        let (stream, handshake) =
+            Self::wait_for_agent(&device.serial, &socket_name, Duration::from_millis(2400))?;
+        breakdown.wait_ready_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
+        breakdown.total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let (client, rx) = Self::from_connected_stream(stream, wake)?;
+        Ok((client, rx, handshake, breakdown))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn single_shell_deploy_and_attach(
+        device: &DeviceInfo,
+        proc: &ProcessInfo,
+        run_as_prefix: &str,
+        abi_mode: SingleShellAbiMode<'_>,
+        dex_name: &str,
+        socket_name: &str,
+        attach_invocation: &str,
+        breakdown: &mut AttachPhaseBreakdown,
+    ) -> io::Result<()> {
+        let cmd = build_single_shell_deploy_and_attach_cmd(
+            proc.pid,
+            run_as_prefix,
+            abi_mode,
+            dex_name,
             socket_name,
-            &attach_invocation,
+            attach_invocation,
         );
-        let fast_out =
-            adb_client::device_shell_text(&device.serial, &fast_cmd, Duration::from_secs(10))
-                .unwrap_or_default();
-        if fast_out.contains("__AUI_ATTACHED__") {
+
+        let t_shell = Instant::now();
+        let out = adb_client::device_shell_text(&device.serial, &cmd, Duration::from_secs(18))?;
+        let shell_ms = t_shell.elapsed().as_secs_f64() * 1000.0;
+
+        if out.contains("__AUI_ATTACHED__") {
+            breakdown.prepush_hit = true;
+            breakdown.single_shell_deploy_ms += shell_ms;
             return Ok(());
         }
 
-        // Push directly from embedded `&'static [u8]` via ADB `sync:SEND` (zero host temp files)
-        let tmp_so = format!("/data/local/tmp/{so_name}");
-        let tmp_dex = format!("/data/local/tmp/{dex_name}");
-        adb_client::device_sync_push(
-            &device.serial,
-            &tmp_so,
-            loader_bytes,
-            Duration::from_secs(15),
-        )?;
-        adb_client::device_sync_push(&device.serial, &tmp_dex, AGENT_DEX, Duration::from_secs(15))?;
+        // Pre-push miss (e.g., standalone `connect_auto` without `DeviceRegistry` or cleared `/data/local/tmp`):
+        // push only the missing pair over a single `sync:` stream and execute the single-shell attach.
+        if let Some(missing_abi) = parse_need_push_abi(&out) {
+            let Some((abi_name, loader_bytes)) = loader_for_abi(missing_abi) else {
+                return Err(io::Error::other(format!(
+                    "Unsupported detected ABI for on-demand push: '{missing_abi}'"
+                )));
+            };
+            let t_sync = Instant::now();
+            push_probe_pair_for_abi(&device.serial, abi_name, loader_bytes)?;
+            breakdown.fallback_sync_ms += t_sync.elapsed().as_secs_f64() * 1000.0;
 
-        // Single combined shell: atomic copy-if-missing (`chmod 555` .so, `chmod 444` .dex for
-        // Android 14+ Safer DCL), cleanup `/data/local/tmp`, and attach agent.
-        let deploy_and_attach_cmd = build_atomic_deploy_and_attach_cmd(
-            &run_as_prefix,
-            &so_name,
-            &dex_name,
-            &tmp_so,
-            &tmp_dex,
-            socket_name,
-            &attach_invocation,
-        );
-        let out = adb_client::device_shell_text(
-            &device.serial,
-            &deploy_and_attach_cmd,
-            Duration::from_secs(18),
-        )?;
-        if out.contains("__AUI_ATTACHED__") {
-            Ok(())
-        } else {
-            let detail = extract_abs_dir(&out).unwrap_or_else(|| out.trim().to_string());
-            Err(io::Error::other(format!("attach-agent failed: {detail}")))
+            let t_shell2 = Instant::now();
+            let out2 =
+                adb_client::device_shell_text(&device.serial, &cmd, Duration::from_secs(18))?;
+            breakdown.single_shell_deploy_ms +=
+                shell_ms + t_shell2.elapsed().as_secs_f64() * 1000.0;
+            if out2.contains("__AUI_ATTACHED__") {
+                return Ok(());
+            }
+            let detail = extract_abs_dir(&out2).unwrap_or_else(|| out2.trim().to_string());
+            return Err(io::Error::other(format!("attach-agent failed: {detail}")));
         }
+
+        breakdown.single_shell_deploy_ms += shell_ms;
+        let detail = extract_abs_dir(&out).unwrap_or_else(|| out.trim().to_string());
+        Err(io::Error::other(format!("attach-agent failed: {detail}")))
     }
 
     fn wait_for_agent(
@@ -344,7 +275,6 @@ impl AgentClient {
         timeout: Duration,
     ) -> io::Result<(TcpStream, ProbeHandshake)> {
         let deadline = Instant::now() + timeout;
-        let backoffs = [10u64, 15, 25, 40, 60, 80, 100];
         let mut attempt = 0usize;
         loop {
             match connect_and_ping_direct(serial, socket_name) {
@@ -353,7 +283,7 @@ impl AgentClient {
                     if Instant::now() >= deadline {
                         return Err(e);
                     }
-                    let wait_ms = backoffs[attempt.min(backoffs.len() - 1)];
+                    let wait_ms = agent_poll_backoff_ms(attempt);
                     attempt += 1;
                     thread::sleep(Duration::from_millis(wait_ms));
                 }
@@ -514,19 +444,6 @@ impl Drop for AgentClient {
     }
 }
 
-fn detect_process_abi(serial: &str, pid: u32) -> Option<&'static str> {
-    let cmd = format!("readlink /proc/{pid}/exe 2>/dev/null || true");
-    let out = adb_client::device_shell_text(serial, &cmd, Duration::from_secs(2)).ok()?;
-    let trimmed = out.trim();
-    if trimmed.contains("app_process64") {
-        Some("arm64-v8a")
-    } else if trimmed.contains("app_process32") {
-        Some("armeabi-v7a")
-    } else {
-        None
-    }
-}
-
 fn extract_abs_dir(output: &str) -> Option<String> {
     output
         .lines()
@@ -637,19 +554,30 @@ impl InspectorSession {
         proc: &ProcessInfo,
         wake: Option<WakeCallback>,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        let (session, rx, _) = Self::connect_auto_with_breakdown(device, proc, wake)?;
+        Ok((session, rx))
+    }
+
+    /// Connects and returns the attach phase timing breakdown (used by WP-11 real-device benchmarks).
+    pub fn connect_auto_with_breakdown(
+        device: &DeviceInfo,
+        proc: &ProcessInfo,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, AttachPhaseBreakdown)> {
         if device.sdk_int > 0 && device.sdk_int < 26 {
-            return Ok(Self::fallback_session(
+            let (s, rx) = Self::fallback_session(
                 device,
                 proc,
                 format!(
                     "Android API {} 低于 8.0 (API 26)，不支持 JVMTI 探针，已自动降级为只读模式",
                     device.sdk_int
                 ),
-            ));
+            );
+            return Ok((s, rx, AttachPhaseBreakdown::default()));
         }
         if proc.debuggable {
             match AgentClient::attach(device, proc, wake) {
-                Ok((client, rx, handshake)) => {
+                Ok((client, rx, handshake, breakdown)) => {
                     let expected_hash = short_hash(AGENT_DEX);
                     let probe_mismatch =
                         check_probe_mismatch(&handshake, PROTOCOL_VERSION, &expected_hash);
@@ -661,22 +589,48 @@ impl InspectorSession {
                             inner: SessionInner::Agent(client),
                         },
                         rx,
+                        breakdown,
                     ));
                 }
                 Err(err) => {
-                    return Ok(Self::fallback_session(
+                    let (s, rx) = Self::fallback_session(
                         device,
                         proc,
                         format!("自动挂载失败已降级只读: {err}"),
-                    ));
+                    );
+                    return Ok((s, rx, AttachPhaseBreakdown::default()));
                 }
             }
         }
 
-        Ok(Self::fallback_session(
+        let (s, rx) = Self::fallback_session(
             device,
             proc,
             "非 Debug 包，已自动启用纯 ADB 只读模式".to_string(),
+        );
+        Ok((s, rx, AttachPhaseBreakdown::default()))
+    }
+
+    /// Fast non-deploying direct reconnect to an already-attached probe (`localabstract:aui_<pid>`).
+    /// Fails fast (~2ms) if the process has exited instead of triggering cold deploy or fallback.
+    pub fn try_reconnect_existing(
+        device: &DeviceInfo,
+        pid: u32,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+        let socket_name = format!("aui_{pid}");
+        let (stream, handshake) = connect_and_ping_direct(&device.serial, &socket_name)?;
+        let (client, rx) = AgentClient::from_connected_stream(stream, wake)?;
+        let expected_hash = short_hash(AGENT_DEX);
+        let probe_mismatch = check_probe_mismatch(&handshake, PROTOCOL_VERSION, &expected_hash);
+        Ok((
+            Self {
+                mode: ConnectionMode::AgentAttached,
+                probe_handshake: Some(handshake),
+                probe_mismatch,
+                inner: SessionInner::Agent(client),
+            },
+            rx,
         ))
     }
 
@@ -1247,15 +1201,27 @@ mod tests {
 
     #[test]
     fn rejects_overlong_and_traversal_package_and_process_names() {
-        let max_valid = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 4));
-        assert_eq!(max_valid.len(), MAX_PACKAGE_NAME_LEN);
+        let max_valid = format!(
+            "com.{}",
+            "a".repeat(crate::probe_deploy::MAX_PACKAGE_NAME_LEN - 4)
+        );
+        assert_eq!(max_valid.len(), crate::probe_deploy::MAX_PACKAGE_NAME_LEN);
         assert!(validate_package_name(&max_valid).is_ok());
 
-        let too_long = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
-        assert_eq!(too_long.len(), MAX_PACKAGE_NAME_LEN + 1);
+        let too_long = format!(
+            "com.{}",
+            "a".repeat(crate::probe_deploy::MAX_PACKAGE_NAME_LEN - 3)
+        );
+        assert_eq!(
+            too_long.len(),
+            crate::probe_deploy::MAX_PACKAGE_NAME_LEN + 1
+        );
         assert!(validate_package_name(&too_long).is_err());
 
-        let too_long_proc = format!("{}:remote", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
+        let too_long_proc = format!(
+            "{}:remote",
+            "a".repeat(crate::probe_deploy::MAX_PACKAGE_NAME_LEN - 3)
+        );
         assert!(validate_process_name(&too_long_proc).is_err());
 
         for bad in [
@@ -1272,48 +1238,6 @@ mod tests {
                 "expected invalid package name: {bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn generates_atomic_deploy_and_fast_attach_scripts_with_safer_dcl_and_multiuser() {
-        let run_as_primary = build_run_as_prefix("com.demo.app", 0).unwrap();
-        assert_eq!(run_as_primary, "run-as 'com.demo.app'");
-        let run_as_work = build_run_as_prefix("com.demo.app", 10).unwrap();
-        assert_eq!(run_as_work, "run-as --user 10 'com.demo.app'");
-        assert!(build_run_as_prefix("com.demo;id", 0).is_err());
-
-        let attach = format_attach_agent_invocation(4321, "com.demo.app:push").unwrap();
-        let fast = build_fast_attach_cmd(
-            &run_as_primary,
-            "libaui_loader_arm64-v8a_deadbeef.so",
-            "aui_agent_cafebabe.dex",
-            "aui_4321",
-            &attach,
-        );
-        assert!(fast.contains("if [ -f code_cache/libaui_loader_arm64-v8a_deadbeef.so ] && [ -f code_cache/aui_agent_cafebabe.dex ]"));
-        assert!(fast.contains("__AUI_ATTACHED__"));
-        assert!(fast.contains("__AUI_NEED_PUSH__"));
-
-        let deploy = build_atomic_deploy_and_attach_cmd(
-            &run_as_work,
-            "libaui_loader_arm64-v8a_deadbeef.so",
-            "aui_agent_cafebabe.dex",
-            "/data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so",
-            "/data/local/tmp/aui_agent_cafebabe.dex",
-            "aui_4321",
-            &attach,
-        );
-        // Atomic copy-chmod-mv for both .so (555) and .dex (444 for Android 14+ Safer DCL) + tmp cleanup
-        assert!(deploy.contains("run-as --user 10 'com.demo.app' sh -c 'mkdir -p code_cache"));
-        assert!(deploy.contains(
-            "cp /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && chmod 555 code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && mv code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ code_cache/libaui_loader_arm64-v8a_deadbeef.so"
-        ));
-        assert!(deploy.contains(
-            "cp /data/local/tmp/aui_agent_cafebabe.dex code_cache/aui_agent_cafebabe.dex.$$ && chmod 444 code_cache/aui_agent_cafebabe.dex.$$ && mv code_cache/aui_agent_cafebabe.dex.$$ code_cache/aui_agent_cafebabe.dex"
-        ));
-        assert!(deploy.contains("rm -f /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so /data/local/tmp/aui_agent_cafebabe.dex"));
-        assert!(deploy.contains("__AUI_DEPLOY_ERR__"));
-        assert!(deploy.contains("cmd activity attach-agent 4321 \"$ARG\" || am attach-agent 'com.demo.app:push' \"$ARG\""));
     }
 
     #[test]

@@ -1,0 +1,46 @@
+[e2e-project] step=wp11-desktop-core-and-self-heal-e2e mode=desktop ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/wp11-registry-and-self-healing.e2e.ts tests/wp02-desktop-fixes.e2e.ts tests/adb-command-center.e2e.ts tests/desktop-inspector.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp11-desktop-core-and-self-heal-e2e-gqdiftaq
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2ca75-a82b-7865-a55b-e5c51bd8381e · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > opens from Launcher with curated frequent chapter and executes host devices command 1.60s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > guards destructive kill-server action and preserves long adb help output 1.07s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > executes device-scoped get-state with serial injection and toggles favorites 1.02s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > aborts a running streaming ADB command cleanly via Stop button 865ms
+ ✓ |desktop| tests/adb-command-center.e2e.ts (4 tests) 4.56s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 1.28s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.68s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.80s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 2.14s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 2.05s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.96s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 2.09s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 2.98s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 2.29s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 2.49s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.73s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=272ms, 5x refresh=[123,133,166,166,172]ms (median=166ms), filter=133ms, target_pss=62416KB->75362KB, host_rss=118000KB->148320KB (delta=30320KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 3.45s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 26.95s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 2.57s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 2.98s
+stderr | |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 3.63s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 9.17s
+   ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts > WP-11 DeviceRegistry, Smart Socket command runner, and SessionSupervisor self-healing > auto-heals workspace session and refreshes snapshot after unexpected live-process disconnect 2.10s
+   ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts > WP-11 DeviceRegistry, Smart Socket command runner, and SessionSupervisor self-healing > executes ADB Command Center Smart Socket shell command and preserves launcher registry metadata 1.81s
+ ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts (2 tests) 3.92s
+
+ Test Files  4 passed (4)
+      Tests  21 passed (21)
+   Start at  12:57:18
+   Duration  44.75s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=21 passed=21 failed=0 flaky=0 skipped=0 interrupted=0

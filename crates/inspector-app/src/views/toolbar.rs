@@ -57,6 +57,13 @@ impl Render for ToolbarPanel {
                 p.amber_soft_border,
                 p.amber_text,
             ),
+            None if app.session.supervisor.is_healing() => (
+                "自动重连中...",
+                p.amber,
+                p.amber_soft_bg,
+                p.amber_soft_border,
+                p.amber_text,
+            ),
             None => (
                 "连接已断开",
                 p.red,

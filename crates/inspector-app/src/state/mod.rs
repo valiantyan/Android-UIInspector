@@ -12,6 +12,7 @@ mod session;
 mod snapshot;
 pub mod source;
 pub mod stores;
+pub mod supervisor;
 pub mod tree_model;
 
 pub use adb_commands::{
@@ -42,15 +43,14 @@ use gpui_component::Root;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
-    AdbLogEntry, ConnectionMode, InspectorSession, LogLevel, LogcatWatcher, SessionEvent,
-    set_custom_adb_path, watch_device_changes_with_wake,
+    AdbLogEntry, ConnectionMode, DeviceRegistry, DeviceRegistryEvent, InspectorSession, LogLevel,
+    LogcatWatcher, SessionEvent, set_custom_adb_path,
 };
 use inspector_source::SourceConfig;
 use render_profiler::{embed_cached_bar, embed_cached_fill};
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use tree_model::{
     CachedTreeModel, DebounceDecision, SearchDebounceState, TREE_SEARCH_DEBOUNCE,
@@ -67,9 +67,9 @@ pub struct InspectorApp {
     pub status_log: StatusLogStore,
     pub config: SourceConfigStore,
 
-    // Background watchers & async wakeup pump (0 forwarding OS threads)
-    pub(crate) device_watch_stop: Arc<AtomicBool>,
-    pub(crate) device_watch_rx: Option<mpsc::Receiver<()>>,
+    // Persistent DeviceRegistry & async wakeup pump (0 forwarding OS threads)
+    pub(crate) device_registry: Option<Arc<DeviceRegistry>>,
+    pub(crate) device_registry_rx: Option<mpsc::Receiver<DeviceRegistryEvent>>,
     pub(crate) event_rx: Option<mpsc::Receiver<SessionEvent>>,
     pub(crate) logcat_watcher: Option<LogcatWatcher>,
     pub(crate) logcat_serial: Option<String>,
@@ -615,13 +615,13 @@ impl InspectorApp {
             set_custom_adb_path(Some(adb.clone()));
         }
         let (wake_tx, wake_rx) = async_channel::bounded(1);
-        let device_watch_stop = Arc::new(AtomicBool::new(false));
-        let device_watch_rx = start_background.then(|| {
-            watch_device_changes_with_wake(
-                device_watch_stop.clone(),
-                Some(events::make_wake_callback(wake_tx.clone())),
-            )
-        });
+        let (device_registry, device_registry_rx) = if start_background {
+            let (reg, rx) =
+                DeviceRegistry::start(Some(events::make_wake_callback(wake_tx.clone())));
+            (Some(reg), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let canvas_hover = cx.new(|_| CanvasHoverState::default());
         let canvas_overlay_geom = Rc::new(Cell::new(CanvasOverlayGeometry::default()));
@@ -721,6 +721,7 @@ impl InspectorApp {
                 adb_restarting: false,
                 devices_version: 0,
                 active_package_version: 0,
+                supervisor: supervisor::SessionSupervisor::default(),
             },
             snapshot: SnapshotStore::default(),
             selection: SelectionStore {
@@ -763,8 +764,8 @@ impl InspectorApp {
                 glass_theme,
                 theme_version: 0,
             },
-            device_watch_stop,
-            device_watch_rx,
+            device_registry,
+            device_registry_rx,
             event_rx: None,
             logcat_watcher: None,
             logcat_serial: None,
@@ -815,7 +816,7 @@ impl InspectorApp {
         if start_background {
             app.refresh_installed_ides_async(cx);
             app.refresh_source_root_validity(false, cx);
-            app.run_adb_health_check(window, cx, true);
+            app.run_startup_pipeline(cx);
             app.start_event_pump(window, cx);
         }
         app
@@ -824,7 +825,9 @@ impl InspectorApp {
 
 impl Drop for InspectorApp {
     fn drop(&mut self) {
-        self.device_watch_stop.store(true, Ordering::Release);
+        if let Some(reg) = &self.device_registry {
+            reg.stop();
+        }
     }
 }
 

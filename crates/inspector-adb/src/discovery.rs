@@ -2,7 +2,8 @@ use crate::WakeCallback;
 use crate::adb_client;
 use std::collections::HashSet;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -209,50 +210,142 @@ fn resolve_adb_binary() -> PathBuf {
     PathBuf::from(adb_exe_name())
 }
 
-/// Verifies that `adb` is runnable (`adb version`) and its daemon responds (`adb devices`).
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Verifies that the local ADB daemon responds (`host:version` Smart Socket first, ~0.15ms) and
+/// an executable `adb` binary exists via `stat()`/`PATH`, falling back to CLI startup/diagnostics
+/// only when the Smart Socket probe fails (e.g. `ConnectionRefused`).
 pub fn check_adb_health() -> AdbHealthReport {
+    check_adb_health_at(adb_client::adb_server_addr())
+}
+
+/// Like [`check_adb_health`], targeting an explicit ADB server socket address (used by loopback
+/// unit tests to exercise Smart Socket fast path and `ConnectionRefused` CLI fallback).
+pub fn check_adb_health_at(addr: SocketAddr) -> AdbHealthReport {
+    let is_default_addr = addr == adb_client::adb_server_addr();
     let searched_paths = adb_search_candidates();
     let bin = adb_binary();
-    let binary_path = if bin.is_file() {
-        Some(bin.clone())
-    } else {
-        None
-    };
+    let binary_path = is_executable_file(&bin).then(|| bin.clone());
+    check_adb_health_with_cli(
+        addr,
+        is_default_addr,
+        searched_paths,
+        bin,
+        binary_path,
+        run_adb_text_timeout,
+    )
+}
 
-    let version_out = match run_adb_text_timeout(&["version"], Duration::from_secs(5)) {
-        Ok(out) => out,
-        Err(err) => {
-            return AdbHealthReport {
-                binary_path,
-                binary_ok: false,
-                version_text: None,
+fn check_adb_health_with_cli<F>(
+    addr: SocketAddr,
+    is_default_addr: bool,
+    searched_paths: Vec<PathBuf>,
+    bin: PathBuf,
+    binary_path: Option<PathBuf>,
+    mut run_cli: F,
+) -> AdbHealthReport
+where
+    F: FnMut(&[&str], Duration) -> io::Result<String>,
+{
+    // Fast path: direct Smart Socket `host:version` (~0.15ms) + `stat()` binary check (0 CLI forks)
+    match adb_client::host_version_at(addr, Duration::from_millis(800), false) {
+        Ok(ver) => {
+            if let Some(path) = binary_path {
+                return AdbHealthReport {
+                    binary_path: Some(path),
+                    binary_ok: true,
+                    version_text: Some(format!(
+                        "Android Debug Bridge server 1.0.{ver} (Smart Socket)"
+                    )),
+                    server_ok: true,
+                    searched_paths,
+                    error: None,
+                };
+            }
+            // Daemon responded, but `stat()` did not find `adb` on search paths: fall back to CLI check
+            match run_cli(&["version"], Duration::from_secs(5)) {
+                Ok(out) => AdbHealthReport {
+                    binary_path: Some(bin),
+                    binary_ok: true,
+                    version_text: parse_adb_version_line(&out)
+                        .or_else(|| Some(format!("Android Debug Bridge server 1.0.{ver}"))),
+                    server_ok: true,
+                    searched_paths,
+                    error: None,
+                },
+                Err(err) => AdbHealthReport {
+                    binary_path: None,
+                    binary_ok: false,
+                    version_text: None,
+                    server_ok: true,
+                    searched_paths,
+                    error: Some(err.to_string()),
+                },
+            }
+        }
+        Err(sock_err) => {
+            // Direct socket probe failed (e.g. ConnectionRefused): fall back to CLI diagnostics
+            let version_out = match run_cli(&["version"], Duration::from_secs(5)) {
+                Ok(out) => out,
+                Err(err) => {
+                    return AdbHealthReport {
+                        binary_path,
+                        binary_ok: false,
+                        version_text: None,
+                        server_ok: false,
+                        searched_paths,
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+            let version_text = parse_adb_version_line(&version_out);
+
+            if sock_err.kind() == io::ErrorKind::ConnectionRefused {
+                let _ = run_cli(&["start-server"], Duration::from_secs(8));
+                if let Ok(ver) = adb_client::host_version_at(addr, Duration::from_secs(3), false) {
+                    return AdbHealthReport {
+                        binary_path: binary_path.or(Some(bin)),
+                        binary_ok: true,
+                        version_text: version_text
+                            .or_else(|| Some(format!("Android Debug Bridge server 1.0.{ver}"))),
+                        server_ok: true,
+                        searched_paths,
+                        error: None,
+                    };
+                }
+            }
+
+            if is_default_addr && run_cli(&["devices"], Duration::from_secs(8)).is_ok() {
+                return AdbHealthReport {
+                    binary_path: binary_path.or(Some(bin)),
+                    binary_ok: true,
+                    version_text,
+                    server_ok: true,
+                    searched_paths,
+                    error: None,
+                };
+            }
+
+            AdbHealthReport {
+                binary_path: binary_path.or(Some(bin)),
+                binary_ok: true,
+                version_text,
                 server_ok: false,
                 searched_paths,
-                error: Some(err.to_string()),
-            };
+                error: Some(sock_err.to_string()),
+            }
         }
-    };
-    let version_text = parse_adb_version_line(&version_out);
-
-    match adb_client::host_version(Duration::from_secs(5))
-        .or_else(|_| run_adb_text_timeout(&["devices"], Duration::from_secs(8)).map(|_| 0))
-    {
-        Ok(_) => AdbHealthReport {
-            binary_path: binary_path.or(Some(bin)),
-            binary_ok: true,
-            version_text,
-            server_ok: true,
-            searched_paths,
-            error: None,
-        },
-        Err(err) => AdbHealthReport {
-            binary_path: binary_path.or(Some(bin)),
-            binary_ok: true,
-            version_text,
-            server_ok: false,
-            searched_paths,
-            error: Some(err.to_string()),
-        },
     }
 }
 
@@ -892,5 +985,97 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn check_adb_health_at_uses_smart_socket_first_with_zero_cli_spawn_and_falls_back_on_refused() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Smart Socket fast path: host:version succeeds -> 0 CLI invocations
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let len = usize::from_str_radix(std::str::from_utf8(&len_buf).unwrap(), 16).unwrap();
+            let mut cmd = vec![0u8; len];
+            sock.read_exact(&mut cmd).unwrap();
+            assert_eq!(String::from_utf8(cmd).unwrap(), "host:version");
+            sock.write_all(b"OKAY00040029").unwrap();
+        });
+
+        let cli_calls = AtomicUsize::new(0);
+        let report = check_adb_health_with_cli(
+            addr,
+            false,
+            vec![PathBuf::from("/usr/bin/adb")],
+            PathBuf::from("/usr/bin/adb"),
+            Some(PathBuf::from("/usr/bin/adb")),
+            |_, _| {
+                cli_calls.fetch_add(1, Ordering::SeqCst);
+                panic!("CLI must not be invoked when Smart Socket host:version succeeds");
+            },
+        );
+        server.join().unwrap();
+        assert!(report.is_ready());
+        assert_eq!(cli_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            report
+                .version_text
+                .as_deref()
+                .is_some_and(|v| v.contains("1.0.41") && v.contains("Smart Socket"))
+        );
+
+        // 2. ConnectionRefused fallback path: runs CLI `version` -> `start-server`, then re-probes
+        // Port 1 on loopback is never allocated as an ephemeral port by parallel tests, so it
+        // deterministically returns ECONNREFUSED without port-reuse races.
+        let dead_addr = SocketAddr::from(([127, 0, 0, 1], 1));
+
+        let mut invoked: Vec<Vec<String>> = Vec::new();
+        let report_refused = check_adb_health_with_cli(
+            dead_addr,
+            false,
+            vec![PathBuf::from("/usr/bin/adb")],
+            PathBuf::from("/usr/bin/adb"),
+            Some(PathBuf::from("/usr/bin/adb")),
+            |args, _| {
+                invoked.push(args.iter().map(|s| (*s).to_string()).collect());
+                match args {
+                    ["version"] => Ok("Android Debug Bridge version 1.0.41\n".into()),
+                    ["start-server"] => Ok(String::new()),
+                    _ => Err(io::Error::other("unexpected cli call")),
+                }
+            },
+        );
+        assert_eq!(
+            invoked,
+            vec![
+                vec!["version".to_string()],
+                vec!["start-server".to_string()]
+            ]
+        );
+        assert!(report_refused.binary_ok);
+        assert!(!report_refused.server_ok);
+        assert!(!report_refused.is_ready());
+        assert!(report_refused.error.is_some());
+
+        // 3. Direct public `check_adb_health_at` against loopback mock server succeeds fast
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = thread::spawn(move || {
+            let (mut sock, _) = listener2.accept().unwrap();
+            let mut hdr = [0u8; 4];
+            sock.read_exact(&mut hdr).unwrap();
+            let len = usize::from_str_radix(std::str::from_utf8(&hdr).unwrap(), 16).unwrap();
+            let mut cmd = vec![0u8; len];
+            sock.read_exact(&mut cmd).unwrap();
+            sock.write_all(b"OKAY00040029").unwrap();
+        });
+        let pub_report = check_adb_health_at(addr2);
+        server2.join().unwrap();
+        assert!(pub_report.server_ok);
     }
 }

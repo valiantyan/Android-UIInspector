@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0011-wp11-device-registry-and-self-healing",
+  "executed_at": "2026-12-31T04:58:29Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "inspector-adb 离线单测全绿（45/45）：覆盖 check_adb_health_at Smart Socket 首查与回退、DeviceRegistry 回环 track-devices-l/静态 getprop/track-jdwp 增量与离线清理/<0.2ms 热读、单 Shell 冷部署（去 rm -f、chmod 555/444、多用户、防注入）与紧凑轮询、以及 command_runner Smart Socket 路由/流式/中止/二进制落盘/serial 防注入"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "inspector-app SessionSupervisor 状态机离线单测全绿：覆盖 [200, 500, 1000]ms 指数退避、主动断开取消、陈旧 session_gen/heal_gen 拦截、首跳自愈成功与 3 次耗尽干净收口"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测 bench_wp11 全绿：check_adb_health < 1 ms、DeviceRegistry 热发现 < 0.2 ms、单 sync 预推幂等跳过与预推命中单 Shell 冷部署（0 fallback sync、保留 /data/local/tmp 复用）、真机闪断直连自愈与 Smart Socket 命令执行全部达标"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测通过 4 套桌面 E2E（21/21）：涵盖 WP-11 工作区存活闪断自动自愈恢复会话与快照、Smart Socket 命令中心执行与中止、WP-02 强杀 App 后网络窗断连保活及主工作区全链路零回归"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "CI=true ./scripts/check-project.sh (--locked) 全绿：全仓 Rust 生产文件 < 1,000 行、Cargo.lock 零新增外部 crate、版本号保持 3.4.1、ADR-0002 与 architecture.md 同步更新、全部 11 个冻结任务与 E2E 校验通过"
+    }
+  ]
+}

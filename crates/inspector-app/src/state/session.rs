@@ -18,6 +18,7 @@ impl InspectorApp {
     }
 
     pub(super) fn clear_workspace_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session.supervisor.mark_user_cancelled();
         self.session.session_gen = self.session.session_gen.wrapping_add(1);
         self.session.busy_op = BusyOp::Idle;
         self.set_active_session(None, cx);
@@ -88,6 +89,7 @@ impl InspectorApp {
             return;
         };
 
+        self.session.supervisor.mark_user_cancelled();
         self.session.session_gen = self.session.session_gen.wrapping_add(1);
         let epoch = self.session.session_gen;
         self.session.busy_op = BusyOp::Connecting;
@@ -98,9 +100,15 @@ impl InspectorApp {
         self.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
 
         let serial = device.serial.clone();
+        let registry = self.device_registry.clone();
         let wake_cb = make_wake_callback(self.wake_tx.clone());
         let task = cx.background_executor().spawn(async move {
-            let procs = list_processes(&serial)?;
+            let procs = match registry {
+                Some(reg) => reg
+                    .refresh_processes_now(&serial)
+                    .or_else(|_| list_processes(&serial))?,
+                None => list_processes(&serial)?,
+            };
             let proc = procs
                 .into_iter()
                 .find(|p| p.debuggable && p.package_name == target_pkg)
@@ -126,6 +134,7 @@ impl InspectorApp {
                 match res {
                     Ok((proc, session, rx, prepared)) => {
                         let session_ref = session.clone();
+                        this.session.supervisor.on_session_connected();
                         this.set_active_session(Some(session), cx);
                         this.sync_auto_refresh_to_session(cx);
                         this.event_rx = Some(rx);
@@ -189,6 +198,7 @@ impl InspectorApp {
             return;
         };
 
+        self.session.supervisor.mark_user_cancelled();
         self.session.selected_process_idx = Some(idx);
         self.session.last_connected_pkg = Some(proc.package_name.clone());
         self.session.session_gen = self.session.session_gen.wrapping_add(1);
@@ -233,6 +243,7 @@ impl InspectorApp {
                         let session_ref = session.clone();
                         match snap_res {
                             Ok(prepared) => {
+                                this.session.supervisor.on_session_connected();
                                 this.set_active_session(Some(session), cx);
                                 this.sync_auto_refresh_to_session(cx);
                                 this.event_rx = Some(rx);

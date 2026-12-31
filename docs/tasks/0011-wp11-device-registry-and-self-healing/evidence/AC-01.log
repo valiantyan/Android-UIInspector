@@ -1,0 +1,65 @@
+[e2e-project] step=wp11-adb-unit-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-adb -- --nocapture; echo '"'"'WP11_AC01_OK'"'"''
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.63s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 45 tests
+test command_catalog::tests::build_command_args_enforces_required_params ... ok
+test command_catalog::tests::build_command_args_injects_serial_only_for_non_host_commands ... ok
+test command_catalog::tests::catalog_has_unique_ids_and_covers_official_adb_subcommands ... ok
+test command_catalog::tests::detects_destructive_raw_commands_without_false_positives ... ok
+test command_catalog::tests::featured_commands_and_book_labels_are_valid_and_unique ... ok
+test command_catalog::tests::format_preview_and_strip_serial_preserve_quoting ... ok
+test command_catalog::tests::parse_raw_adb_input_handles_quotes_leading_adb_and_serial_rules ... ok
+test command_runner::tests::terminal_shell_cmd_rejects_newline_and_control_serials_and_omits_posix_quotes_on_windows ... ok
+test command_runner_socket::tests::classifies_smart_socket_routes_keeps_cli_commands_on_cli_and_blocks_injected_serials ... ok
+test adb_client::tests::device_track_jdwp_once_and_shell_call_production_functions ... ok
+test adb_client::tests::host_version_and_query_call_production_wire_logic_including_fail_and_invalid_replies ... ok
+test discovery::tests::adb_health_report_and_version_parsing ... ok
+test adb_client::tests::device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors ... ok
+test discovery::tests::parses_adb_devices_and_processes ... ok
+test discovery::tests::track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread ... ok
+test discovery::tests::validates_wireless_adb_endpoints_and_rejects_malformed_or_flag_inputs ... ok
+test fallback::tests::extracts_interaction_state_content_desc_and_package_from_uiautomator_xml ... ok
+test discovery::tests::check_adb_health_at_uses_smart_socket_first_with_zero_cli_spawn_and_falls_back_on_refused ... ok
+test fallback::tests::parses_uiautomator_hierarchy_and_strips_illegal_control_chars ... ok
+test fallback::tests::handles_empty_multi_window_deep_hierarchies_and_png_headers ... ok
+test fallback::tests::rejects_malformed_xml_and_handles_bounds_and_escaped_attributes ... ok
+test logcat::tests::classifies_crash_and_agent_lines ... ok
+test logcat::tests::classifies_all_v_time_log_levels_crash_keywords_and_pid_edges ... ok
+test logcat::tests::extracts_stack_fqcn_for_app_frames_and_filters_framework_frames ... ok
+test logcat::tests::logcat_filter_includes_aui_agent_net_and_classifies_v_time_lines ... ok
+test probe_deploy::tests::compact_poll_backoff_sequence_starts_with_5_5_10_15_20_and_clamps ... ok
+test logcat::tests::spawn_reader_invokes_wake_callback_directly_without_bridge_thread ... ok
+test probe_deploy::tests::rejects_invalid_and_overlong_package_and_process_names ... ok
+test probe_deploy::tests::single_shell_deploy_script_preserves_safer_dcl_no_rm_f_multiuser_and_abi_detect ... ok
+test session::tests::check_probe_mismatch_detects_version_and_hash_drift ... ok
+test session::tests::connect_auto_degrades_offline_for_api_below_26_and_release_apps ... ok
+test command_runner::tests::child_cleanup_guard_kills_and_reaps_child_on_drop ... ok
+test session::tests::control_commands_surface_agent_error_and_reset_property_roundtrips ... ok
+test session::tests::rejects_overlong_and_traversal_package_and_process_names ... ok
+test session::tests::handles_ping_interleaved_events_and_compressed_replies_over_loopback ... ok
+test session::tests::validates_package_names_and_extracts_abs_dir ... ok
+test command_runner::tests::captures_binary_output_directly_to_file ... ok
+test command_runner::tests::streams_stdout_and_stderr_lines_and_reports_exit_code ... ok
+test probe_deploy::tests::prepush_uses_single_sync_stream_and_skips_matching_existing_files ... ok
+test command_runner::tests::cancels_long_running_process_promptly ... ok
+test discovery::tests::pipe_collector_returns_without_deadlock_when_grandchild_holds_stdout ... ok
+test device_registry::tests::registry_tracks_devices_l_caches_static_getprop_streams_jdwp_and_cleans_up_offline_device ... ok
+test adb_client::tests::write_adb_cmd_rejects_oversized_payload_and_distinguishes_disconnect_from_timeout ... ok
+test command_runner_socket::tests::smart_socket_streams_devices_shell_v2_and_cancels_streaming_logcat_promptly ... ok
+test session::tests::rpc_distinguishes_disconnected_from_timed_out ... ok
+
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+   Doc-tests inspector_adb
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+WP11_AC01_OK
+
+[e2e-project] exit_code=0
