@@ -43,3 +43,6 @@ pub use session::{
     check_probe_mismatch,
 };
 pub use transport_v2::{NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
+
+#[doc(hidden)]
+pub use transport_v2::MuxClient;

@@ -158,7 +158,8 @@ struct MuxOutbox {
     closed: bool,
 }
 
-pub(crate) struct MuxClient {
+#[doc(hidden)]
+pub struct MuxClient {
     next_req_id: AtomicU32,
     inflight: Arc<Mutex<HashMap<u32, mpsc::Sender<InflightEvent>>>>,
     cancelled_reqs: Arc<Mutex<HashSet<u32>>>,
@@ -169,7 +170,8 @@ pub(crate) struct MuxClient {
 }
 
 impl MuxClient {
-    pub(crate) fn from_connected_stream(
+    #[doc(hidden)]
+    pub fn from_connected_stream(
         stream: TcpStream,
         wake: Option<WakeCallback>,
     ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
@@ -593,7 +595,8 @@ impl MuxClient {
         Ok((req_id, rx))
     }
 
-    pub(crate) fn request_json(
+    #[doc(hidden)]
+    pub fn request_json(
         &self,
         req: &AgentRequest,
         high_prio: bool,
@@ -757,7 +760,8 @@ impl MuxClient {
         }
     }
 
-    pub(crate) fn fetch_snapshot_progressive(
+    #[doc(hidden)]
+    pub fn fetch_snapshot_progressive(
         &self,
         property_node_id: Option<u64>,
         include_screenshot: bool,
@@ -908,7 +912,8 @@ impl MuxClient {
         }
     }
 
-    pub(crate) fn close_sync(&self) {
+    #[doc(hidden)]
+    pub fn close_sync(&self) {
         self.closed.store(true, Ordering::Release);
         let (lock, cv) = &*self.outbox;
         if let Ok(mut q) = lock.lock() {
@@ -928,410 +933,7 @@ impl Drop for MuxClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inspector_protocol::{
-        FLAG_HAS_FOLLOWUP, NO_IDX, NodeBuildInput, NodeKind, PropertyGroup, Rect, SnapshotBuilder,
-        WindowKind, encode_delta_snapshot_bin, encode_snapshot_bin,
-    };
-    use std::io::Write;
     use std::net::TcpListener;
-    use std::time::Instant;
-
-    struct TokenBucketWriter<W: Write> {
-        inner: W,
-        bytes_per_sec: f64,
-        next_ready: Instant,
-    }
-
-    impl<W: Write> TokenBucketWriter<W> {
-        fn new(inner: W, bytes_per_sec: f64) -> Self {
-            Self {
-                inner,
-                bytes_per_sec,
-                next_ready: Instant::now(),
-            }
-        }
-    }
-
-    impl<W: Write> Write for TokenBucketWriter<W> {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let n = self.inner.write(buf)?;
-            let wire_time = Duration::from_secs_f64(n as f64 / self.bytes_per_sec);
-            let now = Instant::now();
-            // Leaky-bucket pacing: cap idle burst credit at 0 and avoid macOS nanosleep
-            // timer-coalescing oversleep (which can stretch a 2.35ms sleep to 10ms+ on busy CI VMs).
-            let target = self.next_ready.max(now) + wire_time;
-            self.next_ready = target;
-            loop {
-                let current = Instant::now();
-                if current >= target {
-                    break;
-                }
-                let rem = target - current;
-                if rem > Duration::from_millis(1) {
-                    thread::sleep(Duration::from_micros(250));
-                } else {
-                    thread::yield_now();
-                }
-            }
-            Ok(n)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush()
-        }
-    }
-
-    /// Throttled 13.6 MB/s (USB 2.0 ADB measured bandwidth) loopback mixed load stress test:
-    /// - Heavy Bulk responses (256 KB each, chunked at 32 KB with high-prio yield between chunks)
-    /// - Concurrent high-priority `GetNodeProperties` requests -> P99 < 6 ms!
-    /// - Single-request timeout -> sends 12B `CancelReq`, 0 session disconnects, live RPCs continue!
-    #[test]
-    fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_without_disconnect()
-     {
-        const USB_BYTES_PER_SEC: f64 = 13.6 * 1024.0 * 1024.0;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let cancels_received = Arc::new(Mutex::new(Vec::<u32>::new()));
-        let cancels_srv = cancels_received.clone();
-
-        let server = thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            let _ = sock.set_nodelay(true);
-            let reader_sock = sock.try_clone().unwrap();
-
-            let outbox = Arc::new((Mutex::new(MuxOutbox::default()), Condvar::new()));
-            let outbox_w = outbox.clone();
-            let cancelled = Arc::new(Mutex::new(HashSet::<u32>::new()));
-            let cancelled_w = cancelled.clone();
-
-            // Server MuxWriter throttled to exact 13.6 MB/s with 32 KB Bulk chunk preemption
-            let writer_thread = thread::spawn(move || {
-                let mut writer = TokenBucketWriter::new(sock, USB_BYTES_PER_SEC);
-                let (lock, cv) = &*outbox_w;
-                loop {
-                    let next = {
-                        let mut q = lock.lock().unwrap();
-                        while q.high_prio.is_empty() && q.bulk.is_empty() && !q.closed {
-                            q = cv.wait(q).unwrap();
-                        }
-                        if q.closed && q.high_prio.is_empty() && q.bulk.is_empty() {
-                            break;
-                        }
-                        if let Some(hp) = q.high_prio.pop_front() {
-                            Some((hp, true))
-                        } else {
-                            q.bulk.pop_front().map(|b| (b, false))
-                        }
-                    };
-                    let Some((mut msg, is_hp)) = next else {
-                        continue;
-                    };
-                    if !is_hp && cancelled_w.lock().unwrap().contains(&msg.req_id) {
-                        continue;
-                    }
-                    if is_hp || msg.payload.len() <= MUX_BULK_CHUNK_SIZE {
-                        if write_v2_frame(
-                            &mut writer,
-                            msg.flags,
-                            msg.msg_type,
-                            msg.req_id,
-                            &msg.payload,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    } else {
-                        let rem = msg.payload.len() - msg.offset;
-                        let n = rem.min(MUX_BULK_CHUNK_SIZE);
-                        let more = msg.offset + n < msg.payload.len();
-                        let fl = if more {
-                            msg.flags | FLAG_MORE_FRAG
-                        } else {
-                            msg.flags & !FLAG_MORE_FRAG
-                        };
-                        if write_v2_frame(
-                            &mut writer,
-                            fl,
-                            msg.msg_type,
-                            msg.req_id,
-                            &msg.payload[msg.offset..msg.offset + n],
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                        if more {
-                            msg.offset += n;
-                            let mut q = lock.lock().unwrap();
-                            q.bulk.push_front(msg);
-                        }
-                    }
-                }
-            });
-
-            let mut reader = BufReader::new(reader_sock);
-            let mut reassembler = FragmentReassembler::new();
-            let mut snap_gen = 1u64;
-            let mut prev_snap: Option<Snapshot> = None;
-
-            while let Ok((hdr, chunk)) = read_v2_frame(&mut reader) {
-                let Ok(Some(frame)) = reassembler.push(hdr, chunk) else {
-                    continue;
-                };
-                if frame.msg_type == MSG_CANCEL_REQ {
-                    cancelled.lock().unwrap().insert(frame.req_id);
-                    cancels_srv.lock().unwrap().push(frame.req_id);
-                    continue;
-                }
-                if frame.msg_type != MSG_JSON_REQ {
-                    continue;
-                }
-                let req: AgentRequest = serde_json::from_slice(&frame.payload).unwrap();
-                match req {
-                    AgentRequest::GetNodeProperties { node_id } => {
-                        // Node 9999 simulates a stalled request that client times out & cancels
-                        if node_id == 9999 {
-                            continue;
-                        }
-                        let resp = AgentMessage::NodeProperties {
-                            node_id,
-                            found: true,
-                            properties: vec![PropertyItem {
-                                key: "alpha".into(),
-                                label: "Alpha".into(),
-                                group: PropertyGroup::Appearance,
-                                value: PropertyValue::Float(1.0),
-                                editable: true,
-                                readonly_reason: None,
-                            }],
-                        };
-                        let bytes = serde_json::to_vec(&resp).unwrap();
-                        let (lock, cv) = &*outbox;
-                        lock.lock().unwrap().high_prio.push_back(OutboundMsg {
-                            flags: FLAG_HIGH_PRIO,
-                            msg_type: MSG_JSON_RESP,
-                            req_id: frame.req_id,
-                            payload: bytes,
-                            offset: 0,
-                        });
-                        cv.notify_one();
-                    }
-                    AgentRequest::GetSnapshot {
-                        include_screenshot,
-                        base_snapshot_gen,
-                        ..
-                    } => {
-                        let mut b = SnapshotBuilder::new("com.demo.mux", 7, 1080, 2400, 3.0)
-                            .snapshot_gen(snap_gen);
-                        let w = b.begin_window(
-                            1,
-                            WindowKind::Activity,
-                            "MainActivity",
-                            Rect {
-                                left: 0,
-                                top: 0,
-                                right: 1080,
-                                bottom: 2400,
-                            },
-                        );
-                        let r = b.push_node(
-                            w,
-                            NO_IDX,
-                            0,
-                            NodeBuildInput {
-                                node_id: 1,
-                                kind: NodeKind::XmlView,
-                                class_name: "android.widget.FrameLayout",
-                                simple_name: "FrameLayout",
-                                res_id_name: None,
-                                source_layout_res: None,
-                                fragment_name: None,
-                                compose_source: None,
-                                text_preview: Some("Root"),
-                                content_desc: None,
-                                transparent_bg: false,
-                                bounds: Rect {
-                                    left: 0,
-                                    top: 0,
-                                    right: 1080,
-                                    bottom: 2400,
-                                },
-                                visible: true,
-                            },
-                            vec![],
-                        );
-                        b.finish_node(r);
-                        b.end_window(w);
-                        let snap = b.build();
-
-                        let (msg_type, tree_bytes) = if let (Some(base), Some(bg)) =
-                            (&prev_snap, base_snapshot_gen)
-                            && base.snapshot_gen == bg
-                        {
-                            (
-                                MSG_DELTA_SNAPSHOT_BIN,
-                                encode_delta_snapshot_bin(base, &snap, include_screenshot),
-                            )
-                        } else {
-                            (
-                                MSG_SNAPSHOT_BIN,
-                                encode_snapshot_bin(&snap, include_screenshot),
-                            )
-                        };
-                        prev_snap = Some(snap);
-                        snap_gen += 1;
-
-                        let tree_flags = if include_screenshot {
-                            FLAG_HAS_FOLLOWUP
-                        } else {
-                            0
-                        };
-                        let (lock, cv) = &*outbox;
-                        {
-                            let mut q = lock.lock().unwrap();
-                            q.bulk.push_back(OutboundMsg {
-                                flags: tree_flags,
-                                msg_type,
-                                req_id: frame.req_id,
-                                payload: tree_bytes,
-                                offset: 0,
-                            });
-                            if include_screenshot {
-                                // Heavy 256 KB Bulk screenshot payload (8 x 32 KB fragments)
-                                q.bulk.push_back(OutboundMsg {
-                                    flags: 0,
-                                    msg_type: MSG_SCREENSHOT_BIN,
-                                    req_id: frame.req_id,
-                                    payload: vec![0xABu8; 256 * 1024],
-                                    offset: 0,
-                                });
-                            }
-                        }
-                        cv.notify_one();
-                    }
-                    _ => {}
-                }
-            }
-            {
-                let (lock, cv) = &*outbox;
-                lock.lock().unwrap().closed = true;
-                cv.notify_all();
-            }
-            let _ = writer_thread.join();
-        });
-
-        let stream = TcpStream::connect(addr).unwrap();
-        let (client, event_rx) = MuxClient::from_connected_stream(stream, None).unwrap();
-        let client = Arc::new(client);
-
-        // 1. Verify progressive tree-then-image delivery & DeltaSnapshot on 2nd snapshot
-        let p1 = client
-            .fetch_snapshot_progressive(None, true, true, Duration::from_secs(2))
-            .unwrap();
-        assert!(!p1.used_delta);
-        let (_, shot1) = p1.into_complete(Duration::from_secs(2)).unwrap();
-        assert_eq!(shot1.len(), 256 * 1024);
-
-        let p2 = client
-            .fetch_snapshot_progressive(None, true, true, Duration::from_secs(2))
-            .unwrap();
-        assert!(p2.used_delta, "second snapshot should use DeltaSnapshot");
-        let _ = p2.into_complete(Duration::from_secs(2)).unwrap();
-
-        // 2. Flood concurrent heavy Bulk traffic (10 x 256 KB = 2.5 MB at 13.6 MB/s -> ~185ms)
-        let bulk_client = client.clone();
-        let bulk_handle = thread::spawn(move || {
-            for _ in 0..10 {
-                let p = bulk_client
-                    .fetch_snapshot_progressive(None, true, true, Duration::from_secs(3))
-                    .unwrap();
-                let (_, shot) = p.into_complete(Duration::from_secs(3)).unwrap();
-                assert_eq!(shot.len(), 256 * 1024);
-            }
-        });
-
-        // Give bulk traffic a brief head start so 32 KB chunks are actively in flight
-        thread::sleep(Duration::from_millis(8));
-
-        // 3. Concurrently fire 100 high-priority GetNodeProperties + 2 single-request timeouts
-        let mut prop_latencies_ms = Vec::with_capacity(100);
-        for i in 0..100u64 {
-            let t0 = Instant::now();
-            let msg = client
-                .request_json(
-                    &AgentRequest::GetNodeProperties { node_id: i + 1 },
-                    true,
-                    Duration::from_secs(2),
-                )
-                .unwrap();
-            let dt = t0.elapsed().as_secs_f64() * 1000.0;
-            assert!(matches!(
-                msg,
-                AgentMessage::NodeProperties { found: true, .. }
-            ));
-            prop_latencies_ms.push(dt);
-
-            if i == 25 || i == 75 {
-                let err = client
-                    .request_json(
-                        &AgentRequest::GetNodeProperties { node_id: 9999 },
-                        true,
-                        Duration::from_millis(25),
-                    )
-                    .unwrap_err();
-                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        bulk_handle.join().unwrap();
-
-        // Assert ZERO disconnects occurred despite 2 timeouts!
-        while let Ok(ev) = event_rx.try_recv() {
-            assert!(
-                !matches!(ev, SessionEvent::Disconnected { .. }),
-                "single-request timeout must NEVER disconnect session, got {ev:?}"
-            );
-        }
-
-        // Session stays 100% live after timeouts
-        let post = client
-            .request_json(
-                &AgentRequest::GetNodeProperties { node_id: 77 },
-                true,
-                Duration::from_secs(1),
-            )
-            .unwrap();
-        assert!(matches!(
-            post,
-            AgentMessage::NodeProperties { node_id: 77, .. }
-        ));
-
-        prop_latencies_ms.sort_by(|a, b| a.total_cmp(b));
-        let p50 = prop_latencies_ms[prop_latencies_ms.len() / 2];
-        let p99 = prop_latencies_ms[(prop_latencies_ms.len() * 99).div_ceil(100) - 1];
-        let max = *prop_latencies_ms.last().unwrap();
-        println!(
-            "[WP-12 Mux 13.6MB/s] GetNodeProperties under heavy Bulk: p50={p50:.2}ms, p99={p99:.2}ms, max={max:.2}ms, cancels={}",
-            cancels_received.lock().unwrap().len()
-        );
-
-        assert!(
-            p99 < 6.0,
-            "GetNodeProperties P99 under 13.6 MB/s Bulk exceeded 6ms gate: {p99:.2}ms"
-        );
-        assert_eq!(
-            cancels_received.lock().unwrap().len(),
-            2,
-            "expected exactly 2 CancelReq frames delivered to server"
-        );
-
-        client.close_sync();
-        drop(client);
-        let _ = server.join();
-    }
 
     #[test]
     fn mux_client_handles_streamed_net_history_deferred_chunks_dirty_rect_and_frame_unchanged() {
