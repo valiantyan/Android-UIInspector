@@ -122,6 +122,38 @@ impl NetworkRingBuffer {
             }
         }
     }
+
+    /// Attaches a reassembled deferred (> 256 KiB) request or response body to an existing record
+    /// while maintaining exact retained byte budget accounting.
+    pub fn apply_body_ready(&mut self, request_id: u64, is_response: bool, body: Arc<str>) -> bool {
+        let Some(prev) = self.by_id.get(&request_id) else {
+            return false;
+        };
+        let old_cost = record_body_bytes(prev);
+        let mut updated = (**prev).clone();
+        if is_response {
+            updated.response_body = Some(body);
+        } else {
+            updated.request_body = Some(body);
+        }
+        let new_cost = record_body_bytes(&updated);
+        self.total_body_bytes = self
+            .total_body_bytes
+            .saturating_sub(old_cost)
+            .saturating_add(new_cost);
+        self.by_id.insert(request_id, Arc::new(updated));
+        while self.order.len() > MAX_NETWORK_RECORDS
+            || (self.order.len() > 1 && self.total_body_bytes > MAX_NETWORK_TOTAL_BODY_BYTES)
+        {
+            if let Some(evicted_id) = self.order.pop_back()
+                && let Some(evicted) = self.by_id.remove(&evicted_id)
+            {
+                let evicted_cost = record_body_bytes(&evicted);
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(evicted_cost);
+            }
+        }
+        true
+    }
 }
 
 impl InspectorApp {
@@ -170,6 +202,38 @@ impl InspectorApp {
     pub fn upsert_network_record(&mut self, record: NetworkRecord) {
         self.network_buffer.upsert(record);
         self.network_version = self.network_version.wrapping_add(1);
+    }
+
+    pub fn apply_network_body_ready(
+        &mut self,
+        request_id: u64,
+        is_response: bool,
+        body: Arc<str>,
+    ) -> bool {
+        if self
+            .network_buffer
+            .apply_body_ready(request_id, is_response, body)
+        {
+            self.network_version = self.network_version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Promotes a deferred (> 256 KiB) network body on user click so 64 KiB chunks jump ahead.
+    pub fn prioritize_network_body(&self, request_id: u64, cx: &gpui::App) {
+        let Some(session) = self.session.session.clone() else {
+            return;
+        };
+        if !session.is_wire_v2() {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let _ = session.fetch_network_body(request_id);
+            })
+            .detach();
     }
 
     pub fn sync_network_history_from_session(&mut self, cx: &mut Context<Self>) {

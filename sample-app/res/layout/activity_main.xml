@@ -317,7 +317,22 @@
                 android:text="#0B1220 Canvas · #1E293B Surface · #38BDF8 Primary Accent"
                 android:textColor="#94A3B8"
                 android:textSize="13sp" />
+
+            <View
+                android:id="@+id/color_swatch_accent"
+                android:layout_width="match_parent"
+                android:layout_height="28dp"
+                android:layout_marginTop="10dp"
+                android:background="#38BDF8" />
         </LinearLayout>
+
+        <!-- Scrollable token feed populated at runtime for 120Hz/90Hz Fling gfxinfo benchmarks -->
+        <LinearLayout
+            android:id="@+id/token_feed_container"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical" />
 
         <!-- Hidden marker node so E2E can deterministically verify "仅可见" tree filtering -->
         <TextView

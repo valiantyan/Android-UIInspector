@@ -1,0 +1,83 @@
+[e2e-project] step=wp13-device-fling-10s-gfxinfo-delta-p95 mode=command ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo build -p inspector-app --example e2e --locked; python3 - <<'"'"'PY'"'"'
+import math, re, subprocess, time
+def adb(serial, *args):
+    return subprocess.run(['"'"'adb'"'"', '"'"'-s'"'"', serial, *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+devs = [l.split()[0] for l in subprocess.check_output(['"'"'adb'"'"', '"'"'devices'"'"'], text=True).splitlines()[1:] if '"'"'\tdevice'"'"' in l]
+assert devs, '"'"'No online adb device'"'"'
+serial = devs[0]
+pkg = '"'"'com.example.inspectordemo'"'"'
+model = adb(serial, '"'"'shell'"'"', '"'"'getprop'"'"', '"'"'ro.product.model'"'"').strip()
+m = re.search(r'"'"'(\d+)x(\d+)'"'"', adb(serial, '"'"'shell'"'"', '"'"'wm'"'"', '"'"'size'"'"'))
+w, h = int(m.group(1)), int(m.group(2))
+cx, y_bot, y_top = w // 2, int(h * 0.78), int(h * 0.24)
+def parse_fs(txt):
+    ui_ms, cpu_ms, tot_ms, in_d, hdr = [], [], [], False, None
+    for line in txt.splitlines():
+        s = line.strip()
+        if s == '"'"'---PROFILEDATA---'"'"':
+            in_d, hdr = not in_d, None
+            continue
+        if not in_d or not s: continue
+        if hdr is None and s.startswith('"'"'Flags,'"'"'):
+            hdr = [c.strip() for c in s.split('"'"','"'"') if c.strip()]
+            continue
+        if hdr is None: continue
+        parts = [p for p in s.split('"'"','"'"') if p != '"'"''"'"']
+        if len(parts) < len(hdr): continue
+        idx = {k: int(parts[i]) for i, k in enumerate(hdr)}
+        if idx.get('"'"'Flags'"'"', 1) != 0: continue
+        ui = (idx['"'"'SyncQueued'"'"'] - idx['"'"'HandleInputStart'"'"']) / 1e6
+        rt = max(0.0, (idx['"'"'SwapBuffers'"'"'] - idx['"'"'SyncStart'"'"'] - idx['"'"'DequeueBufferDuration'"'"'] - idx['"'"'QueueBufferDuration'"'"']) / 1e6)
+        tot = (idx['"'"'FrameCompleted'"'"'] - idx['"'"'IntendedVsync'"'"']) / 1e6
+        if 0.0 < ui < 500.0 and 0.0 < tot < 500.0:
+            ui_ms.append(ui); cpu_ms.append(ui + rt); tot_ms.append(tot)
+    def pct(xs, p):
+        xs = sorted(xs)
+        return xs[min(len(xs) - 1, max(0, int(math.ceil(len(xs) * p)) - 1))]
+    assert len(ui_ms) >= 60, f'"'"'Too few framestats samples: {len(ui_ms)}'"'"'
+    return len(ui_ms), pct(ui_ms, 0.50), pct(ui_ms, 0.95), pct(cpu_ms, 0.95), pct(tot_ms, 0.95)
+def fling_10s():
+    for dy0, dy1 in ((y_bot, y_top), (y_top, y_bot)):
+        adb(serial, '"'"'shell'"'"', '"'"'input'"'"', '"'"'swipe'"'"', str(cx), str(dy0), str(cx), str(dy1), '"'"'100'"'"'); time.sleep(0.75)
+    adb(serial, '"'"'shell'"'"', '"'"'dumpsys'"'"', '"'"'gfxinfo'"'"', pkg, '"'"'reset'"'"')
+    t0, i = time.monotonic(), 0
+    while time.monotonic() - t0 < 10.0:
+        dy0, dy1 = (y_bot, y_top) if i % 2 == 0 else (y_top, y_bot)
+        adb(serial, '"'"'shell'"'"', '"'"'input'"'"', '"'"'swipe'"'"', str(cx), str(dy0), str(cx), str(dy1), '"'"'100'"'"')
+        time.sleep(0.75); i += 1
+    time.sleep(0.5)
+    return parse_fs(adb(serial, '"'"'shell'"'"', '"'"'dumpsys'"'"', '"'"'gfxinfo'"'"', pkg, '"'"'framestats'"'"'))
+adb(serial, '"'"'shell'"'"', '"'"'am'"'"', '"'"'force-stop'"'"', pkg)
+adb(serial, '"'"'shell'"'"', '"'"'am'"'"', '"'"'start'"'"', '"'"'-W'"'"', '"'"'-n'"'"', f'"'"'{pkg}/.MainActivity'"'"')
+time.sleep(2.5)
+pid_before = adb(serial, '"'"'shell'"'"', '"'"'pidof'"'"', pkg).strip()
+b_n, b_u50, b_u95, b_c95, b_t95 = fling_10s()
+hold = subprocess.Popen(['"'"'target/debug/examples/e2e'"'"', '"'"'--serial'"'"', serial, '"'"'--pkg'"'"', pkg, '"'"'--hold-secs'"'"', '"'"'20'"'"'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+ready = next((l.strip() for l in hold.stdout if '"'"'AUI_HOLD_READY'"'"' in l), '"'"''"'"')
+assert ready, f'"'"'Probe hold failed: {hold.stderr.read()}'"'"'
+a_n, a_u50, a_u95, a_c95, a_t95 = fling_10s()
+out, err = hold.communicate(timeout=25)
+assert hold.returncode == 0, f'"'"'Probe hold exited {hold.returncode}: {err}'"'"'
+pid_after = adb(serial, '"'"'shell'"'"', '"'"'pidof'"'"', pkg).strip()
+assert pid_before == pid_after, f'"'"'PID changed during test: {pid_before} -> {pid_after}'"'"'
+d_ui = a_u95 - b_u95
+d_cpu = a_c95 - b_c95
+d_tot = a_t95 - b_t95
+print(f'"'"'Device={model} ({serial}) same_pid={pid_before} | {ready} | {out.strip()}'"'"')
+print(f'"'"'Baseline: frames={b_n} ui_p50={b_u50:.2f}ms ui_p95={b_u95:.2f}ms cpu_p95={b_c95:.2f}ms tot_p95={b_t95:.2f}ms'"'"')
+print(f'"'"'Attached: frames={a_n} ui_p50={a_u50:.2f}ms ui_p95={a_u95:.2f}ms cpu_p95={a_c95:.2f}ms tot_p95={a_t95:.2f}ms'"'"')
+print(f'"'"'Delta: ui_delta_p95={d_ui:+.3f}ms cpu_delta_p95={d_cpu:+.3f}ms tot_delta_p95={d_tot:+.3f}ms'"'"')
+assert d_ui < 0.5, f'"'"'UI thread Δp95 {d_ui:+.3f}ms >= 0.5ms'"'"'
+assert d_cpu < 0.5, f'"'"'App CPU (UI+RenderThread) Δp95 {d_cpu:+.3f}ms >= 0.5ms'"'"'
+print('"'"'WP13_AC05_OK'"'"')
+PY'
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s
+Device=CPH2385 (MROZOJAITKNRONRO) same_pid=24183 | AUI_HOLD_READY pid=24183 wire_v2=true | AUI_HOLD_DONE page_events=0
+Baseline: frames=106 ui_p50=1.03ms ui_p95=1.98ms cpu_p95=3.64ms tot_p95=15.36ms
+Attached: frames=106 ui_p50=1.05ms ui_p95=1.97ms cpu_p95=3.66ms tot_p95=15.53ms
+Delta: ui_delta_p95=-0.008ms cpu_delta_p95=+0.018ms tot_delta_p95=+0.178ms
+WP13_AC05_OK
+
+[e2e-project] exit_code=0

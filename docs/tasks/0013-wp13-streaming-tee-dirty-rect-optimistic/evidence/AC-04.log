@@ -1,0 +1,30 @@
+[e2e-project] step=wp13-device-dirty-rect-and-frame-unchanged-e2e mode=probe ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running `target/debug/examples/e2e --pkg com.example.inspectordemo`
+=== Android UI Inspector E2E ===
+[1] Device: CPH2385 · MROZOJAITKNRONRO (arm64-v8a · API 31)
+[2] Target: com.example.inspectordemo (PID 23663, user 0)
+[3] JVMTI attach + Pong handshake (v2, hash=32c2d2b0) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 303.3ms
+[Perf] Direct localabstract reconnect (zero adb forward): 7.2ms
+[4] Wire v2 Progressive Snapshot OK (wire_v2=true): tree=115.2ms (2964B), full=385.0ms, 1 windows, 49 nodes, screen 720x1612 @2x, shot=127KB
+[4a] Wire v2 DeltaSnapshot OK in 54.3ms: used_delta=true, wire_bytes=833B (vs full 2964B), nodes=62
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 16.3ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=45.9ms, p95=66.1ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=110.3ms, p95=129.7ms
+[5] Hit-test verified at (360, 1568)
+[6] Read-only guard verified
+[6b] Network RPC OK in 8.1ms: capturing=true, hooked_okhttp=0, buffered_records=0, with_text_body=0
+[7] Live mutation + single-node reset verified
+[7a] Compound SetPropertyAndSync verified in 129.9ms (delta=true, shot=109KB)
+[7b] Native ResetProperty single-property restore verified
+[7c] WP-13 Dirty-Rect PixelCopy(srcRect) verified in 77.6ms: rect=(0,1516 720x96), bytes=598B vs full=130405B (218.1x smaller), center=#00FF00, surface_pick=#00FF00 (ΔRGB=0)
+[7d] WP-13 FrameUnchanged (0B static skip) verified in 65.0ms
+[Perf] WindowCollector fastPath=48/49 (97%), verifyMismatches=0
+[8b] AuiAgentNet logcat tag visibility verified
+=== E2E PASSED (target PID 23663 alive) ===
+
+[e2e-project] exit_code=0

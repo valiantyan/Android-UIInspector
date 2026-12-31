@@ -10,11 +10,14 @@
 use crate::WakeCallback;
 use crate::session::SessionEvent;
 use inspector_protocol::{
-    AgentMessage, AgentRequest, FLAG_HIGH_PRIO, FLAG_MORE_FRAG, FragmentReassembler,
-    MSG_CANCEL_REQ, MSG_DELTA_SNAPSHOT_BIN, MSG_JSON_REQ, MSG_JSON_RESP, MSG_PUSH_EVENT,
-    MSG_SCREENSHOT_BIN, MSG_SNAPSHOT_BIN, MUX_BULK_CHUNK_SIZE, PropertyItem, PropertyValue,
-    Snapshot, apply_delta_snapshot_bin, decode_snapshot_bin, decode_v2_json_payload, read_v2_frame,
-    write_v2_frame,
+    AgentMessage, AgentRequest, DirtyRectPatch, FLAG_HAS_FOLLOWUP, FLAG_HIGH_PRIO, FLAG_MORE_FRAG,
+    FragmentReassembler, MSG_CANCEL_REQ, MSG_DELTA_SNAPSHOT_BIN, MSG_FRAME_UNCHANGED, MSG_JSON_REQ,
+    MSG_JSON_RESP, MSG_NET_BODY_CHUNK_BIN, MSG_NET_EVENT_BIN, MSG_NET_HISTORY_BIN, MSG_PUSH_EVENT,
+    MSG_SCREENSHOT_BIN, MSG_SCREENSHOT_DIRTY_BIN, MSG_SNAPSHOT_BIN, MUX_BULK_CHUNK_SIZE,
+    NetBodyReassembler, NetHistoryFrame, NetworkRecord, PropertyItem, PropertyValue, Rect,
+    Snapshot, apply_delta_snapshot_bin, decode_dirty_rect_bin, decode_net_body_chunk_bin,
+    decode_net_event_bin, decode_net_history_bin, decode_snapshot_bin, decode_v2_json_payload,
+    read_v2_frame, write_v2_frame,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -24,29 +27,54 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+/// Screenshot delivery variant returned asynchronously by Wire v2 snapshots or dirty-rect queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotUpdate {
+    /// Full-frame JPEG or PNG bytes.
+    Full(Vec<u8>),
+    /// 64-bit content hash matched previous frame (0-byte wire skip; reuse existing desktop surface).
+    Unchanged,
+    /// Lossless PNG dirty-rect pixel patch composited onto the current desktop surface (`ΔRGB = 0`).
+    DirtyRect(DirtyRectPatch),
+}
+
 /// Progressive snapshot response delivering the flat UI tree immediately (~4-6ms) while the
-/// optional screenshot frame arrives asynchronously on `screenshot_rx`.
+/// optional screenshot update arrives asynchronously on `screenshot_rx`.
 pub struct ProgressiveSnapshot {
     pub snapshot: Snapshot,
     pub used_delta: bool,
     pub wire_bytes: usize,
     pub req_id: u32,
-    pub screenshot_rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    pub screenshot_rx: Option<mpsc::Receiver<io::Result<ScreenshotUpdate>>>,
 }
 
 impl ProgressiveSnapshot {
-    /// Blocks until the asynchronous screenshot frame arrives (if any) and returns `(Snapshot, bytes)`.
+    /// Blocks until the asynchronous screenshot arrives (if any) and returns `(Snapshot, bytes)`.
     pub fn into_complete(self, timeout: Duration) -> io::Result<(Snapshot, Vec<u8>)> {
-        let shot = match self.screenshot_rx {
-            Some(rx) => match rx.recv_timeout(timeout) {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(e)) => return Err(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => Vec::new(),
-                Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
-            },
-            None => Vec::new(),
+        let (snap, update) = self.into_complete_update(timeout)?;
+        let shot = match update {
+            Some(ScreenshotUpdate::Full(bytes)) => bytes,
+            Some(ScreenshotUpdate::DirtyRect(patch)) => patch.data,
+            Some(ScreenshotUpdate::Unchanged) | None => Vec::new(),
         };
-        Ok((self.snapshot, shot))
+        Ok((snap, shot))
+    }
+
+    /// Blocks until the asynchronous screenshot update arrives and preserves `Full`/`Unchanged`/`DirtyRect`.
+    pub fn into_complete_update(
+        self,
+        timeout: Duration,
+    ) -> io::Result<(Snapshot, Option<ScreenshotUpdate>)> {
+        let update = match self.screenshot_rx {
+            Some(rx) => match rx.recv_timeout(timeout) {
+                Ok(Ok(u)) => Some(u),
+                Ok(Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            },
+            None => None,
+        };
+        Ok((self.snapshot, update))
     }
 }
 
@@ -110,7 +138,8 @@ pub(crate) enum InflightEvent {
         payload: Vec<u8>,
         has_followup: bool,
     },
-    Screenshot(Vec<u8>),
+    Screenshot(ScreenshotUpdate),
+    NetHistory(Vec<u8>),
     Error(String),
 }
 
@@ -261,6 +290,7 @@ impl MuxClient {
                 .spawn(move || {
                     let mut reader = BufReader::with_capacity(64 * 1024, reader_sock);
                     let mut reassembler = FragmentReassembler::new();
+                    let mut net_body_reassembler = NetBodyReassembler::new();
                     let disconnect_reason: String = loop {
                         // Purge any cancelled partial reassemblies promptly
                         if let Ok(mut cset) = cancelled_r.lock()
@@ -338,13 +368,80 @@ impl MuxClient {
                                     });
                                 }
                             }
+                            MSG_NET_EVENT_BIN => match decode_net_event_bin(&frame.payload) {
+                                Ok(ev) => {
+                                    emit_event(SessionEvent::NetworkEvent(Box::new(ev.record)));
+                                }
+                                Err(e) => break format!("Binary net event decode error: {e}"),
+                            },
+                            MSG_NET_BODY_CHUNK_BIN => {
+                                match decode_net_body_chunk_bin(&frame.payload)
+                                    .and_then(|chunk| net_body_reassembler.push(chunk))
+                                {
+                                    Ok(Some((request_id, is_response, body))) => {
+                                        emit_event(SessionEvent::NetworkBodyReady {
+                                            request_id,
+                                            is_response,
+                                            body,
+                                        });
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => break format!("Binary net body chunk error: {e}"),
+                                }
+                            }
+                            MSG_NET_HISTORY_BIN => {
+                                let has_more = (frame.flags & FLAG_HAS_FOLLOWUP) != 0;
+                                let sender = inflight_r.lock().ok().and_then(|mut m| {
+                                    if has_more {
+                                        m.get(&frame.req_id).cloned()
+                                    } else {
+                                        m.remove(&frame.req_id)
+                                    }
+                                });
+                                if let Some(tx) = sender {
+                                    let _ = tx.send(InflightEvent::NetHistory(frame.payload));
+                                }
+                            }
                             MSG_SCREENSHOT_BIN => {
                                 let sender = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id));
                                 if let Some(tx) = sender {
-                                    let _ = tx.send(InflightEvent::Screenshot(frame.payload));
+                                    let _ = tx.send(InflightEvent::Screenshot(
+                                        ScreenshotUpdate::Full(frame.payload),
+                                    ));
+                                }
+                            }
+                            MSG_SCREENSHOT_DIRTY_BIN => {
+                                let sender = inflight_r
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut m| m.remove(&frame.req_id));
+                                if let Some(tx) = sender {
+                                    match decode_dirty_rect_bin(&frame.payload) {
+                                        Ok(patch) => {
+                                            let _ = tx.send(InflightEvent::Screenshot(
+                                                ScreenshotUpdate::DirtyRect(patch),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(InflightEvent::Error(format!(
+                                                "Dirty rect decode error: {e}"
+                                            )));
+                                        }
+                                    }
+                                }
+                            }
+                            MSG_FRAME_UNCHANGED => {
+                                let sender = inflight_r
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut m| m.remove(&frame.req_id));
+                                if let Some(tx) = sender {
+                                    let _ = tx.send(InflightEvent::Screenshot(
+                                        ScreenshotUpdate::Unchanged,
+                                    ));
                                 }
                             }
                             MSG_CANCEL_REQ => {
@@ -615,17 +712,17 @@ impl MuxClient {
                     thread::Builder::new()
                         .name(format!("aui-shot-wait-{req_id}"))
                         .spawn(move || match rx.recv_timeout(Duration::from_secs(8)) {
-                            Ok(InflightEvent::Screenshot(bytes)) => {
-                                let _ = shot_tx.send(Ok(bytes));
+                            Ok(InflightEvent::Screenshot(update)) => {
+                                let _ = shot_tx.send(Ok(update));
                             }
                             Ok(InflightEvent::Error(e)) => {
                                 let _ = shot_tx.send(Err(io::Error::other(e)));
                             }
                             Ok(_) => {
-                                let _ = shot_tx.send(Ok(Vec::new()));
+                                let _ = shot_tx.send(Ok(ScreenshotUpdate::Full(Vec::new())));
                             }
                             Err(_) => {
-                                let _ = shot_tx.send(Ok(Vec::new()));
+                                let _ = shot_tx.send(Ok(ScreenshotUpdate::Full(Vec::new())));
                             }
                         })
                         .ok();
@@ -654,8 +751,8 @@ impl MuxClient {
                 ))),
             },
             InflightEvent::Error(e) => Err(io::Error::other(e)),
-            InflightEvent::Screenshot(_) => Err(io::Error::other(
-                "Received screenshot frame before snapshot tree",
+            InflightEvent::Screenshot(_) | InflightEvent::NetHistory(_) => Err(io::Error::other(
+                "Received unexpected binary frame before snapshot tree",
             )),
         }
     }
@@ -706,6 +803,7 @@ impl MuxClient {
         key: &str,
         value: PropertyValue,
         include_screenshot: bool,
+        prefer_dirty_rect: bool,
         timeout: Duration,
     ) -> io::Result<ProgressiveSnapshot> {
         let base = self.last_snapshot.lock().ok().and_then(|g| g.clone());
@@ -715,10 +813,99 @@ impl MuxClient {
             key: key.to_string(),
             value,
             include_screenshot,
+            prefer_dirty_rect,
             base_snapshot_gen: base_gen,
         };
         let (req_id, rx) = self.send_request(&req, true)?;
         self.decode_progressive_tree_response(req_id, rx, base, timeout)
+    }
+
+    pub(crate) fn fetch_dirty_screenshot(
+        &self,
+        node_id: u64,
+        dirty_rect: Option<Rect>,
+        await_frame: bool,
+        timeout: Duration,
+    ) -> io::Result<ScreenshotUpdate> {
+        let req = AgentRequest::GetDirtyScreenshot {
+            node_id,
+            dirty_rect,
+            await_frame,
+        };
+        let (req_id, rx) = self.send_request(&req, true)?;
+        match rx.recv_timeout(timeout) {
+            Ok(InflightEvent::Screenshot(update)) => Ok(update),
+            Ok(InflightEvent::Error(e)) => Err(io::Error::other(e)),
+            Ok(InflightEvent::JsonMessage(msg)) => match *msg {
+                AgentMessage::Error { message } => Err(io::Error::other(message)),
+                other => Err(io::Error::other(format!(
+                    "Unexpected reply for GetDirtyScreenshot: {other:?}"
+                ))),
+            },
+            Ok(_) => Err(io::Error::other("Unexpected frame for GetDirtyScreenshot")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.cancel_request(req_id);
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "GetDirtyScreenshot timed out",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Agent Wire v2 connection closed",
+            )),
+        }
+    }
+
+    /// Streams per-record `MSG_NET_HISTORY_BIN` frames until `HIST_FLAG_END` (or falls back to
+    /// legacy `AgentMessage::NetworkHistory` JSON when talking to older v2 probes).
+    pub(crate) fn request_network_history(
+        &self,
+        req: &AgentRequest,
+        timeout: Duration,
+    ) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
+        let (req_id, rx) = self.send_request(req, false)?;
+        let mut records = Vec::new();
+        loop {
+            match rx.recv_timeout(timeout) {
+                Ok(InflightEvent::NetHistory(payload)) => match decode_net_history_bin(&payload)? {
+                    NetHistoryFrame::Record(ev) => records.push(ev.record),
+                    NetHistoryFrame::End {
+                        capturing,
+                        hooked_okhttp_count,
+                        ..
+                    } => return Ok((records, capturing, hooked_okhttp_count)),
+                },
+                Ok(InflightEvent::JsonMessage(msg)) => match *msg {
+                    AgentMessage::NetworkHistory {
+                        records,
+                        capturing,
+                        hooked_okhttp_count,
+                    } => return Ok((records, capturing, hooked_okhttp_count)),
+                    AgentMessage::Error { message } => return Err(io::Error::other(message)),
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "Unexpected history response: {other:?}"
+                        )));
+                    }
+                },
+                Ok(InflightEvent::Error(e)) => return Err(io::Error::other(e)),
+                Ok(_) => return Err(io::Error::other("Unexpected binary frame during history")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.cancel_request(req_id);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "GetNetworkHistory timed out",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "Agent Wire v2 connection closed",
+                    ));
+                }
+            }
+        }
     }
 
     pub(crate) fn close_sync(&self) {
@@ -1129,6 +1316,166 @@ mod tests {
             cancels_received.lock().unwrap().len(),
             2,
             "expected exactly 2 CancelReq frames delivered to server"
+        );
+
+        client.close_sync();
+        drop(client);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn mux_client_handles_streamed_net_history_deferred_chunks_dirty_rect_and_frame_unchanged() {
+        use inspector_protocol::{
+            CHUNK_FLAG_FINAL, CHUNK_FLAG_RESPONSE, DIRTY_FORMAT_PNG, DirtyRectPatch, HIST_FLAG_END,
+            HIST_FLAG_RECORD, NET_FRAME_VERSION, NetworkState, RequestHeadersStage,
+            encode_dirty_rect_bin, encode_net_event_bin,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+
+            // 1. Push live MSG_NET_EVENT_BIN (deferred response body) + 2 MSG_NET_BODY_CHUNK_BIN
+            let rec = NetworkRecord {
+                request_id: 99,
+                started_at_ms: 1_700_000_000_000,
+                tz_offset_ms: 0,
+                duration_ms: Some(10),
+                state: NetworkState::Completed,
+                stack: "OkHttp".into(),
+                method: "GET".into(),
+                url: "https://example.com/big".into(),
+                request_headers: vec![],
+                request_headers_stage: RequestHeadersStage::Wire,
+                request_body: None,
+                request_body_bytes: 0,
+                request_body_truncated: false,
+                request_body_binary: false,
+                request_content_type: None,
+                status_code: Some(200),
+                status_message: Some("OK".into()),
+                response_headers: vec![],
+                response_body: None,
+                response_body_bytes: 10,
+                response_body_truncated: false,
+                response_body_binary: false,
+                response_content_type: Some("application/json".into()),
+                error: None,
+                delta_update: false,
+            };
+            let ev_payload = encode_net_event_bin(&rec, false, true).unwrap();
+            write_v2_frame(&mut sock, 0, MSG_NET_EVENT_BIN, 0, &ev_payload).unwrap();
+
+            let mut c1 = vec![NET_FRAME_VERSION, CHUNK_FLAG_RESPONSE];
+            c1.extend_from_slice(&99u64.to_be_bytes());
+            c1.extend_from_slice(&0u32.to_be_bytes());
+            c1.extend_from_slice(&10u32.to_be_bytes());
+            c1.extend_from_slice(&5u32.to_be_bytes());
+            c1.extend_from_slice(b"{\"a\":");
+            write_v2_frame(&mut sock, 0, MSG_NET_BODY_CHUNK_BIN, 0, &c1).unwrap();
+
+            let mut c2 = vec![NET_FRAME_VERSION, CHUNK_FLAG_RESPONSE | CHUNK_FLAG_FINAL];
+            c2.extend_from_slice(&99u64.to_be_bytes());
+            c2.extend_from_slice(&5u32.to_be_bytes());
+            c2.extend_from_slice(&10u32.to_be_bytes());
+            c2.extend_from_slice(&5u32.to_be_bytes());
+            c2.extend_from_slice(b"true}");
+            write_v2_frame(&mut sock, 0, MSG_NET_BODY_CHUNK_BIN, 0, &c2).unwrap();
+
+            // 2. GetNetworkHistory -> streamed MSG_NET_HISTORY_BIN record + end marker
+            let (h1, p1) = read_v2_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p1).unwrap(),
+                AgentRequest::GetNetworkHistory
+            ));
+            let mut hrec = vec![NET_FRAME_VERSION, HIST_FLAG_RECORD];
+            hrec.extend_from_slice(&ev_payload[1..]);
+            write_v2_frame(
+                &mut sock,
+                FLAG_HAS_FOLLOWUP,
+                MSG_NET_HISTORY_BIN,
+                h1.req_id,
+                &hrec,
+            )
+            .unwrap();
+            let mut hend = vec![NET_FRAME_VERSION, HIST_FLAG_END, 1];
+            hend.extend_from_slice(&2u32.to_be_bytes());
+            hend.extend_from_slice(&1u32.to_be_bytes());
+            write_v2_frame(&mut sock, 0, MSG_NET_HISTORY_BIN, h1.req_id, &hend).unwrap();
+
+            // 3. GetDirtyScreenshot #1 -> DirtyRectPatch
+            let (h2, _) = read_v2_frame(&mut sock).unwrap();
+            let dirty_bin = encode_dirty_rect_bin(&DirtyRectPatch {
+                format: DIRTY_FORMAT_PNG,
+                full_width: 864,
+                full_height: 1920,
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 50,
+                data: b"\x89PNG\r\n\x1a\n".to_vec(),
+            });
+            write_v2_frame(
+                &mut sock,
+                0,
+                MSG_SCREENSHOT_DIRTY_BIN,
+                h2.req_id,
+                &dirty_bin,
+            )
+            .unwrap();
+
+            // 4. GetDirtyScreenshot #2 -> FrameUnchanged (0B)
+            let (h3, _) = read_v2_frame(&mut sock).unwrap();
+            write_v2_frame(&mut sock, 0, MSG_FRAME_UNCHANGED, h3.req_id, &[]).unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let (client, event_rx) = MuxClient::from_connected_stream(stream, None).unwrap();
+
+        let (hist, cap, hooked) = client
+            .request_network_history(&AgentRequest::GetNetworkHistory, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].request_id, 99);
+        assert!(cap);
+        assert_eq!(hooked, 2);
+
+        let u1 = client
+            .fetch_dirty_screenshot(1, None, true, Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(u1, ScreenshotUpdate::DirtyRect(p) if p.x == 10 && p.width == 100));
+
+        let u2 = client
+            .fetch_dirty_screenshot(1, None, true, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(u2, ScreenshotUpdate::Unchanged);
+
+        let mut saw_ev = false;
+        let mut saw_body = false;
+        for _ in 0..4 {
+            if let Ok(ev) = event_rx.recv_timeout(Duration::from_millis(500)) {
+                match ev {
+                    SessionEvent::NetworkEvent(r) if r.request_id == 99 => saw_ev = true,
+                    SessionEvent::NetworkBodyReady {
+                        request_id: 99,
+                        is_response: true,
+                        body,
+                    } => {
+                        assert_eq!(body.as_ref(), "{\"a\":true}");
+                        saw_body = true;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_ev && saw_body {
+                break;
+            }
+        }
+        assert!(
+            saw_ev && saw_body,
+            "expected both NetworkEvent and NetworkBodyReady"
         );
 
         client.close_sync();

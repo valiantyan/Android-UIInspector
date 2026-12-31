@@ -40,6 +40,11 @@ pub const MSG_DELTA_SNAPSHOT_BIN: u16 = 4;
 pub const MSG_SCREENSHOT_BIN: u16 = 5;
 pub const MSG_PUSH_EVENT: u16 = 6;
 pub const MSG_CANCEL_REQ: u16 = 7;
+pub const MSG_NET_EVENT_BIN: u16 = 8;
+pub const MSG_NET_HISTORY_BIN: u16 = 9;
+pub const MSG_NET_BODY_CHUNK_BIN: u16 = 10;
+pub const MSG_SCREENSHOT_DIRTY_BIN: u16 = 11;
+pub const MSG_FRAME_UNCHANGED: u16 = 12;
 
 /// 12-byte AUI Wire v2 multiplexed fragment header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

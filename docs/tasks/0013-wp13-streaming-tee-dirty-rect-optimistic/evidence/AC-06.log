@@ -1,0 +1,53 @@
+[e2e-project] step=wp13-device-desktop-e2e-regression mode=desktop ac_ids=AC-06
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/desktop-inspector.e2e.ts tests/network-curl-window.e2e.ts tests/wp02-desktop-fixes.e2e.ts tests/wp09-render-isolation.e2e.ts tests/wp13-optimistic-overlay.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp13-device-desktop-e2e-regression-6t71u6e1
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2caf0-8e64-7463-abea-27c4b1e405d3 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 2.92s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 2.08s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 2.32s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 2.55s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 2.52s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 3.34s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 2.72s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 3.75s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 2.82s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 2.81s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 2.12s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=282ms, 5x refresh=[131,165,166,167,167]ms (median=166ms), filter=132ms, target_pss=69032KB->85478KB, host_rss=118768KB->137536KB (delta=18768KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 4.34s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 34.28s
+stderr | |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 3.48s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 2.69s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 2.77s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 8.93s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 3.14s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 3.46s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 5.10s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 11.70s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > Click-to-Edit keeps idle properties as static pills, activates single input on click, cancels on Esc, commits live pixel delta on Enter, and resets cleanly 4.26s
+stderr | |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+stdout | |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state
+[WP-09 E2E] Network window reuse latency = 2.89 ms
+[WP-09 E2E] ADB window reuse latency = 2.15 ms
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state 5.26s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > keeps canvas/tree high-frequency hover, ColorReadoutBadge, and deferred toolbar popovers responsive and unclipped 3.60s
+ ✓ |desktop| tests/wp09-render-isolation.e2e.ts (3 tests) 13.12s
+   ✓ |desktop| tests/wp13-optimistic-overlay.e2e.ts > WP-13 <1ms optimistic canvas overlay, debounced dirty-rect tail calibration, and sync fallback toggle > rapid stepper nudges calibrate via dirty-rect tail sync, clear overlay, support sync-mode fallback toggle, and reset cleanly 3.82s
+ ✓ |desktop| tests/wp13-optimistic-overlay.e2e.ts (1 test) 3.82s
+
+ Test Files  5 passed (5)
+      Tests  22 passed (22)
+   Start at  15:11:32
+   Duration  72.03s (1m 12s)
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=22 passed=22 failed=0 flaky=0 skipped=0 interrupted=0

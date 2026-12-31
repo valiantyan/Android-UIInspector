@@ -51,6 +51,7 @@ impl InspectorApp {
         self.edits.edit_diffs.clear();
         self.edits.edit_diff_seqs.clear();
         self.edits.pending_prop_values.clear();
+        self.clear_all_optimistic_overlays(cx);
         self.edits.show_diff_drawer = false;
         self.selection.canvas_hit_menu = None;
         self.show_process_switcher = false;
@@ -209,6 +210,7 @@ impl InspectorApp {
         self.edits.edit_diffs.clear();
         self.edits.edit_diff_seqs.clear();
         self.edits.pending_prop_values.clear();
+        self.clear_all_optimistic_overlays(cx);
         self.edits.show_diff_drawer = false;
         self.close_popovers();
         let conn_msg = if proc.debuggable {
@@ -310,11 +312,15 @@ impl InspectorApp {
         let epoch = self.session.session_gen;
         self.session.busy_op = BusyOp::RefreshingSnapshot;
         self.session.pending_refresh = None;
-        let sync_msg = match reason {
-            Some(r) => format!("自动刷新中 ({r})..."),
-            None => "正在同步手机页面与视图树...".into(),
-        };
-        self.set_status(StatusLevel::Info, sync_msg);
+        let is_auto = reason.is_some();
+        let preserve_reuse = is_auto && self.status_log.status_text.starts_with("已复用");
+        if !preserve_reuse {
+            let sync_msg = match reason {
+                Some(r) => format!("自动刷新中 ({r})..."),
+                None => "正在同步手机页面与视图树...".into(),
+            };
+            self.set_status(StatusLevel::Info, sync_msg);
+        }
         self.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
 
         let preferred_node_id = self.selection.selected_node_id;
@@ -332,8 +338,15 @@ impl InspectorApp {
                 match res {
                     Ok(prepared) => {
                         let win_count = prepared.snapshot.windows.len();
-                        let missing_shot = prepared.surface.is_none();
+                        let had_pending_rx = prepared.screenshot_rx.is_some();
+                        let had_unchanged = matches!(
+                            prepared.immediate_update,
+                            Some(inspector_adb::ScreenshotUpdate::Unchanged)
+                        );
                         this.apply_prepared_snapshot(prepared, window, cx);
+                        let missing_shot = !had_pending_rx
+                            && !had_unchanged
+                            && this.snapshot.screenshot.is_none();
                         if missing_shot {
                             this.set_status(
                                 StatusLevel::Warn,
@@ -341,7 +354,8 @@ impl InspectorApp {
                                     "已同步 {win_count} 个窗口快照（当前页可能开启了 FLAG_SECURE，无截屏画面）"
                                 ),
                             );
-                        } else {
+                        } else if !(is_auto && this.status_log.status_text.starts_with("已复用"))
+                        {
                             this.set_status(
                                 StatusLevel::Success,
                                 format!("已同步 {win_count} 个窗口快照"),

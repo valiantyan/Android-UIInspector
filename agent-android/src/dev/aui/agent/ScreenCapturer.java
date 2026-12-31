@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -23,16 +24,89 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Composites all visible in-process windows (Activity, Dialog, PopupWindow) into a single
- * screen-aligned JPEG. Uses a single-window zero-copy PixelCopy fast path and pooled reusable
- * Bitmap/buffer instances to avoid 16MB per-snapshot native allocations.
+ * screen-aligned JPEG, with:
+ * - 64-bit content hash skip (0B FrameUnchanged when static)
+ * - API 26 public {@code PixelCopy(srcRect)} lossless PNG dirty-rect patches (ΔRGB = 0)
+ * - Pooled reusable Bitmap, hash strip, and output buffers
  */
 public final class ScreenCapturer {
     private static final long PIXEL_COPY_TIMEOUT_MS = 600;
+    public static final int DIRTY_RECT_VERSION = 1;
+    public static final int DIRTY_FORMAT_PNG = 1;
+    private static final int DIRTY_MARGIN_PX = 8;
     private static volatile Handler pixelCopyHandler;
 
     private static final Object POOL_LOCK = new Object();
     private static Bitmap pooledBitmap;
     private static ByteArrayOutputStream pooledBaos;
+    private static int[] pooledHashStrip;
+
+    /** Per-session frame hash state (reset on every new desktop connection). */
+    public static final class SessionFrameState {
+        volatile boolean hasLastFrame = false;
+        volatile long lastFrameHash = 0L;
+        volatile int lastFullW = 0;
+        volatile int lastFullH = 0;
+
+        public void reset() {
+            hasLastFrame = false;
+            lastFrameHash = 0L;
+            lastFullW = 0;
+            lastFullH = 0;
+        }
+
+        public void invalidateHash() {
+            hasLastFrame = false;
+        }
+    }
+
+    /** Result of a Wire v2 screenshot capture: full JPEG, unchanged (0B), or lossless dirty rect. */
+    public static final class CaptureResult {
+        public final byte[] payload;
+        public final boolean unchanged;
+        public final boolean isDirtyRect;
+
+        CaptureResult(byte[] payload, boolean unchanged, boolean isDirtyRect) {
+            this.payload = payload;
+            this.unchanged = unchanged;
+            this.isDirtyRect = isDirtyRect;
+        }
+
+        static CaptureResult unchanged() {
+            return new CaptureResult(new byte[0], true, false);
+        }
+
+        static CaptureResult full(byte[] jpeg) {
+            return new CaptureResult(jpeg, false, false);
+        }
+
+        static CaptureResult dirty(byte[] dirtyWirePayload) {
+            return new CaptureResult(dirtyWirePayload, false, true);
+        }
+    }
+
+    /** Main-thread prepared API 26 public PixelCopy(srcRect) plan for a single mutated node region. */
+    public static final class DirtyRectPlan {
+        final WindowTarget target;
+        final Rect srcRect;
+        final int fullW;
+        final int fullH;
+        final int dstX;
+        final int dstY;
+        final int dstW;
+        final int dstH;
+
+        DirtyRectPlan(WindowTarget target, Rect srcRect, int fullW, int fullH, int dstX, int dstY, int dstW, int dstH) {
+            this.target = target;
+            this.srcRect = srcRect;
+            this.fullW = fullW;
+            this.fullH = fullH;
+            this.dstX = dstX;
+            this.dstY = dstY;
+            this.dstW = dstW;
+            this.dstH = dstH;
+        }
+    }
 
     private ScreenCapturer() {}
 
@@ -77,6 +151,211 @@ public final class ScreenCapturer {
             }
             pooledBitmap = null;
             pooledBaos = null;
+            pooledHashStrip = null;
+        }
+    }
+
+    /** Computes an exact 64-bit FNV-1a pixel hash over ARGB pixel rows (static-frame skip). */
+    public static long computePixelsHash64(int[] pixels, int count, int width, int height) {
+        long h = 0xcbf29ce484222325L;
+        h = (h ^ width) * 0x100000001b3L;
+        h = (h ^ height) * 0x100000001b3L;
+        for (int i = 0; i < count; i++) {
+            h = (h ^ (pixels[i] & 0xFFFFFFFFL)) * 0x100000001b3L;
+        }
+        return h;
+    }
+
+    private static long computeBitmapHash64(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int stripRows = Math.min(32, Math.max(1, h));
+        int needed = w * stripRows;
+        int[] strip;
+        synchronized (POOL_LOCK) {
+            strip = (pooledHashStrip != null && pooledHashStrip.length >= needed)
+                    ? pooledHashStrip
+                    : null;
+            if (strip != null) pooledHashStrip = null;
+        }
+        if (strip == null) {
+            strip = new int[needed];
+        }
+        long hash = 0xcbf29ce484222325L;
+        hash = (hash ^ w) * 0x100000001b3L;
+        hash = (hash ^ h) * 0x100000001b3L;
+        try {
+            for (int y = 0; y < h; y += stripRows) {
+                int rows = Math.min(stripRows, h - y);
+                bmp.getPixels(strip, 0, w, 0, y, w, rows);
+                int count = w * rows;
+                int i = 0;
+                int limit = count - 3;
+                while (i < limit) {
+                    hash = (hash ^ (strip[i] & 0xFFFFFFFFL)) * 0x100000001b3L;
+                    hash = (hash ^ (strip[i + 1] & 0xFFFFFFFFL)) * 0x100000001b3L;
+                    hash = (hash ^ (strip[i + 2] & 0xFFFFFFFFL)) * 0x100000001b3L;
+                    hash = (hash ^ (strip[i + 3] & 0xFFFFFFFFL)) * 0x100000001b3L;
+                    i += 4;
+                }
+                while (i < count) {
+                    hash = (hash ^ (strip[i++] & 0xFFFFFFFFL)) * 0x100000001b3L;
+                }
+            }
+            return hash;
+        } finally {
+            synchronized (POOL_LOCK) {
+                if (pooledHashStrip == null && strip.length <= 128 * 1024) {
+                    pooledHashStrip = strip;
+                }
+            }
+        }
+    }
+
+    /** Encodes a lossless dirty-rect wire payload matching Rust `wire_v2_net.rs::DirtyRectPatch`. */
+    public static byte[] encodeDirtyRectPayload(
+            int fullW,
+            int fullH,
+            int x,
+            int y,
+            int w,
+            int h,
+            byte[] pngBytes
+    ) {
+        int len = pngBytes != null ? pngBytes.length : 0;
+        byte[] out = new byte[18 + len];
+        out[0] = (byte) DIRTY_RECT_VERSION;
+        out[1] = (byte) DIRTY_FORMAT_PNG;
+        putU16BE(out, 2, fullW);
+        putU16BE(out, 4, fullH);
+        putU16BE(out, 6, x);
+        putU16BE(out, 8, y);
+        putU16BE(out, 10, w);
+        putU16BE(out, 12, h);
+        out[14] = (byte) ((len >>> 24) & 0xFF);
+        out[15] = (byte) ((len >>> 16) & 0xFF);
+        out[16] = (byte) ((len >>> 8) & 0xFF);
+        out[17] = (byte) (len & 0xFF);
+        if (len > 0) {
+            System.arraycopy(pngBytes, 0, out, 18, len);
+        }
+        return out;
+    }
+
+    private static void putU16BE(byte[] b, int off, int v) {
+        b[off] = (byte) ((v >>> 8) & 0xFF);
+        b[off + 1] = (byte) (v & 0xFF);
+    }
+
+    /** Prepares an API 26 public PixelCopy(srcRect) dirty-rect plan for {@code screenRect}. */
+    public static DirtyRectPlan prepareDirtyRectPlanOnMainThread(
+            CapturePlan plan,
+            int screenLeft,
+            int screenTop,
+            int screenRight,
+            int screenBottom
+    ) {
+        if (plan == null || plan.targets.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return null;
+        }
+        // Only use single-window dirty rect on the topmost visible window so overlays are never missed
+        WindowTarget top = plan.targets.get(plan.targets.size() - 1);
+        if (top.window == null && (top.surface == null || !top.surface.isValid())) {
+            return null;
+        }
+        int winR = top.left + top.width;
+        int winB = top.top + top.height;
+        int expL = Math.max(top.left, screenLeft - DIRTY_MARGIN_PX);
+        int expT = Math.max(top.top, screenTop - DIRTY_MARGIN_PX);
+        int expR = Math.min(winR, screenRight + DIRTY_MARGIN_PX);
+        int expB = Math.min(winB, screenBottom + DIRTY_MARGIN_PX);
+        if (expR <= expL || expB <= expT) {
+            return null;
+        }
+
+        int dstX = Math.max(0, (int) Math.floor(expL * plan.scale));
+        int dstY = Math.max(0, (int) Math.floor(expT * plan.scale));
+        int dstR = Math.min(plan.outW, (int) Math.ceil(expR * plan.scale));
+        int dstB = Math.min(plan.outH, (int) Math.ceil(expB * plan.scale));
+        int dstW = dstR - dstX;
+        int dstH = dstB - dstY;
+        if (dstW <= 0 || dstH <= 0) {
+            return null;
+        }
+
+        // Back-project destination pixel rectangle cleanly to window-local srcRect for exact alignment
+        int srcL = Math.max(0, Math.min(top.width - 1, Math.round(dstX / plan.scale) - top.left));
+        int srcT = Math.max(0, Math.min(top.height - 1, Math.round(dstY / plan.scale) - top.top));
+        int srcR = Math.max(srcL + 1, Math.min(top.width, Math.round(dstR / plan.scale) - top.left));
+        int srcB = Math.max(srcT + 1, Math.min(top.height, Math.round(dstB / plan.scale) - top.top));
+        if (srcR <= srcL || srcB <= srcT) {
+            return null;
+        }
+        return new DirtyRectPlan(top, new Rect(srcL, srcT, srcR, srcB), plan.outW, plan.outH, dstX, dstY, dstW, dstH);
+    }
+
+    /** Executes API 26 public PixelCopy(srcRect) and encodes a lossless PNG dirty-rect patch. */
+    public static CaptureResult captureDirtyRectOffMainThread(
+            DirtyRectPlan dirtyPlan,
+            SessionFrameState frameState
+    ) {
+        if (dirtyPlan == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return null;
+        }
+        Bitmap patchBmp = Bitmap.createBitmap(dirtyPlan.dstW, dirtyPlan.dstH, Bitmap.Config.ARGB_8888);
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+        AtomicInteger state = new AtomicInteger(PendingCopy.STATE_PENDING);
+        try {
+            Handler handler = getPixelCopyHandler();
+            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
+                copyResult.set(result);
+                boolean callerWaiting = state.compareAndSet(PendingCopy.STATE_PENDING, PendingCopy.STATE_FINISHED);
+                latch.countDown();
+                if (!callerWaiting && !patchBmp.isRecycled()) {
+                    patchBmp.recycle();
+                }
+            };
+            if (dirtyPlan.target.window != null) {
+                PixelCopy.request(dirtyPlan.target.window, dirtyPlan.srcRect, patchBmp, listener, handler);
+            } else {
+                PixelCopy.request(dirtyPlan.target.surface, dirtyPlan.srcRect, patchBmp, listener, handler);
+            }
+        } catch (Throwable ignored) {
+            patchBmp.recycle();
+            return null;
+        }
+
+        PendingCopy pending = new PendingCopy(patchBmp, latch, copyResult, state, System.nanoTime());
+        int status = pending.awaitStatus();
+        if (status != PixelCopy.SUCCESS) {
+            if (status != COPY_TIMED_OUT && !patchBmp.isRecycled()) {
+                patchBmp.recycle();
+            }
+            return null;
+        }
+
+        ByteArrayOutputStream baos = acquireBaos();
+        try {
+            // Lossless PNG preserves exact pixel RGB values (ΔRGB = 0 for color picker & bg_color tests)
+            patchBmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
+            if (frameState != null) {
+                frameState.invalidateHash();
+            }
+            byte[] wirePayload = encodeDirtyRectPayload(
+                    dirtyPlan.fullW,
+                    dirtyPlan.fullH,
+                    dirtyPlan.dstX,
+                    dirtyPlan.dstY,
+                    dirtyPlan.dstW,
+                    dirtyPlan.dstH,
+                    baos.toByteArray());
+            return CaptureResult.dirty(wirePayload);
+        } finally {
+            returnBaos(baos);
+            if (!patchBmp.isRecycled()) {
+                patchBmp.recycle();
+            }
         }
     }
 
@@ -272,8 +551,18 @@ public final class ScreenCapturer {
         return pending;
     }
 
-    /** Executes remaining PixelCopy (dispatched in parallel) & overlay compositing off the main thread. */
+    /** Executes remaining PixelCopy & compositing off main thread (legacy byte[] signature). */
     public static byte[] executePlanOffMainThread(CapturePlan plan, PendingCopy pendingPrimary) {
+        CaptureResult res = executePlanOffMainThreadWithHash(plan, pendingPrimary, null);
+        return res != null ? res.payload : null;
+    }
+
+    /** Executes PixelCopy & compositing with 64-bit content-hash skip for Wire v2 static frames. */
+    public static CaptureResult executePlanOffMainThreadWithHash(
+            CapturePlan plan,
+            PendingCopy pendingPrimary,
+            SessionFrameState frameState
+    ) {
         Bitmap composite;
         int startIndex = 0;
 
@@ -283,13 +572,11 @@ public final class ScreenCapturer {
                 composite = pendingPrimary.bitmap;
                 startIndex = 1;
                 if (plan.targets.size() == 1) {
-                    return compressAndReturn(composite);
+                    return compressOrSkipAndReturn(composite, frameState);
                 }
             } else if (status == COPY_TIMED_OUT) {
-                // Async callback will recycle pendingPrimary.bitmap once PixelCopy settles
                 return null;
             } else {
-                // Do not retry PixelCopy on primary after a non-timeout failure; use software draw directly
                 composite = pendingPrimary.bitmap;
                 composite.eraseColor(Color.BLACK);
                 Canvas primaryCanvas = new Canvas(composite);
@@ -298,7 +585,7 @@ public final class ScreenCapturer {
                 }
                 startIndex = 1;
                 if (plan.targets.size() == 1) {
-                    return compressAndReturn(composite);
+                    return compressOrSkipAndReturn(composite, frameState);
                 }
             }
         } else if (plan.targets.size() == 1 && isFullCanvasTarget(plan.targets.get(0), plan)) {
@@ -308,7 +595,7 @@ public final class ScreenCapturer {
             if (pending != null) {
                 int status = pending.awaitStatus();
                 if (status == PixelCopy.SUCCESS) {
-                    return compressAndReturn(direct);
+                    return compressOrSkipAndReturn(direct, frameState);
                 }
                 if (status == COPY_TIMED_OUT) {
                     return null;
@@ -317,7 +604,7 @@ public final class ScreenCapturer {
             direct.eraseColor(Color.BLACK);
             Canvas canvas = new Canvas(direct);
             if (drawRootSoftwareFallback(direct, canvas, target, plan.scale)) {
-                return compressAndReturn(direct);
+                return compressOrSkipAndReturn(direct, frameState);
             }
             return null;
         } else {
@@ -383,15 +670,31 @@ public final class ScreenCapturer {
         if (anyDrawTimedOut) {
             return null;
         }
-        return compressAndReturn(composite);
+        return compressOrSkipAndReturn(composite, frameState);
     }
 
-    private static byte[] compressAndReturn(Bitmap bmp) {
+    private static CaptureResult compressOrSkipAndReturn(Bitmap bmp, SessionFrameState frameState) {
+        if (frameState != null) {
+            long hash = computeBitmapHash64(bmp);
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (frameState.hasLastFrame
+                    && frameState.lastFrameHash == hash
+                    && frameState.lastFullW == w
+                    && frameState.lastFullH == h) {
+                returnPooledBitmap(bmp);
+                return CaptureResult.unchanged();
+            }
+            frameState.lastFrameHash = hash;
+            frameState.lastFullW = w;
+            frameState.lastFullH = h;
+            frameState.hasLastFrame = true;
+        }
         ByteArrayOutputStream baos = acquireBaos();
         try {
             // JPEG 88 is ~5-10x faster and ~10x smaller than PNG on 1080x2400 screens across Android 8-16
             bmp.compress(Bitmap.CompressFormat.JPEG, 88, baos);
-            return baos.toByteArray();
+            return CaptureResult.full(baos.toByteArray());
         } finally {
             returnBaos(baos);
             returnPooledBitmap(bmp);

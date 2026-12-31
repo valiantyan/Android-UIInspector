@@ -86,6 +86,7 @@ public final class FlatTreeCollector {
         int[] winBudget = new int[1];
         int[] fastPathStats = new int[3];
         long screenArea = (long) ctx.realSize[0] * (long) ctx.realSize[1];
+        long softBudgetDeadline = ProbeCircuitBreaker.startSoftBudgetDeadlineNanos();
 
         for (int i = 0; i < winCount; i++) {
             int overlaysAbove = (winCount - 1) - i;
@@ -123,7 +124,8 @@ public final class FlatTreeCollector {
             collectViewNode(
                     tree, winIdx, -1, root, ctx.fragmentMap, 0, winBudget, truncated,
                     includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    left, top, 0, 0, false, true, clipL, clipT, clipR, clipB, screenArea, fastPathStats);
+                    left, top, 0, 0, false, true, clipL, clipT, clipR, clipB, screenArea,
+                    fastPathStats, softBudgetDeadline);
             fw.nodeCount = tree.nodes.size() - fw.rootIdx;
             int used = cap - Math.max(0, winBudget[0]);
             remainingBudget = Math.max(0, remainingBudget - used);
@@ -169,7 +171,8 @@ public final class FlatTreeCollector {
             int clipR,
             int clipB,
             long screenArea,
-            int[] fastPathStats
+            int[] fastPathStats,
+            long softBudgetDeadline
     ) {
         budget[0]--;
         fastPathStats[0]++;
@@ -256,26 +259,31 @@ public final class FlatTreeCollector {
         node.bottom = locY + Math.max(0, bh);
 
         int idx = tree.addNode(node);
-        if (includeProperties || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
+        boolean softExceeded = ProbeCircuitBreaker.isSoftBudgetExceeded(softBudgetDeadline);
+        if ((includeProperties && !softExceeded) || (propertyNodeId != 0L && nodeId == propertyNodeId)) {
             try {
                 JSONArray props = ViewInspector.collectProperties(view);
                 tree.embeddedPropsJson.put(nodeId, props.toString().getBytes(StandardCharsets.UTF_8));
             } catch (Throwable ignored) {}
         }
 
-        if (depth >= 64 || budget[0] <= 0) {
+        // Soft budget (8ms) stops non-core branches (off-screen/deep subtrees & Compose reflection)
+        // without chopping the visible root hierarchy during cold first-frame JIT warmup.
+        if (depth >= 64 || budget[0] <= 0 || (softExceeded && (!visible || depth >= 12))) {
             if (childCount > 0 || meta.isComposeHost) truncated[0] = true;
             tree.finishNode(idx);
             return;
         }
 
         Set<View> embeddedInterop = null;
-        if (meta.isComposeHost) {
+        if (meta.isComposeHost
+                && ProbeCircuitBreaker.isComposeReflectionAllowed()
+                && !softExceeded) {
             embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
             collectComposeChildren(
                     tree, winIdx, idx, view, locX, locY, fragmentMap, embeddedInterop, depth,
                     budget, truncated, includeProperties, propertyNodeId, scratchLoc, verifyLoc,
-                    scratchRect, screenArea, fastPathStats);
+                    scratchRect, screenArea, fastPathStats, softBudgetDeadline);
         }
 
         if (childCount > 0) {
@@ -326,7 +334,7 @@ public final class FlatTreeCollector {
                     collectViewNode(tree, winIdx, idx, sorted[i], fragmentMap, depth + 1, budget, truncated,
                             includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
                             locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
-                            cL, cT, cR, cB, screenArea, fastPathStats);
+                            cL, cT, cR, cB, screenArea, fastPathStats, softBudgetDeadline);
                 }
             } else {
                 for (int i = 0; i < childCount; i++) {
@@ -339,7 +347,7 @@ public final class FlatTreeCollector {
                     collectViewNode(tree, winIdx, idx, ch, fragmentMap, depth + 1, budget, truncated,
                             includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
                             locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
-                            cL, cT, cR, cB, screenArea, fastPathStats);
+                            cL, cT, cR, cB, screenArea, fastPathStats, softBudgetDeadline);
                 }
             }
         }
@@ -364,7 +372,8 @@ public final class FlatTreeCollector {
             int[] verifyLoc,
             Rect scratchRect,
             long screenArea,
-            int[] fastPathStats
+            int[] fastPathStats,
+            long softBudgetDeadline
     ) {
         try {
             Object rootLayoutNode = ComposeInspector.getRootLayoutNode(composeView);
@@ -376,7 +385,7 @@ public final class FlatTreeCollector {
                     tree, winIdx, parentIdx, rootLayoutNode, b, origins, hostLeft, hostTop,
                     0, viewDepth + 1, fragmentMap, embeddedInterop, budget, truncated,
                     includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    screenArea, fastPathStats);
+                    screenArea, fastPathStats, softBudgetDeadline);
         } catch (Throwable ignored) {}
     }
 
@@ -401,10 +410,12 @@ public final class FlatTreeCollector {
             int[] verifyLoc,
             Rect scratchRect,
             long screenArea,
-            int[] fastPathStats
+            int[] fastPathStats,
+            long softBudgetDeadline
     ) {
         if (layoutNode == null) return;
-        if (composeDepth > 48 || budget[0] <= 0) {
+        if (composeDepth > 48 || budget[0] <= 0
+                || ProbeCircuitBreaker.isSoftBudgetExceeded(softBudgetDeadline)) {
             truncated[0] = true;
             return;
         }
@@ -465,7 +476,7 @@ public final class FlatTreeCollector {
                 if (embeddedInterop != null) embeddedInterop.add(hv);
                 collectViewNode(tree, winIdx, idx, hv, fragmentMap, treeDepth + 1, budget, truncated,
                         includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                        0, 0, 0, 0, true, true, 0, 0, 0, 0, screenArea, fastPathStats);
+                        0, 0, 0, 0, true, true, 0, 0, 0, 0, screenArea, fastPathStats, softBudgetDeadline);
             } else {
                 truncated[0] = true;
             }
@@ -474,7 +485,7 @@ public final class FlatTreeCollector {
         for (int i = 0; i < children.size; i++) {
             Object child = children.get(i);
             if (child == null) continue;
-            if (budget[0] <= 0) {
+            if (budget[0] <= 0 || ProbeCircuitBreaker.isSoftBudgetExceeded(softBudgetDeadline)) {
                 truncated[0] = true;
                 break;
             }
@@ -483,7 +494,7 @@ public final class FlatTreeCollector {
             collectLayoutNode(tree, winIdx, idx, child, childB, origins, hostLeft, hostTop,
                     composeDepth + 1, treeDepth + 1, fragmentMap, embeddedInterop, budget, truncated,
                     includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
-                    screenArea, fastPathStats);
+                    screenArea, fastPathStats, softBudgetDeadline);
         }
         tree.finishNode(idx);
     }

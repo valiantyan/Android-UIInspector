@@ -22,11 +22,18 @@ public final class MuxTransport {
     public static final String COALESCE_SNAPSHOT_TREE = "snapshot_tree";
     public static final String COALESCE_SCREENSHOT = "screenshot";
 
+    /** Zero-copy streaming payload abstraction avoiding multi-megabyte contiguous copies. */
+    public interface PayloadSource {
+        int length();
+        void writeRange(OutputStream out, int off, int len) throws IOException;
+    }
+
     static final class OutboundMsg {
         final int flags;
         final int msgType;
         final int reqId;
         final byte[] payload;
+        final PayloadSource source;
         final String coalesceTag;
         int offset;
 
@@ -35,8 +42,23 @@ public final class MuxTransport {
             this.msgType = msgType;
             this.reqId = reqId;
             this.payload = payload;
+            this.source = null;
             this.coalesceTag = coalesceTag;
             this.offset = 0;
+        }
+
+        OutboundMsg(int flags, int msgType, int reqId, PayloadSource source, String coalesceTag) {
+            this.flags = flags;
+            this.msgType = msgType;
+            this.reqId = reqId;
+            this.payload = null;
+            this.source = source;
+            this.coalesceTag = coalesceTag;
+            this.offset = 0;
+        }
+
+        int totalLength() {
+            return source != null ? source.length() : (payload != null ? payload.length : 0);
         }
     }
 
@@ -86,11 +108,26 @@ public final class MuxTransport {
             while (it.hasNext()) {
                 OutboundMsg m = it.next();
                 if (m.reqId == reqId && m.offset == 0) {
-                    bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - m.payload.length);
+                    bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - m.totalLength());
                     it.remove();
                 }
             }
             queueLock.notifyAll();
+        }
+    }
+
+    /** Evicts unsent bulk messages carrying {@code coalesceTag} (e.g. when promoting a body fetch). */
+    public void evictQueuedBulkByTag(String coalesceTag) {
+        if (coalesceTag == null) return;
+        synchronized (queueLock) {
+            Iterator<OutboundMsg> it = bulkQueue.iterator();
+            while (it.hasNext()) {
+                OutboundMsg m = it.next();
+                if (coalesceTag.equals(m.coalesceTag) && m.offset == 0) {
+                    bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - m.totalLength());
+                    it.remove();
+                }
+            }
         }
     }
 
@@ -104,22 +141,43 @@ public final class MuxTransport {
         }
     }
 
+    public void enqueueInteractiveSource(int flags, int msgType, int reqId, PayloadSource source) {
+        if (!open.get() || source == null) return;
+        synchronized (queueLock) {
+            if (!open.get()) return;
+            interactiveQueue.addLast(new OutboundMsg(
+                    flags | WireV2Codec.FLAG_HIGH_PRIO, msgType, reqId, source, null));
+            queueLock.notifyAll();
+        }
+    }
+
     /** Enqueues pre-encoded (and optionally pre-compressed) Bulk bytes with Latest-Wins coalescing. */
     public void enqueueBulk(int flags, int msgType, int reqId, byte[] payload, String coalesceTag) {
         if (!open.get() || payload == null) return;
+        enqueueBulkMsg(new OutboundMsg(flags & ~WireV2Codec.FLAG_HIGH_PRIO, msgType, reqId, payload, coalesceTag));
+    }
+
+    /** Enqueues a zero-copy streaming Bulk payload source with 32 KiB preemption chunking. */
+    public void enqueueBulkSource(int flags, int msgType, int reqId, PayloadSource source, String coalesceTag) {
+        if (!open.get() || source == null) return;
+        enqueueBulkMsg(new OutboundMsg(flags & ~WireV2Codec.FLAG_HIGH_PRIO, msgType, reqId, source, coalesceTag));
+    }
+
+    private void enqueueBulkMsg(OutboundMsg msg) {
+        int payloadLen = msg.totalLength();
         synchronized (queueLock) {
             if (!open.get()) return;
-            if (reqId != 0 && cancelledReqIds.contains(reqId)) {
+            if (msg.reqId != 0 && cancelledReqIds.contains(msg.reqId)) {
                 return;
             }
-            if (coalesceTag != null) {
+            if (msg.coalesceTag != null && !msg.coalesceTag.startsWith("net_chunk:")) {
                 Iterator<OutboundMsg> it = bulkQueue.iterator();
                 while (it.hasNext()) {
                     OutboundMsg old = it.next();
-                    if (coalesceTag.equals(old.coalesceTag) && old.offset == 0) {
-                        bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - old.payload.length);
+                    if (msg.coalesceTag.equals(old.coalesceTag) && old.offset == 0) {
+                        bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - old.totalLength());
                         it.remove();
-                        if (old.reqId != 0 && old.reqId != reqId && !cancelledReqIds.contains(old.reqId)) {
+                        if (old.reqId != 0 && old.reqId != msg.reqId && !cancelledReqIds.contains(old.reqId)) {
                             interactiveQueue.addLast(new OutboundMsg(
                                     WireV2Codec.FLAG_HIGH_PRIO,
                                     WireV2Codec.MSG_CANCEL_REQ,
@@ -130,7 +188,7 @@ public final class MuxTransport {
                     }
                 }
             }
-            while (!bulkQueue.isEmpty() && bulkQueuedBytes + payload.length > MAX_BULK_QUEUE_BYTES) {
+            while (!bulkQueue.isEmpty() && bulkQueuedBytes + payloadLen > MAX_BULK_QUEUE_BYTES) {
                 OutboundMsg first = bulkQueue.peekFirst();
                 if (first != null && first.offset > 0) {
                     // Never evict an already-started fragmented message mid-stream
@@ -138,11 +196,11 @@ public final class MuxTransport {
                 }
                 OutboundMsg evicted = bulkQueue.pollFirst();
                 if (evicted != null) {
-                    bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - evicted.payload.length);
+                    bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - evicted.totalLength());
                 }
             }
-            bulkQueue.addLast(new OutboundMsg(flags & ~WireV2Codec.FLAG_HIGH_PRIO, msgType, reqId, payload, coalesceTag));
-            bulkQueuedBytes += payload.length;
+            bulkQueue.addLast(msg);
+            bulkQueuedBytes += payloadLen;
             queueLock.notifyAll();
         }
     }
@@ -170,7 +228,7 @@ public final class MuxTransport {
                         isInteractive = false;
                         writing = true;
                         if (msg != null) {
-                            bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - msg.payload.length);
+                            bulkQueuedBytes = Math.max(0L, bulkQueuedBytes - msg.totalLength());
                         }
                     } else {
                         continue;
@@ -188,19 +246,20 @@ public final class MuxTransport {
                         continue;
                     }
 
-                    if (isInteractive || msg.payload.length <= WireV2Codec.MUX_BULK_CHUNK_SIZE) {
-                        WireV2Codec.writeV2Frame(
-                                out, msg.flags, msg.msgType, msg.reqId, msg.payload, 0, msg.payload.length);
+                    int totalLen = msg.totalLength();
+                    if (isInteractive && totalLen <= WireV2Codec.MUX_BULK_CHUNK_SIZE) {
+                        writeMsgSlice(msg, msg.flags, 0, totalLen);
+                    } else if (!isInteractive && totalLen <= WireV2Codec.MUX_BULK_CHUNK_SIZE) {
+                        writeMsgSlice(msg, msg.flags, 0, totalLen);
                     } else {
-                        // Yield after every 32 KiB Bulk fragment so Interactive frames preempt within <= 2.35ms
-                        int remaining = msg.payload.length - msg.offset;
+                        // Yield after every 32 KiB fragment so Ping / Interactive frames preempt within <= 2.35ms
+                        int remaining = totalLen - msg.offset;
                         int chunkLen = Math.min(remaining, WireV2Codec.MUX_BULK_CHUNK_SIZE);
-                        boolean more = (msg.offset + chunkLen) < msg.payload.length;
+                        boolean more = (msg.offset + chunkLen) < totalLen;
                         int chunkFlags = more
                                 ? (msg.flags | WireV2Codec.FLAG_MORE_FRAG)
                                 : (msg.flags & ~WireV2Codec.FLAG_MORE_FRAG);
-                        WireV2Codec.writeV2Frame(
-                                out, chunkFlags, msg.msgType, msg.reqId, msg.payload, msg.offset, chunkLen);
+                        writeMsgSlice(msg, chunkFlags, msg.offset, chunkLen);
                         if (more) {
                             msg.offset += chunkLen;
                             if (msg.reqId != 0 && isCancelled(msg.reqId)) {
@@ -210,8 +269,12 @@ public final class MuxTransport {
                             }
                             synchronized (queueLock) {
                                 if (open.get()) {
-                                    bulkQueue.addFirst(msg);
-                                    bulkQueuedBytes += msg.payload.length;
+                                    if (isInteractive) {
+                                        interactiveQueue.addLast(msg);
+                                    } else {
+                                        bulkQueue.addFirst(msg);
+                                        bulkQueuedBytes += totalLen;
+                                    }
                                 }
                             }
                         }
@@ -228,6 +291,14 @@ public final class MuxTransport {
         } finally {
             open.set(false);
             FrameIo.releaseThreadLocals();
+        }
+    }
+
+    private void writeMsgSlice(OutboundMsg msg, int flags, int off, int len) throws IOException {
+        if (msg.source != null) {
+            WireV2Codec.writeV2FrameFromSource(out, flags, msg.msgType, msg.reqId, msg.source, off, len);
+        } else {
+            WireV2Codec.writeV2Frame(out, flags, msg.msgType, msg.reqId, msg.payload, off, len);
         }
     }
 

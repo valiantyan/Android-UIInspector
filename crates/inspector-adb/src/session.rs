@@ -10,22 +10,31 @@ use crate::probe_deploy::{
     validate_process_name,
 };
 use crate::transport_v1::LegacyV1Client;
-use crate::transport_v2::{MuxClient, NodePropsHandle, ProgressiveSnapshot};
+use crate::transport_v2::{MuxClient, NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
 use inspector_protocol::{
     AgentMessage, AgentRequest, FRAME_JSON, LegacyUiNode, NetworkRecord, PROTOCOL_VERSION,
-    PropertyItem, PropertyValue, Snapshot, read_json_frame, write_frame,
+    PropertyItem, PropertyValue, Rect, Snapshot, read_json_frame, write_frame,
 };
 use std::io;
 use std::net::TcpStream;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
-    PageChanged { reason: String },
+    PageChanged {
+        reason: String,
+    },
     NetworkEvent(Box<NetworkRecord>),
-    Disconnected { reason: String },
+    NetworkBodyReady {
+        request_id: u64,
+        is_response: bool,
+        body: Arc<str>,
+    },
+    Disconnected {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -601,7 +610,7 @@ impl InspectorSession {
                     AgentMessage::Snapshot { snapshot, .. } => {
                         let screenshot_rx = png.map(|bytes| {
                             let (tx, rx) = mpsc::channel();
-                            let _ = tx.send(Ok(bytes));
+                            let _ = tx.send(Ok(ScreenshotUpdate::Full(bytes)));
                             rx
                         });
                         Ok(ProgressiveSnapshot {
@@ -624,7 +633,7 @@ impl InspectorSession {
                 let (snapshot, png) = capture_fallback_snapshot(serial, package_name, *pid)?;
                 let screenshot_rx = (!png.is_empty()).then(|| {
                     let (tx, rx) = mpsc::channel();
-                    let _ = tx.send(Ok(png));
+                    let _ = tx.send(Ok(ScreenshotUpdate::Full(png)));
                     rx
                 });
                 Ok(ProgressiveSnapshot {
@@ -657,12 +666,24 @@ impl InspectorSession {
         value: PropertyValue,
         include_screenshot: bool,
     ) -> io::Result<ProgressiveSnapshot> {
+        self.set_property_and_sync_progressive_opts(node_id, key, value, include_screenshot, false)
+    }
+
+    pub fn set_property_and_sync_progressive_opts(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        include_screenshot: bool,
+        prefer_dirty_rect: bool,
+    ) -> io::Result<ProgressiveSnapshot> {
         match &self.inner {
             SessionInner::Agent(AgentClient::V2(mux)) => mux.set_property_and_sync_progressive(
                 node_id,
                 key,
                 value,
                 include_screenshot,
+                prefer_dirty_rect,
                 Duration::from_secs(8),
             ),
             SessionInner::Agent(AgentClient::V1(_)) => {
@@ -673,6 +694,55 @@ impl InspectorSession {
                 io::ErrorKind::PermissionDenied,
                 "纯 ADB 只读模式下不支持内存热修改属性",
             )),
+        }
+    }
+
+    /// Captures a lossless PNG dirty-rect patch around `node_id` / `dirty_rect` on Wire v2.
+    pub fn fetch_dirty_screenshot(
+        &self,
+        node_id: u64,
+        dirty_rect: Option<Rect>,
+        await_frame: bool,
+    ) -> io::Result<ScreenshotUpdate> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                mux.fetch_dirty_screenshot(node_id, dirty_rect, await_frame, Duration::from_secs(5))
+            }
+            SessionInner::Agent(AgentClient::V1(_)) => {
+                let (_, bytes) = self.fetch_snapshot_with_options(None, true)?;
+                Ok(ScreenshotUpdate::Full(bytes))
+            }
+            SessionInner::Fallback { .. } => Ok(ScreenshotUpdate::Unchanged),
+        }
+    }
+
+    /// High-priority body promotion for a deferred (>256 KiB) network record clicked by the user.
+    pub fn fetch_network_body(&self, request_id: u64) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                let msg = mux.request_json(
+                    &AgentRequest::FetchNetworkBody { request_id },
+                    true,
+                    Duration::from_secs(5),
+                )?;
+                Self::expect_control_ok(msg)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Resets the device-side `ProbeCircuitBreaker` manually after a trip.
+    pub fn reset_circuit_breaker(&self) -> io::Result<()> {
+        match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => {
+                let msg = mux.request_json(
+                    &AgentRequest::ResetCircuitBreaker,
+                    true,
+                    Duration::from_secs(5),
+                )?;
+                Self::expect_control_ok(msg)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -710,12 +780,23 @@ impl InspectorSession {
         key: &str,
         value: PropertyValue,
     ) -> io::Result<Option<LegacyUiNode>> {
+        self.set_property_with_frame_wait(node_id, key, value, true)
+    }
+
+    pub fn set_property_with_frame_wait(
+        &self,
+        node_id: u64,
+        key: &str,
+        value: PropertyValue,
+        await_frame: bool,
+    ) -> io::Result<Option<LegacyUiNode>> {
         match &self.inner {
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::SetProperty {
                     node_id,
                     key: key.to_string(),
                     value,
+                    await_frame,
                 })?;
                 match msg {
                     AgentMessage::PropertyUpdated { ok: true, node, .. } => Ok(node),
@@ -813,6 +894,8 @@ impl InspectorSession {
 
     pub fn fetch_network_history(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
         match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux
+                .request_network_history(&AgentRequest::GetNetworkHistory, Duration::from_secs(8)),
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::GetNetworkHistory)?;
                 match msg {
@@ -831,6 +914,10 @@ impl InspectorSession {
 
     pub fn rescan_network_clients(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
         match &self.inner {
+            SessionInner::Agent(AgentClient::V2(mux)) => mux.request_network_history(
+                &AgentRequest::RescanNetworkClients,
+                Duration::from_secs(8),
+            ),
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::RescanNetworkClients)?;
                 match msg {
@@ -1459,7 +1546,7 @@ mod tests {
             Some("initial")
         );
         let shot = prog1.screenshot_rx.unwrap().recv().unwrap().unwrap();
-        assert_eq!(shot, b"\xff\xd8\xff\xd9");
+        assert_eq!(shot, ScreenshotUpdate::Full(b"\xff\xd8\xff\xd9".to_vec()));
 
         let prog2 = session
             .set_property_and_sync_progressive(

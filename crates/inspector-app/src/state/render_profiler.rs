@@ -16,10 +16,11 @@ pub enum PanelId {
     StatusBar = 4,
     CanvasHoverOverlay = 5,
     ColorReadoutBadge = 6,
+    OptimisticCanvasOverlay = 7,
 }
 
 impl PanelId {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::Toolbar,
@@ -29,6 +30,7 @@ impl PanelId {
         Self::StatusBar,
         Self::CanvasHoverOverlay,
         Self::ColorReadoutBadge,
+        Self::OptimisticCanvasOverlay,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -40,6 +42,7 @@ impl PanelId {
             Self::StatusBar => "StatusBarPanel",
             Self::CanvasHoverOverlay => "CanvasHoverOverlay",
             Self::ColorReadoutBadge => "ColorReadoutBadge",
+            Self::OptimisticCanvasOverlay => "OptimisticCanvasOverlay",
         }
     }
 }
@@ -113,6 +116,7 @@ impl AtomicPanelCounters {
 
 static PROFILING_ENABLED: AtomicBool = AtomicBool::new(false);
 static PANEL_COUNTERS: [AtomicPanelCounters; PanelId::COUNT] = [
+    AtomicPanelCounters::new(),
     AtomicPanelCounters::new(),
     AtomicPanelCounters::new(),
     AtomicPanelCounters::new(),

@@ -4,15 +4,18 @@ pub mod snapshot;
 pub mod snapshot_builder;
 pub mod wire_v2;
 pub mod wire_v2_delta;
+pub mod wire_v2_net;
 
 pub use frame::{
     FLAG_COMPRESSED, FLAG_DELTA, FLAG_HAS_FOLLOWUP, FLAG_HIGH_PRIO, FLAG_MORE_FRAG, FRAME_JSON,
     FRAME_JSON_ZLIB, FRAME_PNG, FragmentReassembler, MAX_FRAME_LEN, MAX_INFLIGHT_REASSEMBLIES,
-    MSG_CANCEL_REQ, MSG_DELTA_SNAPSHOT_BIN, MSG_JSON_REQ, MSG_JSON_RESP, MSG_PUSH_EVENT,
-    MSG_SCREENSHOT_BIN, MSG_SNAPSHOT_BIN, MUX_BULK_CHUNK_SIZE, ReassembledFrame,
-    WIRE_V2_HEADER_LEN, WIRE_V2_MAGIC, WireV2Header, compress_zlib_if_smaller, decode_json_payload,
-    decode_v2_json_payload, decompress_zlib_bounded, read_frame, read_json_frame, read_v2_frame,
-    write_compressed_json_frame, write_frame, write_json_frame, write_v2_cancel, write_v2_frame,
+    MSG_CANCEL_REQ, MSG_DELTA_SNAPSHOT_BIN, MSG_FRAME_UNCHANGED, MSG_JSON_REQ, MSG_JSON_RESP,
+    MSG_NET_BODY_CHUNK_BIN, MSG_NET_EVENT_BIN, MSG_NET_HISTORY_BIN, MSG_PUSH_EVENT,
+    MSG_SCREENSHOT_BIN, MSG_SCREENSHOT_DIRTY_BIN, MSG_SNAPSHOT_BIN, MUX_BULK_CHUNK_SIZE,
+    ReassembledFrame, WIRE_V2_HEADER_LEN, WIRE_V2_MAGIC, WireV2Header, compress_zlib_if_smaller,
+    decode_json_payload, decode_v2_json_payload, decompress_zlib_bounded, read_frame,
+    read_json_frame, read_v2_frame, write_compressed_json_frame, write_frame, write_json_frame,
+    write_v2_cancel, write_v2_frame,
 };
 pub use network::{
     CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage,
@@ -28,6 +31,14 @@ pub use wire_v2::{
     compute_fingerprints, decode_snapshot_bin, encode_snapshot_bin, node_content_fingerprint,
 };
 pub use wire_v2_delta::{apply_delta_snapshot_bin, encode_delta_snapshot_bin};
+pub use wire_v2_net::{
+    BODY_FLAG_HAS_REQ, BODY_FLAG_HAS_RESP, BODY_FLAG_REQ_DEFERRED, BODY_FLAG_RESP_DEFERRED,
+    CHUNK_FLAG_FINAL, CHUNK_FLAG_RESPONSE, DIRTY_FORMAT_PNG, DIRTY_RECT_VERSION, DecodedNetEvent,
+    DirtyRectPatch, HIST_FLAG_END, HIST_FLAG_RECORD, MAX_NET_BODY_BYTES, NET_FRAME_VERSION,
+    NetBodyChunk, NetBodyReassembler, NetHistoryFrame, decode_dirty_rect_bin,
+    decode_net_body_chunk_bin, decode_net_event_bin, decode_net_history_bin, encode_dirty_rect_bin,
+    encode_net_event_bin,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +146,8 @@ pub enum AgentRequest {
         node_id: u64,
         key: String,
         value: PropertyValue,
+        #[serde(default = "default_true")]
+        await_frame: bool,
     },
     SetPropertyAndSync {
         node_id: u64,
@@ -142,9 +155,22 @@ pub enum AgentRequest {
         value: PropertyValue,
         #[serde(default = "default_true")]
         include_screenshot: bool,
+        #[serde(default)]
+        prefer_dirty_rect: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_snapshot_gen: Option<u64>,
     },
+    GetDirtyScreenshot {
+        node_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dirty_rect: Option<Rect>,
+        #[serde(default = "default_true")]
+        await_frame: bool,
+    },
+    FetchNetworkBody {
+        request_id: u64,
+    },
+    ResetCircuitBreaker,
     ResetProperty {
         node_id: u64,
         key: String,
@@ -249,6 +275,7 @@ mod tests {
             node_id: 42,
             key: "text_size_sp".into(),
             value: PropertyValue::Float(18.5),
+            await_frame: true,
         };
         let mut buf = Vec::new();
         write_json_frame(&mut buf, &req).unwrap();
@@ -761,6 +788,7 @@ mod tests {
             key: "alpha".into(),
             value: PropertyValue::Float(0.5),
             include_screenshot: true,
+            prefer_dirty_rect: true,
             base_snapshot_gen: Some(42),
         };
         let mut req_buf = Vec::new();
@@ -1016,6 +1044,98 @@ mod tests {
         assert_eq!(hc.msg_type, MSG_CANCEL_REQ);
         assert_eq!(hc.req_id, 106);
         assert!(pc.is_empty());
+        assert_eq!(cur.position() as usize, cur.get_ref().len());
+    }
+
+    #[test]
+    fn java_wp13_net_and_dirty_rect_binary_contract_fixture_decodes_cleanly() {
+        let Some(path) = std::env::var_os("AUI_JAVA_WP13_CONTRACT_BIN") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read Java WP-13 binary contract fixture");
+        let mut cur = Cursor::new(bytes);
+
+        // 1. MSG_NET_EVENT_BIN with raw unescaped UTF-8 ASCII + CJK bodies
+        let (h1, p1) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h1.msg_type, MSG_NET_EVENT_BIN);
+        let ev = decode_net_event_bin(&p1).unwrap();
+        assert_eq!(ev.record.request_id, 701);
+        assert_eq!(ev.record.method, "POST");
+        assert_eq!(ev.record.url, "https://api.example.com/v2/wp13");
+        assert_eq!(
+            ev.record.request_body.as_deref(),
+            Some(r#"{"k":"请求\"引号\"中文"}"#)
+        );
+        assert_eq!(
+            ev.record.response_body.as_deref(),
+            Some(r#"{"ok":true,"note":"载荷分离零转义\n换行"}"#)
+        );
+        // Raw UTF-8 bytes exist verbatim in wire frame without JSON-in-JSON double escaping
+        let verbatim = r#"{"ok":true,"note":"载荷分离零转义\n换行"}"#.as_bytes();
+        assert!(
+            p1.windows(verbatim.len()).any(|w| w == verbatim),
+            "Java MSG_NET_EVENT_BIN must transmit raw UTF-8 body bytes verbatim"
+        );
+
+        // 2 & 3. Streamed MSG_NET_HISTORY_BIN (record + end marker)
+        let (h2, p2) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h2.msg_type, MSG_NET_HISTORY_BIN);
+        assert_ne!(h2.flags & FLAG_HAS_FOLLOWUP, 0);
+        match decode_net_history_bin(&p2).unwrap() {
+            NetHistoryFrame::Record(rec) => assert_eq!(rec.record.request_id, 701),
+            other => panic!("expected NetHistoryFrame::Record, got {other:?}"),
+        }
+        let (h3, p3) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h3.msg_type, MSG_NET_HISTORY_BIN);
+        assert_eq!(h3.flags & FLAG_HAS_FOLLOWUP, 0);
+        assert_eq!(
+            decode_net_history_bin(&p3).unwrap(),
+            NetHistoryFrame::End {
+                capturing: true,
+                hooked_okhttp_count: 3,
+                record_count: 1,
+            }
+        );
+
+        // 4 & 5. MSG_NET_BODY_CHUNK_BIN reassembly across 2 chunks
+        let mut reasm = NetBodyReassembler::new();
+        let (h4, p4) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h4.msg_type, MSG_NET_BODY_CHUNK_BIN);
+        assert!(
+            reasm
+                .push(decode_net_body_chunk_bin(&p4).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        let (h5, p5) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h5.msg_type, MSG_NET_BODY_CHUNK_BIN);
+        let (rid, is_resp, body) = reasm
+            .push(decode_net_body_chunk_bin(&p5).unwrap())
+            .unwrap()
+            .expect("final chunk completes body");
+        assert_eq!(rid, 702);
+        assert!(is_resp);
+        assert_eq!(
+            body.as_ref(),
+            r#"{"part1":"上半段","part2":"下半段-中文OK"}"#
+        );
+
+        // 6. MSG_SCREENSHOT_DIRTY_BIN lossless PNG patch
+        let (h6, p6) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h6.msg_type, MSG_SCREENSHOT_DIRTY_BIN);
+        let patch = decode_dirty_rect_bin(&p6).unwrap();
+        assert_eq!(patch.format, DIRTY_FORMAT_PNG);
+        assert_eq!((patch.full_width, patch.full_height), (864, 1920));
+        assert_eq!(
+            (patch.x, patch.y, patch.width, patch.height),
+            (40, 80, 120, 60)
+        );
+        assert!(patch.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 7. MSG_FRAME_UNCHANGED 0-byte static frame skip
+        let (h7, p7) = read_v2_frame(&mut cur).unwrap();
+        assert_eq!(h7.msg_type, MSG_FRAME_UNCHANGED);
+        assert!(p7.is_empty());
         assert_eq!(cur.position() as usize, cur.get_ref().len());
     }
 

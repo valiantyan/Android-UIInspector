@@ -7,9 +7,10 @@
 //! Never mutates the user's host `config.json`.
 
 use inspector_adb::{
-    ConnectionMode, InspectorSession, ProcessInfo, SessionEvent, list_devices, list_processes,
-    run_adb,
+    ConnectionMode, InspectorSession, ProcessInfo, ScreenshotUpdate, SessionEvent, list_devices,
+    list_processes, run_adb,
 };
+use inspector_app::state::screenshot::{apply_dirty_patch_or_create, decode_screenshot_surface};
 use inspector_protocol::{NodeKind, NodeRef, PROTOCOL_VERSION, PropertyValue, Snapshot};
 use inspector_source::{SourceIndex, is_framework_class};
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ struct Args {
     quick: bool,
     perf_slo: bool,
     reconnect_stress: usize,
+    hold_secs: u64,
 }
 
 impl Args {
@@ -44,6 +46,7 @@ impl Args {
         let mut quick = false;
         let mut perf_slo = false;
         let mut reconnect_stress = 0usize;
+        let mut hold_secs = 0u64;
 
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
@@ -69,6 +72,13 @@ impl Args {
                         .parse::<usize>()
                         .expect("--reconnect-stress count must be a positive integer");
                 }
+                "--hold-secs" => {
+                    hold_secs = it
+                        .next()
+                        .expect("--hold-secs requires seconds")
+                        .parse()
+                        .expect("u64");
+                }
                 other if !other.starts_with('-') && pkg.is_none() => pkg = Some(other.to_string()),
                 other if !other.starts_with('-') && repo.is_none() => {
                     repo = Some(PathBuf::from(other))
@@ -87,6 +97,7 @@ impl Args {
             quick,
             perf_slo,
             reconnect_stress,
+            hold_secs,
         }
     }
 }
@@ -136,13 +147,33 @@ fn main() {
     );
 
     // 2. Zero-config JVMTI Attach + Probe Reuse + Single-Client Preemption + Pong Handshake
-    let (session1, _rx1) = InspectorSession::connect_auto(&dev, &target).expect("connect #1");
+    let (session1, rx1) = InspectorSession::connect_auto(&dev, &target).expect("connect #1");
     assert_eq!(
         *session1.mode(),
         ConnectionMode::AgentAttached,
         "Expected AgentAttached, got {:?}",
         session1.mode()
     );
+    if args.hold_secs > 0 {
+        let _ = session1.set_auto_sync(true);
+        println!(
+            "AUI_HOLD_READY pid={} wire_v2={}",
+            target.pid,
+            session1.is_wire_v2()
+        );
+        let deadline = Instant::now() + Duration::from_secs(args.hold_secs);
+        let mut page_events = 0usize;
+        while Instant::now() < deadline {
+            if matches!(
+                rx1.recv_timeout(Duration::from_millis(100)),
+                Ok(SessionEvent::PageChanged { .. })
+            ) {
+                page_events += 1;
+            }
+        }
+        println!("AUI_HOLD_DONE page_events={page_events}");
+        return;
+    }
     let hs = session1
         .probe_handshake()
         .expect("Pong handshake missing on attached session")
@@ -510,6 +541,104 @@ fn main() {
         // 5b. Native Single-Property Reset (`ResetProperty`) preserving sibling edits
         verify_single_property_reset(&session, mut_target.node_id());
         println!("[7b] Native ResetProperty single-property restore verified");
+
+        // 5c. WP-13 Dirty-Rect Lossless Pixel Proof (`#00FF00`, ΔRGB = 0) & 0B FrameUnchanged
+        if session.is_wire_v2() {
+            let swatch = nodes
+                .iter()
+                .copied()
+                .find(|&n| is_on_screen(n, &snap) && n.res_id_name() == Some("color_swatch_accent"))
+                .or_else(|| {
+                    nodes.iter().copied().find(|&n| {
+                        is_on_screen(n, &snap)
+                            && !n.has_children()
+                            && n.class_name() == "android.view.View"
+                            && n.bounds().width() >= 40
+                            && n.bounds().height() >= 20
+                    })
+                })
+                .unwrap_or(mut_target);
+
+            let t_dirty = Instant::now();
+            let (_, dirty_update) = session
+                .set_property_and_sync_progressive_opts(
+                    swatch.node_id(),
+                    "bg_color",
+                    PropertyValue::Color("#FF00FF00".into()),
+                    true,
+                    true,
+                )
+                .expect("SetPropertyAndSync(bg_color=#00FF00)")
+                .into_complete_update(Duration::from_secs(8))
+                .expect("dirty screenshot update");
+            let dirty_ms = t_dirty.elapsed().as_secs_f64() * 1000.0;
+            let Some(ScreenshotUpdate::DirtyRect(patch)) = dirty_update else {
+                panic!("Expected ScreenshotUpdate::DirtyRect, got {dirty_update:?}");
+            };
+            let patch_rgba =
+                image::load_from_memory_with_format(&patch.data, image::ImageFormat::Png)
+                    .expect("decode dirty PNG")
+                    .into_rgba8();
+            let px = patch_rgba
+                .get_pixel(patch_rgba.width() / 2, patch_rgba.height() / 2)
+                .0;
+            let center_hex = format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]);
+            assert_eq!(center_hex, "#00FF00", "Dirty center mismatch: {center_hex}");
+            let base_surf = decode_screenshot_surface(shot.clone()).expect("decode base shot");
+            let composited = apply_dirty_patch_or_create(Some(base_surf.as_ref()), &patch)
+                .expect("composite dirty patch");
+            let sampled_hex = composited
+                .sample_pixel_hex(
+                    (patch.x as f32 + patch.width as f32 * 0.5) / patch.full_width as f32,
+                    (patch.y as f32 + patch.height as f32 * 0.5) / patch.full_height as f32,
+                )
+                .expect("sample composited center");
+            assert_eq!(
+                sampled_hex, "#00FF00",
+                "Composited ΔRGB != 0: {sampled_hex}"
+            );
+            assert!(
+                patch.data.len() * 4 < shot.len(),
+                "Dirty PNG not << full JPEG"
+            );
+            assert_eq!(
+                session
+                    .reset_property(swatch.node_id(), "bg_color")
+                    .expect("reset"),
+                1
+            );
+            println!(
+                "[7c] WP-13 Dirty-Rect PixelCopy(srcRect) verified in {dirty_ms:.1}ms: rect=({},{} {}x{}), bytes={}B vs full={}B ({:.1}x smaller), center={center_hex}, surface_pick={sampled_hex} (ΔRGB=0)",
+                patch.x,
+                patch.y,
+                patch.width,
+                patch.height,
+                patch.data.len(),
+                shot.len(),
+                shot.len() as f64 / patch.data.len().max(1) as f64
+            );
+            let (_, u1) = session
+                .fetch_snapshot_progressive(None, true)
+                .expect("s1")
+                .into_complete_update(Duration::from_secs(8))
+                .expect("shot1");
+            assert!(matches!(u1, Some(ScreenshotUpdate::Full(ref b)) if !b.is_empty()));
+            let t_u = Instant::now();
+            let (_, u2) = session
+                .fetch_snapshot_progressive(None, true)
+                .expect("s2")
+                .into_complete_update(Duration::from_secs(8))
+                .expect("shot2");
+            assert_eq!(
+                u2,
+                Some(ScreenshotUpdate::Unchanged),
+                "Expected 0B FrameUnchanged"
+            );
+            println!(
+                "[7d] WP-13 FrameUnchanged (0B static skip) verified in {:.1}ms",
+                t_u.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         // 6. Optional CustomView Mutation
         if let Some(custom) = nodes

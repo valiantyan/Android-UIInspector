@@ -155,9 +155,11 @@ impl Render for ScreenCanvasPanel {
             selected_bounds: selected_bounds.as_ref().map(|(r, _)| *r),
         });
         let hover_overlay = app.canvas_hover_overlay.clone();
+        let optimistic_overlay = app.optimistic_canvas_overlay.clone();
         let color_badge = app.color_readout_badge.clone();
         let color_picker_active = app.selection.color_picker_active;
         let show_all_bounds = app.selection.show_all_bounds;
+        let optimistic_rendering = app.edits.optimistic_rendering;
         let has_snapshot = app.snapshot.snapshot.is_some();
         let canvas_zoom_is_none = app.selection.canvas_zoom.is_none();
         let use_dp_unit = app.selection.use_dp_unit;
@@ -474,6 +476,7 @@ impl Render for ScreenCanvasPanel {
             )
             .child(bounds_tracker)
             .children(bounds_overlay)
+            .child(optimistic_overlay)
             .child(hover_overlay)
             .children(hit_menu_el)
             .children(selected_bounds.and_then(|(r, name)| {
@@ -556,6 +559,7 @@ impl Render for ScreenCanvasPanel {
         let app_zout = app_entity.clone();
         let app_zfit = app_entity.clone();
         let app_zin = app_entity.clone();
+        let app_opt = app_entity.clone();
         let app_bounds = app_entity;
 
         let panel = panel_frame(p)
@@ -676,6 +680,24 @@ impl Render for ScreenCanvasPanel {
                                             .text_color(p.text_secondary)
                                             .child(zoom_pct_text),
                                     ),
+                            )
+                            .child(
+                                glass_chip(
+                                    p,
+                                    "toggle-optimistic-render",
+                                    "乐观预览",
+                                    optimistic_rendering,
+                                )
+                                .aria_label(if optimistic_rendering {
+                                    "乐观预览: 开"
+                                } else {
+                                    "乐观预览: 关"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    app_opt.update(cx, |this, cx| {
+                                        this.toggle_optimistic_rendering(cx);
+                                    });
+                                }),
                             )
                             .child(
                                 glass_chip(p, "toggle-all-bounds", "全部边框", show_all_bounds)

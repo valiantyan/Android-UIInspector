@@ -38,6 +38,11 @@ public final class WireV2Codec {
     public static final int MSG_SCREENSHOT_BIN = 5;
     public static final int MSG_PUSH_EVENT = 6;
     public static final int MSG_CANCEL_REQ = 7;
+    public static final int MSG_NET_EVENT_BIN = 8;
+    public static final int MSG_NET_HISTORY_BIN = 9;
+    public static final int MSG_NET_BODY_CHUNK_BIN = 10;
+    public static final int MSG_SCREENSHOT_DIRTY_BIN = 11;
+    public static final int MSG_FRAME_UNCHANGED = 12;
 
     private WireV2Codec() {}
 
@@ -164,6 +169,40 @@ public final class WireV2Codec {
         out.write(hdr);
         if (len > 0) {
             out.write(payload, off, len);
+        }
+        out.flush();
+    }
+
+    /** Zero-copy Wire v2 frame write directly from a {@link MuxTransport.PayloadSource}. */
+    public static void writeV2FrameFromSource(
+            OutputStream out,
+            int flags,
+            int msgType,
+            int reqId,
+            MuxTransport.PayloadSource source,
+            int off,
+            int len
+    ) throws IOException {
+        if (len < 0 || len > MAX_FRAME_LEN) {
+            throw new IOException("Wire v2 payload length out of range: " + len);
+        }
+        byte[] hdr = new byte[]{
+                WIRE_V2_MAGIC,
+                (byte) (flags & 0xFF),
+                (byte) ((msgType >>> 8) & 0xFF),
+                (byte) (msgType & 0xFF),
+                (byte) ((reqId >>> 24) & 0xFF),
+                (byte) ((reqId >>> 16) & 0xFF),
+                (byte) ((reqId >>> 8) & 0xFF),
+                (byte) (reqId & 0xFF),
+                (byte) ((len >>> 24) & 0xFF),
+                (byte) ((len >>> 16) & 0xFF),
+                (byte) ((len >>> 8) & 0xFF),
+                (byte) (len & 0xFF)
+        };
+        out.write(hdr);
+        if (len > 0 && source != null) {
+            source.writeRange(out, off, len);
         }
         out.flush();
     }

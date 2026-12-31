@@ -1,9 +1,9 @@
-use super::screenshot::{ScreenshotSurface, decode_screenshot_surface};
+use super::screenshot::{ScreenshotApplyResult, ScreenshotSurface, apply_screenshot_update};
 use super::source::collect_page_badges;
 use super::tree_model::{TreeBuildParams, visible_node_ids};
 use super::{AppScreen, InspectorApp, PanelMask};
 use gpui::{Context, Window};
-use inspector_adb::{ConnectionMode, InspectorSession, ProgressiveSnapshot};
+use inspector_adb::{ConnectionMode, InspectorSession, ProgressiveSnapshot, ScreenshotUpdate};
 use inspector_protocol::{NodeRef, PropertyValue, Rect, Snapshot, WindowKind};
 use std::io;
 use std::sync::{Arc, mpsc};
@@ -13,7 +13,8 @@ pub(crate) struct PreparedSnapshot {
     pub(crate) snapshot: Snapshot,
     pub(crate) visible_rects: Arc<Vec<Rect>>,
     pub(crate) surface: Option<Arc<ScreenshotSurface>>,
-    pub(crate) screenshot_rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    pub(crate) immediate_update: Option<ScreenshotUpdate>,
+    pub(crate) screenshot_rx: Option<mpsc::Receiver<io::Result<ScreenshotUpdate>>>,
 }
 
 const MAX_OVERLAY_BOUNDS_RECTS: usize = 240;
@@ -68,14 +69,18 @@ fn prepare_from_progressive(
         }
     }
 
-    // If screenshot bytes are already immediately ready (Wire v1 / Fallback / fast local),
-    // decode zero-copy now; otherwise keep `screenshot_rx` for progressive async canvas update!
+    // If screenshot update is already ready, decode full frames now or retain DirtyRect/Unchanged
+    // for compositing against the active surface; otherwise keep `screenshot_rx` for async update.
     let mut surface = None;
+    let mut immediate_update = None;
     let mut pending_rx = None;
     if let Some(rx) = screenshot_rx {
         match rx.try_recv() {
-            Ok(Ok(bytes)) => {
-                surface = decode_screenshot_surface(bytes);
+            Ok(Ok(ScreenshotUpdate::Full(bytes))) => {
+                surface = super::screenshot::decode_screenshot_surface(bytes);
+            }
+            Ok(Ok(other)) => {
+                immediate_update = Some(other);
             }
             Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {}
             Err(mpsc::TryRecvError::Empty) => {
@@ -88,6 +93,7 @@ fn prepare_from_progressive(
         snapshot,
         visible_rects: Arc::new(visible_rects),
         surface,
+        immediate_update,
         screenshot_rx: pending_rx,
     }
 }
@@ -102,17 +108,32 @@ pub(crate) fn fetch_snapshot_with_selected_props(
     Ok(prepare_from_progressive(session, prog, preferred_node_id))
 }
 
+/// Fetches a tree-only flat Arena snapshot (used during debounced dirty-rect calibration).
+pub(crate) fn fetch_snapshot_tree_only(
+    session: &InspectorSession,
+    preferred_node_id: Option<u64>,
+) -> io::Result<PreparedSnapshot> {
+    let prog = session.fetch_snapshot_progressive(preferred_node_id, false)?;
+    Ok(prepare_from_progressive(session, prog, preferred_node_id))
+}
+
 /// Executes compound `SetPropertyAndSync` in a single Wire v2 round-trip (tree + selected props
-/// immediately, screenshot progressively).
+/// immediately, screenshot or lossless dirty rect progressively).
 pub(crate) fn set_property_and_sync_prepared(
     session: &InspectorSession,
     node_id: u64,
     key: &str,
     value: PropertyValue,
     include_screenshot: bool,
+    prefer_dirty_rect: bool,
 ) -> io::Result<PreparedSnapshot> {
-    let prog =
-        session.set_property_and_sync_progressive(node_id, key, value, include_screenshot)?;
+    let prog = session.set_property_and_sync_progressive_opts(
+        node_id,
+        key,
+        value,
+        include_screenshot,
+        prefer_dirty_rect,
+    )?;
     Ok(prepare_from_progressive(session, prog, Some(node_id)))
 }
 
@@ -199,6 +220,7 @@ impl InspectorApp {
             snapshot: snap,
             visible_rects,
             surface: decoded_surface,
+            immediate_update,
             screenshot_rx,
         } = prepared;
         let prev_top_win = self.snapshot.snapshot.as_ref().and_then(|s| {
@@ -217,6 +239,13 @@ impl InspectorApp {
 
         if let Some(surf) = decoded_surface {
             self.replace_screenshot_surface(Some(surf), window, cx);
+        } else if let Some(update) = immediate_update {
+            if let ScreenshotApplyResult::Replace(next_surf) =
+                apply_screenshot_update(self.snapshot.screenshot.as_deref(), update)
+                && let Some(surf) = next_surf
+            {
+                self.replace_screenshot_surface(Some(surf), window, cx);
+            }
         } else if screenshot_rx.is_none() && prev_top_win != next_top_win {
             self.replace_screenshot_surface(None, window, cx);
         }
@@ -268,26 +297,36 @@ impl InspectorApp {
         let epoch = self.session.session_gen;
 
         if let Some(rx) = screenshot_rx {
+            let existing_surface = self.snapshot.screenshot.clone();
             let shot_task = cx.background_executor().spawn(async move {
                 match rx.recv_timeout(Duration::from_secs(8)) {
-                    Ok(Ok(bytes)) => decode_screenshot_surface(bytes),
+                    Ok(Ok(update)) => {
+                        Some(apply_screenshot_update(existing_surface.as_deref(), update))
+                    }
                     _ => None,
                 }
             });
             cx.spawn_in(window, async move |this, cx| {
-                let maybe_surf = shot_task.await;
+                let maybe_res = shot_task.await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     if this.session.session_gen != epoch
                         || this.snapshot.snapshot_gen != expected_snap_gen
                     {
                         return;
                     }
-                    if let Some(surf) = maybe_surf {
-                        this.replace_screenshot_surface(Some(surf), window, cx);
-                        this.notify_panels(PanelMask::CANVAS, cx);
-                    } else if top_window_changed {
-                        this.replace_screenshot_surface(None, window, cx);
-                        this.notify_panels(PanelMask::CANVAS, cx);
+                    match maybe_res {
+                        Some(ScreenshotApplyResult::KeepExisting) => {
+                            // 0B FrameUnchanged: zero decode, zero texture upload, zero canvas redraw!
+                        }
+                        Some(ScreenshotApplyResult::Replace(Some(surf))) => {
+                            this.replace_screenshot_surface(Some(surf), window, cx);
+                            this.notify_panels(PanelMask::CANVAS, cx);
+                        }
+                        _ if top_window_changed => {
+                            this.replace_screenshot_surface(None, window, cx);
+                            this.notify_panels(PanelMask::CANVAS, cx);
+                        }
+                        _ => {}
                     }
                 });
             })
@@ -519,6 +558,7 @@ impl InspectorApp {
             snapshot: snap,
             visible_rects: Arc::new(visible_rects),
             surface,
+            immediate_update: None,
             screenshot_rx: None,
         };
         self.session.screen = AppScreen::Workspace;

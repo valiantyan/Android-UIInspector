@@ -606,6 +606,7 @@ CONTRACT_JSON="$AGENT_TEST_DIR/snapshot_contract.json"
 NET_CONTRACT_JSON="$AGENT_TEST_DIR/network_contract.json"
 FRAME_CONTRACT_BIN="$AGENT_TEST_DIR/frame_contract.bin"
 WIRE_V2_CONTRACT_BIN="$AGENT_TEST_DIR/wire_v2_contract.bin"
+WP13_CONTRACT_BIN="$AGENT_TEST_DIR/wp13_net_dirty_contract.bin"
 rm -rf "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
 mkdir -p "$AGENT_TEST_DIR" "$AGENT_TEST_SHIM_DIR"
 TEST_JAVA_FILES=()
@@ -620,7 +621,7 @@ done < <(find "$ROOT_DIR/agent-android/test/org" -name '*.java' -print0)
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -cp "$ANDROID_JAR" -d "$AGENT_TEST_DIR" "${TEST_JAVA_FILES[@]}"
 "$JAVAC" --release 11 -Xlint:unchecked -Werror -d "$AGENT_TEST_SHIM_DIR" "${SHIM_JAVA_FILES[@]}"
 # Prepend test-only org.json runtime shim ahead of android.jar stub classes on Host-JVM execution.
-"$JAVA" -cp "$AGENT_TEST_SHIM_DIR:$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON" "$FRAME_CONTRACT_BIN" "$WIRE_V2_CONTRACT_BIN"
+"$JAVA" -cp "$AGENT_TEST_SHIM_DIR:$AGENT_TEST_DIR:$ANDROID_JAR" dev.aui.agent.AgentPureSelfTest "$CONTRACT_JSON" "$NET_CONTRACT_JSON" "$FRAME_CONTRACT_BIN" "$WIRE_V2_CONTRACT_BIN" "$WP13_CONTRACT_BIN"
 
 echo "==> Checking rustfmt"
 cargo fmt --all -- --check
@@ -638,6 +639,7 @@ AUI_JAVA_CONTRACT_JSON="$CONTRACT_JSON" \
 AUI_JAVA_NETWORK_CONTRACT_JSON="$NET_CONTRACT_JSON" \
 AUI_JAVA_FRAME_CONTRACT_BIN="$FRAME_CONTRACT_BIN" \
 AUI_JAVA_WIRE_V2_CONTRACT_BIN="$WIRE_V2_CONTRACT_BIN" \
+AUI_JAVA_WP13_CONTRACT_BIN="$WP13_CONTRACT_BIN" \
   cargo test --workspace ${CARGO_LOCKED_FLAGS[@]+"${CARGO_LOCKED_FLAGS[@]}"}
 
 echo "==> All checks passed"

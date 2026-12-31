@@ -1,5 +1,7 @@
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use inspector_adb::ScreenshotUpdate;
+use inspector_protocol::{DIRTY_FORMAT_PNG, DirtyRectPatch};
 use std::sync::Arc;
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -99,6 +101,113 @@ impl ScreenshotSurface {
             cx.drop_image(img.clone(), Some(window));
         }
     }
+
+    /// Exports current frame pixels as a mutable BGRA byte buffer `(width, height, bgra)` so
+    /// lossless dirty-rect patches composite with exact `ΔRGB = 0` color-picking accuracy.
+    fn to_bgra_buffer(&self) -> Option<(u32, u32, Vec<u8>)> {
+        match self {
+            Self::RenderImage(img) => {
+                let bytes = img.as_bytes(0)?;
+                let sz = img.size(0);
+                let w: i32 = sz.width.into();
+                let h: i32 = sz.height.into();
+                if w <= 0 || h <= 0 {
+                    return None;
+                }
+                Some((w as u32, h as u32, bytes.to_vec()))
+            }
+            #[cfg(target_os = "macos")]
+            Self::Nv12 {
+                buffer,
+                width,
+                height,
+            } => nv12_to_bgra_bytes(buffer, *width, *height).map(|b| (*width, *height, b)),
+        }
+    }
+}
+
+/// Outcome of applying a Wire v2 `ScreenshotUpdate` against the current canvas surface.
+pub enum ScreenshotApplyResult {
+    /// Static frame (`MSG_FRAME_UNCHANGED`): keep existing surface with zero decode/upload/redraw.
+    KeepExisting,
+    /// Full frame or composited dirty-rect surface ready to swap into `SnapshotStore`.
+    Replace(Option<Arc<ScreenshotSurface>>),
+}
+
+pub fn apply_screenshot_update(
+    existing: Option<&ScreenshotSurface>,
+    update: ScreenshotUpdate,
+) -> ScreenshotApplyResult {
+    match update {
+        ScreenshotUpdate::Unchanged => ScreenshotApplyResult::KeepExisting,
+        ScreenshotUpdate::Full(bytes) => {
+            ScreenshotApplyResult::Replace(decode_screenshot_surface(bytes))
+        }
+        ScreenshotUpdate::DirtyRect(patch) => {
+            ScreenshotApplyResult::Replace(apply_dirty_patch_or_create(existing, &patch))
+        }
+    }
+}
+
+/// Composites a lossless PNG `DirtyRectPatch` onto `existing` (converting NV12 → exact BGRA on
+/// first patch so patched pixels suffer zero YCbCr subsampling loss and preserve exact `ΔRGB = 0`
+/// for both display rendering and color-picker sampling).
+pub fn apply_dirty_patch_or_create(
+    existing: Option<&ScreenshotSurface>,
+    patch: &DirtyRectPatch,
+) -> Option<Arc<ScreenshotSurface>> {
+    if patch.format != DIRTY_FORMAT_PNG || patch.data.is_empty() {
+        return None;
+    }
+    let patch_rgba = image::load_from_memory_with_format(&patch.data, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let full_w = patch.full_width as u32;
+    let full_h = patch.full_height as u32;
+    if full_w == 0 || full_h == 0 {
+        return None;
+    }
+
+    let mut bgra = match existing.and_then(ScreenshotSurface::to_bgra_buffer) {
+        Some((ew, eh, buf)) if ew == full_w && eh == full_h => buf,
+        _ => {
+            let mut blank = vec![0u8; (full_w as usize) * (full_h as usize) * 4];
+            for px in blank.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            blank
+        }
+    };
+
+    let dst_x0 = patch.x as usize;
+    let dst_y0 = patch.y as usize;
+    let copy_w = (patch.width as usize)
+        .min(patch_rgba.width() as usize)
+        .min((full_w as usize).saturating_sub(dst_x0));
+    let copy_h = (patch.height as usize)
+        .min(patch_rgba.height() as usize)
+        .min((full_h as usize).saturating_sub(dst_y0));
+    let src_raw = patch_rgba.as_raw();
+    let src_stride = patch_rgba.width() as usize * 4;
+    let dst_stride = full_w as usize * 4;
+
+    for row in 0..copy_h {
+        let src_row = &src_raw[row * src_stride..row * src_stride + copy_w * 4];
+        let dst_row_off = (dst_y0 + row) * dst_stride + dst_x0 * 4;
+        let dst_row = &mut bgra[dst_row_off..dst_row_off + copy_w * 4];
+        for col in 0..copy_w {
+            let s = col * 4;
+            dst_row[s] = src_row[s + 2]; // B
+            dst_row[s + 1] = src_row[s + 1]; // G
+            dst_row[s + 2] = src_row[s]; // R
+            dst_row[s + 3] = src_row[s + 3]; // A
+        }
+    }
+
+    let img = RgbaImage::from_raw(full_w, full_h, bgra)?;
+    Some(Arc::new(ScreenshotSurface::RenderImage(Arc::new(
+        RenderImage::new([Frame::new(img)]),
+    ))))
 }
 
 /// Decodes raw Android screenshot bytes (JPEG / PNG / WebP) into a zero-copy `ScreenshotSurface`
@@ -433,6 +542,62 @@ fn sample_nv12_pixel(
     sampled
 }
 
+#[cfg(target_os = "macos")]
+fn nv12_to_bgra_bytes(buffer: &CVPixelBuffer, width: u32, height: u32) -> Option<Vec<u8>> {
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+        CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+        CVPixelBufferUnlockBaseAddress, kCVReturnSuccess,
+    };
+
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let status = unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+    if status != kCVReturnSuccess {
+        return None;
+    }
+
+    let out = (|| -> Option<Vec<u8>> {
+        let p0_ptr = CVPixelBufferGetBaseAddressOfPlane(buffer, 0).cast::<u8>();
+        let p0_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+        let p0_h = CVPixelBufferGetHeightOfPlane(buffer, 0);
+        let p1_ptr = CVPixelBufferGetBaseAddressOfPlane(buffer, 1).cast::<u8>();
+        let p1_stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+        let p1_h = CVPixelBufferGetHeightOfPlane(buffer, 1);
+        if p0_ptr.is_null() || p1_ptr.is_null() || p0_h < h || p1_h < (h / 2) {
+            return None;
+        }
+        // SAFETY: `buffer` is locked ReadOnly and plane bounds were validated above.
+        let y_plane = unsafe { std::slice::from_raw_parts(p0_ptr, p0_stride * p0_h) };
+        let uv_plane = unsafe { std::slice::from_raw_parts(p1_ptr, p1_stride * p1_h) };
+
+        let mut bgra = vec![0u8; w * h * 4];
+        for row in 0..h {
+            let y_row = &y_plane[row * p0_stride..row * p0_stride + w];
+            let uv_row = &uv_plane[(row / 2) * p1_stride..(row / 2) * p1_stride + (w / 2) * 2];
+            let dst_row = &mut bgra[row * w * 4..(row + 1) * w * 4];
+            for (col, &yv) in y_row.iter().enumerate() {
+                let uv_off = (col / 2).min((w / 2).saturating_sub(1)) * 2;
+                let cb = uv_row[uv_off];
+                let cr = uv_row[uv_off + 1];
+                let (r, g, b) = ycbcr_full_range_to_rgb(yv, cb, cr);
+                let d = col * 4;
+                dst_row[d] = b;
+                dst_row[d + 1] = g;
+                dst_row[d + 2] = r;
+                dst_row[d + 3] = 0xFF;
+            }
+        }
+        Some(bgra)
+    })();
+
+    let _ = unsafe { CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +791,58 @@ mod tests {
         );
         assert_eq!(sample_bgra_pixel(&buf, 0, 2, 0.5, 0.5), None);
         assert_eq!(sample_bgra_pixel(&buf[..4], 2, 2, 0.9, 0.9), None);
+    }
+
+    #[test]
+    fn dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb() {
+        let w = 200u32;
+        let h = 200u32;
+        let base_rgb = make_quadrant_rgb(w, h);
+        let base_jpeg = encode_jpeg(&base_rgb, 90);
+        let base_surface = decode_screenshot_surface(base_jpeg).expect("decode base");
+
+        // Create a lossless #00FF00 PNG dirty patch at (20, 30, 60x40) — inside top-left red quadrant!
+        let mut patch_png = Vec::new();
+        let patch_img = image::RgbaImage::from_pixel(60, 40, image::Rgba([0x00, 0xFF, 0x00, 0xFF]));
+        image::codecs::png::PngEncoder::new(&mut patch_png)
+            .write_image(&patch_img, 60, 40, image::ExtendedColorType::Rgba8)
+            .unwrap();
+
+        let patch = DirtyRectPatch {
+            format: DIRTY_FORMAT_PNG,
+            full_width: w as u16,
+            full_height: h as u16,
+            x: 20,
+            y: 30,
+            width: 60,
+            height: 40,
+            data: patch_png,
+        };
+
+        let patched = apply_dirty_patch_or_create(Some(base_surface.as_ref()), &patch)
+            .expect("composite dirty patch");
+        assert_eq!(patched.dimensions(), (w, h));
+
+        // Center of dirty rect (50, 50) -> norm (0.25, 0.25): MUST be exact #00FF00 (ΔRGB = 0)!
+        assert_eq!(
+            patched
+                .sample_pixel_hex(50.0 / w as f32, 50.0 / h as f32)
+                .as_deref(),
+            Some("#00FF00"),
+            "patched dirty-rect center must preserve exact ΔRGB = 0 for color picker"
+        );
+        // Outside dirty rect in top-left quadrant (5, 5): stays red!
+        assert_rgb_close(
+            &patched
+                .sample_pixel_hex(5.0 / w as f32, 5.0 / h as f32)
+                .unwrap(),
+            (255, 0, 0),
+            6,
+        );
+        // FrameUnchanged returns KeepExisting with zero decode
+        assert!(matches!(
+            apply_screenshot_update(Some(patched.as_ref()), ScreenshotUpdate::Unchanged),
+            ScreenshotApplyResult::KeepExisting
+        ));
     }
 }

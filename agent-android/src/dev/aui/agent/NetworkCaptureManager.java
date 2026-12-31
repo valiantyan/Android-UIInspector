@@ -36,6 +36,10 @@ public final class NetworkCaptureManager {
         void onNetworkEventBytes(byte[] utf8Envelope);
     }
 
+    public interface BinaryListener {
+        void onNetworkBinaryRecord(BinaryNetFrame.RecordData record, boolean isDeltaUpdate);
+    }
+
     private static final byte[] HISTORY_SUFFIX = "]}".getBytes(StandardCharsets.UTF_8);
     private static final byte[] NET_EVENT_PREFIX =
             "{\"msg\":\"NetworkEvent\",\"record\":".getBytes(StandardCharsets.UTF_8);
@@ -43,18 +47,29 @@ public final class NetworkCaptureManager {
     private static final class StoredEntry {
         final long requestId;
         byte[] utf8Json;
+        BinaryNetFrame.RecordData binaryData;
         long retainedBytes;
 
-        StoredEntry(long requestId, byte[] utf8Json, long retainedBytes) {
+        StoredEntry(long requestId, byte[] utf8Json, BinaryNetFrame.RecordData binaryData, long retainedBytes) {
             this.requestId = requestId;
             this.utf8Json = utf8Json;
+            this.binaryData = binaryData;
             this.retainedBytes = retainedBytes;
+        }
+
+        void recycleIfEvicted() {
+            BinaryNetFrame.RecordData b = binaryData;
+            if (b != null) {
+                if (b.reqBodyUtf8 != null) b.reqBodyUtf8.recycleToPool();
+                if (b.respBodyUtf8 != null) b.respBodyUtf8.recycleToPool();
+            }
         }
     }
 
     private static final AtomicBoolean INSTALLED = new AtomicBoolean(false);
     private static final AtomicBoolean RESCANNING = new AtomicBoolean(false);
     private static final AtomicBoolean CAPTURING = new AtomicBoolean(true);
+    private static final AtomicBoolean PAUSED_FOR_DISCONNECT = new AtomicBoolean(false);
     private static final AtomicLong NEXT_ID = new AtomicLong(1);
     private static final AtomicLong LAST_RESCAN_MS = new AtomicLong(0);
     private static final AtomicInteger HOOKED_OKHTTP_COUNT = new AtomicInteger(0);
@@ -64,8 +79,21 @@ public final class NetworkCaptureManager {
     private static final HashMap<Long, StoredEntry> BY_ID = new HashMap<>();
     private static long totalBodyBytes = 0L;
     private static volatile Listener activeListener = null;
+    private static volatile BinaryListener activeBinaryListener = null;
 
     private NetworkCaptureManager() {}
+
+    private static void logInfo(String msg) {
+        try {
+            Log.i(TAG, msg);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void logWarn(String msg, Throwable err) {
+        try {
+            Log.w(TAG, msg, err);
+        } catch (Throwable ignored) {}
+    }
 
     private static int scanOkHttpGuarded() {
         if (!RESCANNING.compareAndSet(false, true)) {
@@ -92,7 +120,7 @@ public final class NetworkCaptureManager {
                 int okHttpCount = scanOkHttpGuarded();
                 HOOKED_OKHTTP_COUNT.addAndGet(okHttpCount);
                 LAST_RESCAN_MS.set(System.currentTimeMillis());
-                Log.i(TAG, "Network hooks installed: urlConnection=" + urlOk + ", okHttpClients=" + okHttpCount);
+                logInfo("Network hooks installed: urlConnection=" + urlOk + ", okHttpClients=" + okHttpCount);
                 // One delayed follow-up scan to catch lazy DI/Retrofit singletons created right after startup
                 if (okHttpCount == 0) {
                     try {
@@ -102,11 +130,11 @@ public final class NetworkCaptureManager {
                     HOOKED_OKHTTP_COUNT.addAndGet(later);
                     LAST_RESCAN_MS.set(System.currentTimeMillis());
                     if (later > 0) {
-                        Log.i(TAG, "Delayed OkHttp scan hooked " + later + " client(s)");
+                        logInfo("Delayed OkHttp scan hooked " + later + " client(s)");
                     }
                 }
             } catch (Throwable err) {
-                Log.w(TAG, "Network hook install error", err);
+                logWarn("Network hook install error", err);
             }
         }, "AuiNetInstall");
         t.setDaemon(true);
@@ -143,7 +171,7 @@ public final class NetworkCaptureManager {
                 int added = scanOkHttpGuarded();
                 if (added > 0) {
                     HOOKED_OKHTTP_COUNT.addAndGet(added);
-                    Log.i(TAG, "Rescanned OkHttp and hooked " + added + " new client(s)");
+                    logInfo("Rescanned OkHttp and hooked " + added + " new client(s)");
                 }
             } catch (Throwable ignored) {}
         }, "AuiNetRescan");
@@ -161,7 +189,7 @@ public final class NetworkCaptureManager {
             int added = scanOkHttpGuarded();
             if (added > 0) {
                 int total = HOOKED_OKHTTP_COUNT.addAndGet(added);
-                Log.i(TAG, "Manual rescan hooked " + added + " new OkHttp client(s), total=" + total);
+                logInfo("Manual rescan hooked " + added + " new OkHttp client(s), total=" + total);
                 return total;
             }
         } catch (Throwable ignored) {}
@@ -169,12 +197,34 @@ public final class NetworkCaptureManager {
     }
 
     public static boolean isCapturing() {
-        return CAPTURING.get();
+        return CAPTURING.get()
+                && !PAUSED_FOR_DISCONNECT.get()
+                && !ProbeCircuitBreaker.isTripped();
+    }
+
+    /** Enters zero-allocation passthrough state when the last desktop client disconnects. */
+    public static void onClientDisconnected() {
+        PAUSED_FOR_DISCONNECT.set(true);
+    }
+
+    /** Resumes capturing (if user-enabled and not circuit-broken) when a desktop client connects. */
+    public static void onClientConnected() {
+        PAUSED_FOR_DISCONNECT.set(false);
+    }
+
+    public static boolean isPausedForDisconnect() {
+        return PAUSED_FOR_DISCONNECT.get();
+    }
+
+    /** Invoked by {@link ProbeCircuitBreaker} on trip: stops capture and releases all buffered entries. */
+    static void pauseForCircuitBreak() {
+        CAPTURING.set(false);
+        clearHistory();
     }
 
     public static void setCapturing(boolean enabled) {
         CAPTURING.set(enabled);
-        if (enabled) {
+        if (enabled && !PAUSED_FOR_DISCONNECT.get() && !ProbeCircuitBreaker.isTripped()) {
             ensureInstalledAsync();
             rescanOkHttpDebouncedAsync();
         }
@@ -185,7 +235,7 @@ public final class NetworkCaptureManager {
     }
 
     public static boolean hasActiveListener() {
-        return activeListener != null;
+        return activeListener != null || activeBinaryListener != null;
     }
 
     public static void setListener(Listener listener) {
@@ -198,31 +248,84 @@ public final class NetworkCaptureManager {
         }
     }
 
+    public static void setBinaryListener(BinaryListener listener) {
+        activeBinaryListener = listener;
+    }
+
+    public static void clearBinaryListener(BinaryListener listener) {
+        if (activeBinaryListener == listener) {
+            activeBinaryListener = null;
+        }
+    }
+
     public static void clearHistory() {
         synchronized (LOCK) {
+            for (StoredEntry e : HISTORY) {
+                e.recycleIfEvicted();
+            }
             HISTORY.clear();
             BY_ID.clear();
             totalBodyBytes = 0L;
         }
     }
 
-    /** Streams pre-encoded UTF-8 JSON records straight into {@code out} without building a DOM. */
+    /** Returns a shallow snapshot of buffered records for Wire v2 per-record streaming history. */
+    public static List<BinaryNetFrame.RecordData> snapshotHistoryForBinary() {
+        synchronized (LOCK) {
+            List<BinaryNetFrame.RecordData> out = new ArrayList<>(HISTORY.size());
+            for (StoredEntry e : HISTORY) {
+                BinaryNetFrame.RecordData data = toBinaryData(e);
+                if (data != null) {
+                    out.add(data);
+                }
+            }
+            return out;
+        }
+    }
+
+    /** Looks up a single buffered record by requestId (for high-priority FetchNetworkBody boost). */
+    public static BinaryNetFrame.RecordData findRecordForBinary(long requestId) {
+        synchronized (LOCK) {
+            StoredEntry e = BY_ID.get(requestId);
+            return e != null ? toBinaryData(e) : null;
+        }
+    }
+
+    private static BinaryNetFrame.RecordData toBinaryData(StoredEntry e) {
+        if (e.binaryData != null) {
+            return e.binaryData;
+        }
+        if (e.utf8Json != null && e.utf8Json.length > 0) {
+            return new BinaryNetFrame.RecordData(e.requestId, e.utf8Json, null, null, false);
+        }
+        return null;
+    }
+
+    /** Streams pre-encoded UTF-8 JSON records straight into {@code out} without building a DOM (v1 compat). */
     public static void writeHistoryResponseToBaos(WindowCollector.ExposedBaos out) {
         out.reset();
-        String prefixStr = "{\"msg\":\"NetworkHistory\",\"capturing\":" + CAPTURING.get()
+        String prefixStr = "{\"msg\":\"NetworkHistory\",\"capturing\":" + isCapturing()
                 + ",\"hooked_okhttp_count\":" + HOOKED_OKHTTP_COUNT.get() + ",\"records\":[";
         byte[] prefix = prefixStr.getBytes(StandardCharsets.UTF_8);
         out.write(prefix, 0, prefix.length);
         boolean first = true;
         synchronized (LOCK) {
             for (StoredEntry entry : HISTORY) {
-                if (entry.utf8Json == null || entry.utf8Json.length == 0) continue;
-                if (!first) {
-                    out.write(',');
-                } else {
-                    first = false;
+                if (entry.binaryData != null) {
+                    if (!first) {
+                        out.write(',');
+                    } else {
+                        first = false;
+                    }
+                    BinaryNetFrame.writeLegacyV1JsonToBaos(entry.binaryData, out);
+                } else if (entry.utf8Json != null && entry.utf8Json.length > 0) {
+                    if (!first) {
+                        out.write(',');
+                    } else {
+                        first = false;
+                    }
+                    out.write(entry.utf8Json, 0, entry.utf8Json.length);
                 }
-                out.write(entry.utf8Json, 0, entry.utf8Json.length);
             }
         }
         out.write(HISTORY_SUFFIX, 0, HISTORY_SUFFIX.length);
@@ -248,6 +351,65 @@ public final class NetworkCaptureManager {
         return out;
     }
 
+    /**
+     * Zero-copy payload-separated binary record emission (Wire v2 hot path):
+     * retains metadata JSON + raw 32 KiB UTF-8 body chunks directly without UTF-16 String or
+     * JSON-in-JSON escaping, and only reconstructs legacy v1 JSON if a v1 Listener is attached.
+     */
+    public static void emitBinaryRecord(
+            BinaryNetFrame.RecordData fullRecord,
+            BinaryNetFrame.RecordData eventRecord
+    ) {
+        if (!isCapturing() || fullRecord == null) {
+            return;
+        }
+        long exactBytes = fullRecord.retainedBytes();
+        synchronized (LOCK) {
+            StoredEntry existing = BY_ID.get(fullRecord.requestId);
+            if (existing != null) {
+                totalBodyBytes = Math.max(0L, totalBodyBytes - existing.retainedBytes);
+                existing.utf8Json = null;
+                existing.binaryData = fullRecord;
+                existing.retainedBytes = exactBytes;
+                totalBodyBytes += exactBytes;
+            } else {
+                StoredEntry created = new StoredEntry(fullRecord.requestId, null, fullRecord, exactBytes);
+                HISTORY.addLast(created);
+                BY_ID.put(fullRecord.requestId, created);
+                totalBodyBytes += exactBytes;
+            }
+            evictOverBudgetLocked();
+        }
+        BinaryNetFrame.RecordData toPush = eventRecord != null ? eventRecord : fullRecord;
+        BinaryListener binListener = activeBinaryListener;
+        if (binListener != null) {
+            try {
+                binListener.onNetworkBinaryRecord(toPush, toPush.isDeltaUpdate);
+            } catch (Throwable ignored) {}
+        }
+        Listener legacyListener = activeListener;
+        if (legacyListener != null) {
+            try {
+                WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(512);
+                BinaryNetFrame.writeLegacyV1JsonToBaos(toPush, baos);
+                byte[] legacyBytes = new byte[baos.length()];
+                System.arraycopy(baos.buffer(), 0, legacyBytes, 0, legacyBytes.length);
+                legacyListener.onNetworkEventBytes(wrapNetworkEventEnvelope(legacyBytes));
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void evictOverBudgetLocked() {
+        while (HISTORY.size() > MAX_RECORDS || (HISTORY.size() > 1 && totalBodyBytes > MAX_TOTAL_BODY_BYTES)) {
+            StoredEntry evicted = HISTORY.pollFirst();
+            if (evicted != null) {
+                BY_ID.remove(evicted.requestId);
+                totalBodyBytes = Math.max(0L, totalBodyBytes - evicted.retainedBytes);
+                evicted.recycleIfEvicted();
+            }
+        }
+    }
+
     public static void emitRecord(JSONObject recordJson, long requestId, long bodyCostBytes) {
         emitRecordUpdate(recordJson, recordJson, requestId, bodyCostBytes);
     }
@@ -263,7 +425,7 @@ public final class NetworkCaptureManager {
             long requestId,
             long ignoredBodyCostBytes
     ) {
-        if (!CAPTURING.get()) {
+        if (!isCapturing()) {
             return;
         }
         byte[] encoded = fullJson.toString().getBytes(StandardCharsets.UTF_8);
@@ -273,28 +435,37 @@ public final class NetworkCaptureManager {
             if (existing != null) {
                 totalBodyBytes = Math.max(0L, totalBodyBytes - existing.retainedBytes);
                 existing.utf8Json = encoded;
+                existing.binaryData = null;
                 existing.retainedBytes = exactBytes;
                 totalBodyBytes += exactBytes;
             } else {
-                StoredEntry created = new StoredEntry(requestId, encoded, exactBytes);
+                StoredEntry created = new StoredEntry(requestId, encoded, null, exactBytes);
                 HISTORY.addLast(created);
                 BY_ID.put(requestId, created);
                 totalBodyBytes += exactBytes;
             }
-            while (HISTORY.size() > MAX_RECORDS || (HISTORY.size() > 1 && totalBodyBytes > MAX_TOTAL_BODY_BYTES)) {
-                StoredEntry evicted = HISTORY.pollFirst();
-                if (evicted != null) {
-                    BY_ID.remove(evicted.requestId);
-                    totalBodyBytes = Math.max(0L, totalBodyBytes - evicted.retainedBytes);
-                }
-            }
+            evictOverBudgetLocked();
+        }
+        byte[] eventUtf8 = null;
+        BinaryListener binListener = activeBinaryListener;
+        if (binListener != null && eventJson != null) {
+            try {
+                eventUtf8 = (eventJson == fullJson)
+                        ? encoded
+                        : eventJson.toString().getBytes(StandardCharsets.UTF_8);
+                binListener.onNetworkBinaryRecord(
+                        new BinaryNetFrame.RecordData(requestId, eventUtf8, null, null, eventJson != fullJson),
+                        eventJson != fullJson);
+            } catch (Throwable ignored) {}
         }
         Listener listener = activeListener;
         if (listener != null && eventJson != null) {
             try {
-                byte[] eventUtf8 = (eventJson == fullJson)
-                        ? encoded
-                        : eventJson.toString().getBytes(StandardCharsets.UTF_8);
+                if (eventUtf8 == null) {
+                    eventUtf8 = (eventJson == fullJson)
+                            ? encoded
+                            : eventJson.toString().getBytes(StandardCharsets.UTF_8);
+                }
                 listener.onNetworkEventBytes(wrapNetworkEventEnvelope(eventUtf8));
             } catch (Throwable ignored) {}
         }

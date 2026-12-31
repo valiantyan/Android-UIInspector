@@ -22,11 +22,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ComposeInspector {
     private static final Object MISSING = new Object();
-    private static final int MAX_CLASS_CACHE = 1024;
     private static final int MAX_CL_CACHE = 64;
     private static final int MAX_BINDINGS_CACHE = 64;
-    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> METHOD_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Object>> FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ClassLoader, Object> POSITION_METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, ComposeBindings> LAYOUT_NODE_BINDINGS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, MutableVectorBindings> MV_BINDINGS = new ConcurrentHashMap<>();
@@ -740,71 +737,11 @@ public final class ComposeInspector {
     }
 
     static Method findMethod(Class<?> cls, String methodName) {
-        ConcurrentHashMap<String, Object> perClass = METHOD_CACHE.get(cls);
-        if (perClass != null) {
-            Object cached = perClass.get(methodName);
-            if (cached != null) {
-                return cached == MISSING ? null : (Method) cached;
-            }
-        }
-        Class<?> c = cls;
-        Method found = null;
-        while (c != null) {
-            try {
-                Method m = c.getDeclaredMethod(methodName);
-                m.setAccessible(true);
-                found = m;
-                break;
-            } catch (NoSuchMethodException ignored) {
-                c = c.getSuperclass();
-            } catch (Throwable ignored) {
-                break;
-            }
-        }
-        if (perClass == null) {
-            if (METHOD_CACHE.size() >= MAX_CLASS_CACHE) {
-                METHOD_CACHE.clear();
-            }
-            ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
-            ConcurrentHashMap<String, Object> prev = METHOD_CACHE.putIfAbsent(cls, fresh);
-            perClass = prev != null ? prev : fresh;
-        }
-        perClass.put(methodName, found != null ? found : MISSING);
-        return found;
+        return ReflectCache.findZeroArgMethod(cls, methodName);
     }
 
     static Field findField(Class<?> cls, String fieldName) {
-        ConcurrentHashMap<String, Object> perClass = FIELD_CACHE.get(cls);
-        if (perClass != null) {
-            Object cached = perClass.get(fieldName);
-            if (cached != null) {
-                return cached == MISSING ? null : (Field) cached;
-            }
-        }
-        Field f = null;
-        Class<?> c = cls;
-        while (c != null) {
-            try {
-                Field df = c.getDeclaredField(fieldName);
-                df.setAccessible(true);
-                f = df;
-                break;
-            } catch (NoSuchFieldException ignored) {
-                c = c.getSuperclass();
-            } catch (Throwable ignored) {
-                break;
-            }
-        }
-        if (perClass == null) {
-            if (FIELD_CACHE.size() >= MAX_CLASS_CACHE) {
-                FIELD_CACHE.clear();
-            }
-            ConcurrentHashMap<String, Object> fresh = new ConcurrentHashMap<>();
-            ConcurrentHashMap<String, Object> prev = FIELD_CACHE.putIfAbsent(cls, fresh);
-            perClass = prev != null ? prev : fresh;
-        }
-        perClass.put(fieldName, f != null ? f : MISSING);
-        return f;
+        return ReflectCache.findField(cls, fieldName);
     }
 
     static Object invokeFirstZeroArg(Object target, String... methodNames) {
@@ -817,28 +754,14 @@ public final class ComposeInspector {
     }
 
     static Object invokeZeroArg(Object target, String methodName) {
-        if (target == null) return null;
-        Method m = findMethod(target.getClass(), methodName);
-        if (m == null) return null;
-        try {
-            return m.invoke(target);
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return ReflectCache.invokeZeroArg(target, methodName);
     }
 
     static Object readField(Object target, String fieldName) {
-        if (target == null) return null;
-        Field f = findField(target.getClass(), fieldName);
-        if (f == null) return null;
-        try {
-            return f.get(target);
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return ReflectCache.readField(target, fieldName);
     }
 
     static int methodCacheClassCount() {
-        return METHOD_CACHE.size();
+        return ReflectCache.cachedClassCount();
     }
 }

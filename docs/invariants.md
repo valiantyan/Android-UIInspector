@@ -14,7 +14,8 @@
 
 ## 3. 属性热修改仅内存生效且可完全还原
 - 所有热改操作（XML View / 自定义 View / Compose `GraphicsLayer`）只修改目标进程内存对象，严禁改写本地源码或设备持久化文件。
-- 首次修改某节点某属性前，端侧 `PropertyMutator` 必须保存原始基线值，保证单节点还原与一键全部还原精确恢复。
+- 首次修改某节点某属性前，端侧 `PropertyMutator` 必须保存原始基线值，保证单节点还原与一键全部还原精确恢复；纯渲染型属性（`alpha`/`bg_color`/`text_color`/`rotation`/`scale`/`translation`）仅调用 `invalidate()` 不无条件触发 `requestLayout()`；端侧 `awaitNextFrame` 须确保在 `ViewRootImpl` Traversal 提交新帧后再执行 `PixelCopy`。
+- 桌面 `<1ms` 乐观预览叠加层（`OptimisticCanvasOverlay`）必须保留严格递增的 `edit_seq`：RPC 失败时仅按失败 `edit_seq` 精确回滚对应字段不得覆盖更新点击，停手 80–120 ms 后必须以真机脏矩形像素与真实树坐标覆盖清除预测层，且始终提供配置/画布开关一键退回同步校准模式。
 - 只读边界不可破坏：控件 ID（`res_id`）及不可变 Compose 私有状态必须明确标记 `editable = false` 并提供只读说明。
 
 ## 4. 纯 ADB 只读降级安全
@@ -27,4 +28,4 @@
 ## 6. 渲染流畅度与内存安全（宿主 + 端侧）
 - **桌面渲染热路径零冗余计算**：`render()` 与滚轮/悬停等高频路径禁止对全量数据做无条件深拷贝（大对象优先 `Arc` 共享），禁止对折叠或不可见项执行 JSON 解析、格式化或 cURL 拼接；条目数可能超过 50 的滚动列表必须使用虚拟化组件（`gpui::list` / `uniform_list`）并避免嵌套滚动硬阻断（如在可滚动子区外层滥用 `.occlude()`）。
 - **跨视图按需通知**：观察 `InspectorApp` 的独立窗口或子视图必须按版本号或相关字段过滤变更，禁止由无关高频事件（如高频 logcat 或主画布悬停事件）连带触发整窗重绘（详见 [`docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`](./adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md)）。
-- **有界缓存与零内存泄漏**：所有内存队列、解析缓存、Wire v2 分片重组缓冲（上限 64 MiB / 64 并发流）与按 ID 索引的 UI 状态/滚动句柄（如 `network_records`、`adb_logs`、`resp_cache`、`resp_scroll_handles`）必须具备明确容量上限，或在收起、清空、淘汰、取消、断开连接时对称清理；`UiNodeFlat` 须维持 72 字节平铺连续 Arena 以避免主线程递归树释放抖动；端侧探针严禁长期持有已销毁 `Activity` / `View` 强引用，或泄漏后台线程与 Socket FD。
+- **有界缓存、硬预算熔断与零内存泄漏**：所有内存队列、解析缓存、Wire v2 分片重组缓冲（上限 64 MiB / 64 并发流）、延迟大网络体分片重组缓冲（上限 2 MiB / 32 并发流）与按 ID 索引的 UI 状态/滚动句柄（如 `network_records`、`adb_logs`、`resp_cache`、`resp_scroll_handles`）必须具备明确容量上限，或在收起、清空、淘汰、取消、断开连接时对称清理；`UiNodeFlat` 须维持 72 字节平铺连续 Arena 以避免主线程递归树释放抖动；端侧探针须由 `ProbeCircuitBreaker` 强制执行 **8 ms 软预算早停 / 150 ms 硬超时熔断**（连续 2 次超时或捕获 OOM 自动停用 Compose 反射/自动同步/抓包并释放全部缓冲池），最后一个桌面客户端断开后须自动暂停 `NetworkCaptureManager` 进入 0-alloc 透传态；端侧 `PixelCopy(srcRect)` 脏矩形须以无损 PNG 回传并在桌面精确合成以维持吸色 `ΔRGB = 0`，严禁长期持有已销毁 `Activity` / `View` 强引用或泄漏线程/FD。

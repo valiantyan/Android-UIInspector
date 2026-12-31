@@ -108,6 +108,7 @@ public final class AgentEntry {
             Log.i(TAG, "Agent already running, reusing existing server");
             return;
         }
+        ProbeCircuitBreaker.setOnTripHook(() -> OBSERVER.setAutoSyncEnabled(false));
         NetworkCaptureManager.ensureInstalledAsync();
         Thread serverThread = new Thread(() -> runServer(socketName), "AuiAgentServer");
         serverThread.setDaemon(true);
@@ -186,6 +187,8 @@ public final class AgentEntry {
         Thread pushThread = null;
 
         try {
+            ProbeCircuitBreaker.reset();
+            NetworkCaptureManager.onClientConnected();
             WindowCollector.resetFastPathVerification();
             in = new DataInputStream(new BufferedInputStream(client.getInputStream(), 16 * 1024));
             final OutputStream clientOut = new BufferedOutputStream(client.getOutputStream(), 16 * 1024);
@@ -317,7 +320,11 @@ public final class AgentEntry {
                 } catch (Throwable ignored) {}
             }
             closeQuietly(client);
-            ACTIVE_CLIENT.compareAndSet(client, null);
+            if (ACTIVE_CLIENT.compareAndSet(client, null)) {
+                // Last active desktop disconnected: enter 0-alloc passthrough state until reconnect
+                NetworkCaptureManager.onClientDisconnected();
+                StreamingNetworkTee.clearPool();
+            }
             ScreenCapturer.releasePools();
             FrameIo.releaseThreadLocals();
             PropertyMutator.purgeDeadBaselines();

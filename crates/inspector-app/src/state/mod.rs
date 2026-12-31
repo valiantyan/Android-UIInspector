@@ -4,6 +4,7 @@ mod events;
 pub mod network;
 pub mod network_export;
 pub mod network_export_stream;
+pub mod optimistic;
 pub mod properties;
 pub mod property_format;
 pub mod render_profiler;
@@ -29,6 +30,7 @@ pub use stores::{
 use crate::views;
 use crate::views::canvas_overlay::{CanvasHoverOverlay, CanvasOverlayGeometry, ColorReadoutBadge};
 use crate::views::hierarchy_tree::HierarchyTreePanel;
+use crate::views::optimistic_overlay::OptimisticCanvasOverlay;
 use crate::views::property_panel::PropertyPanel;
 use crate::views::screen_canvas::ScreenCanvasPanel;
 use crate::views::status_bar::{STATUS_BAR_HEIGHT_PX, StatusBarPanel};
@@ -96,10 +98,12 @@ pub struct InspectorApp {
     pub adb_favorites_version: u64,
     pub adb_signal: Entity<AdbSignal>,
 
-    // Isolated high-frequency hover / color-picker entities
+    // Isolated high-frequency hover / color-picker / `< 1 ms` optimistic overlay entities
     pub canvas_hover: Entity<CanvasHoverState>,
     pub canvas_overlay_geom: Rc<Cell<CanvasOverlayGeometry>>,
     pub canvas_hover_overlay: Entity<CanvasHoverOverlay>,
+    pub optimistic_overlay_state: Entity<optimistic::OptimisticOverlayState>,
+    pub optimistic_canvas_overlay: Entity<OptimisticCanvasOverlay>,
     pub color_readout_badge: Entity<ColorReadoutBadge>,
 
     // 5 definite-size `.cached()` render-firewall panels
@@ -633,6 +637,14 @@ impl InspectorApp {
                 cx,
             )
         });
+        let optimistic_overlay_state = cx.new(|_| optimistic::OptimisticOverlayState::default());
+        let optimistic_canvas_overlay = cx.new(|cx| {
+            OptimisticCanvasOverlay::new(
+                optimistic_overlay_state.clone(),
+                canvas_overlay_geom.clone(),
+                cx,
+            )
+        });
         let color_readout_badge =
             cx.new(|cx| ColorReadoutBadge::new(app_entity.clone(), canvas_hover.clone(), cx));
 
@@ -695,6 +707,7 @@ impl InspectorApp {
         let show_all_bounds = source_config.show_all_bounds;
         let auto_refresh = source_config.auto_refresh;
         let use_dp_unit = source_config.use_dp_unit;
+        let optimistic_rendering = source_config.optimistic_rendering;
 
         let mut app = Self {
             session: SessionStore {
@@ -742,7 +755,10 @@ impl InspectorApp {
                 active_prop_editor: None,
                 click_to_edit_slot: ClickToEditSlotState::default(),
             },
-            edits: OptimisticEditStore::default(),
+            edits: OptimisticEditStore {
+                optimistic_rendering,
+                ..Default::default()
+            },
             status_log: StatusLogStore {
                 adb_logs: VecDeque::new(),
                 unread_error_count: 0,
@@ -790,6 +806,8 @@ impl InspectorApp {
             canvas_hover,
             canvas_overlay_geom,
             canvas_hover_overlay,
+            optimistic_overlay_state,
+            optimistic_canvas_overlay,
             color_readout_badge,
             toolbar_panel,
             screen_canvas_panel,
