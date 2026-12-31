@@ -5,7 +5,7 @@ mod runner_pane;
 use crate::platform;
 use crate::state::adb_commands::{
     build_form_execution, build_raw_execution, extract_saved_binary_path,
-    launch_interactive_adb_terminal, spawn_adb_execution,
+    launch_interactive_adb_terminal, pre_run_hint, spawn_adb_execution,
 };
 use crate::state::{
     AdbHistoryEntry, AdbOutputBuffer, AdbRunState, AdbSignal, InspectorApp, PendingAdbExecution,
@@ -337,6 +337,17 @@ impl AdbWindowView {
                 default_downloads_dir().display().to_string(),
             );
         }
+        if spec.id == "bugreport"
+            && self
+                .param_values
+                .get("path")
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            self.param_values.insert(
+                "path".to_string(),
+                default_downloads_dir().display().to_string(),
+            );
+        }
         self.param_inputs.clear();
 
         for p in spec.params {
@@ -586,6 +597,12 @@ impl AdbWindowView {
             stream: OutputStreamKind::System,
             text: format!("$ {}", exec.display_cmd),
         });
+        if let Some(hint) = pre_run_hint(&exec.args) {
+            self.append_output_line(OutputLine {
+                stream: OutputStreamKind::System,
+                text: hint.to_string(),
+            });
+        }
 
         let (handle, rx) = match spawn_adb_execution(&exec) {
             Ok(pair) => pair,
@@ -760,7 +777,8 @@ impl Drop for AdbWindowView {
 }
 
 impl Render for AdbWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_height = f32::from(window.viewport_size().height);
         let snap = self.app_snapshot(cx);
         let p = snap.p;
         let toast_label = self
@@ -816,14 +834,13 @@ impl Render for AdbWindowView {
                                         .child(self.render_catalog_pane(&snap, cx)),
                                 ),
                         )
-                        .child(
-                            resizable_panel().size_range(px(360.0)..px(1400.0)).child(
-                                div()
-                                    .size_full()
-                                    .pl_1p5()
-                                    .child(self.render_runner_pane(&snap, cx)),
-                            ),
-                        ),
+                        .child(resizable_panel().size_range(px(360.0)..px(1400.0)).child(
+                            div().size_full().pl_1p5().child(self.render_runner_pane(
+                                &snap,
+                                viewport_height,
+                                cx,
+                            )),
+                        )),
                 ),
             )
             .child(window_status_bar(

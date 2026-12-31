@@ -1,0 +1,40 @@
+[e2e-project] step=adb-unit-and-contract-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-adb --lib command_catalog -- --nocapture; cargo test --locked -p inspector-app --lib state::adb_commands::tests -- --nocapture; echo '"'"'T0017_AC01_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 9 tests
+test command_catalog::tests::parse_raw_adb_input_handles_quotes_leading_adb_and_serial_rules ... ok
+test command_catalog::tests::format_preview_and_strip_serial_preserve_quoting ... ok
+test command_catalog::tests::build_command_args_enforces_required_params ... ok
+test command_catalog::tests::catalog_has_unique_ids_and_covers_official_adb_subcommands ... ok
+test command_catalog::tests::featured_commands_and_book_labels_are_valid_and_unique ... ok
+test command_catalog::tests::build_command_args_injects_serial_only_for_non_host_commands ... ok
+test command_catalog::tests::install_specs_disable_grant_flag_by_default_for_oem_compatibility ... ok
+test command_catalog::tests::catalog_regression_guards_for_dumpsys_am_start_settings_reconnect_shell_logcat_and_preview ... ok
+test command_catalog::tests::detects_destructive_raw_commands_without_false_positives ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/bd35d2b625fa4a65/out/inspector_app-bd35d2b625fa4a65)
+
+running 11 tests
+test state::adb_commands::tests::adb_form_params_max_height_adapts_across_min_default_and_large_viewports ... ok
+test state::adb_commands::tests::extract_saved_binary_path_parses_runner_confirmation_line ... ok
+test state::adb_commands::tests::pre_run_hint_emits_device_confirm_guidance_for_install_commands_only ... ok
+test state::adb_commands::tests::adb_run_state_run_gen_rejects_stale_cancel_callbacks_without_killing_new_run ... ok
+test state::adb_commands::tests::toggle_catalog_favorite_ids_adds_removes_and_bounds ... ok
+test state::adb_commands::tests::bounds_history_count_and_truncates_oversized_output_utf8_safely ... ok
+test state::adb_commands::tests::widest_output_line_index_accounts_for_long_urls_and_cjk_width ... ok
+test state::adb_commands::tests::build_form_execution_clears_target_serial_for_reconnect_offline ... ok
+test state::adb_commands::tests::check_device_target_online_blocks_device_scope_when_offline_or_empty ... ok
+test state::adb_commands::tests::adb_output_buffer_filtered_rows_supports_case_insensitive_multi_token_and_filter ... ok
+test state::adb_commands::tests::adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 86 filtered out; finished in 0.00s
+
+T0017_AC01_OK
+
+[e2e-project] exit_code=0
