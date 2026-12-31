@@ -58,7 +58,7 @@ impl AdbWindowView {
                 let menu = div()
                     .id("popover-adb-device-picker")
                     .role(Role::Dialog)
-                    .w(px(280.0))
+                    .w(px(330.0))
                     .max_h(px(300.0))
                     .overflow_y_scroll()
                     .p_1p5()
@@ -192,6 +192,7 @@ impl AdbWindowView {
     ) -> AnyElement {
         div()
             .id(id.into())
+            .aria_selected(active)
             .px_2p5()
             .py_1p5()
             .rounded(px(GlassRadius::MD))
@@ -205,15 +206,25 @@ impl AdbWindowView {
             } else {
                 p.text_primary
             })
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
             .hover(move |s| s.bg(p.row_hover_bg))
             .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.target_override = target.clone();
                 this.show_device_menu = false;
                 this.pending_danger = None;
                 cx.notify();
             }))
-            .child(label)
+            .child(div().min_w_0().child(label))
+            .children(active.then(|| div().flex_shrink_0().child("✓")))
             .into_any_element()
     }
 }

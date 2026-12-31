@@ -202,29 +202,36 @@ impl Render for HierarchyTreePanel {
             let skip = len.saturating_sub(5);
             div()
                 .id("tree-breadcrumb")
+                .w_full()
+                .min_w_0()
                 .pt_1p5()
                 .border_t_1()
                 .border_color(p.divider)
                 .flex()
                 .items_center()
                 .gap_1()
-                .overflow_x_scroll()
+                .overflow_hidden()
                 .text_xs()
                 .children(breadcrumb_items.into_iter().skip(skip).enumerate().map(
                     |(idx, (nid, name))| {
                         let is_last = idx + skip + 1 == len;
                         let app_crumb = app_entity.clone();
-                        div()
-                            .flex_shrink_0()
-                            .flex()
+                        let row = if is_last {
+                            div().flex_shrink_0().max_w(px(220.0))
+                        } else {
+                            div().min_w_0().max_w(px(120.0))
+                        };
+                        row.flex()
                             .items_center()
                             .gap_1()
-                            .children(
-                                (idx > 0).then(|| div().text_color(p.text_tertiary).child("›")),
-                            )
+                            .children((idx > 0).then(|| {
+                                div().flex_shrink_0().text_color(p.text_tertiary).child("›")
+                            }))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("crumb-{nid}")))
+                                    .min_w_0()
+                                    .truncate()
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded_full()
@@ -365,6 +372,8 @@ impl Render for HierarchyTreePanel {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(196.0))
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -375,6 +384,7 @@ impl Render for HierarchyTreePanel {
                                     .role(Role::Status)
                                     .accessibility_id("tree-match-count")
                                     .aria_label(text.clone())
+                                    .flex_shrink_0()
                                     .px_2()
                                     .py_0p5()
                                     .rounded_full()
@@ -385,7 +395,8 @@ impl Render for HierarchyTreePanel {
                             }))
                             .child(
                                 div()
-                                    .w(px(196.0))
+                                    .flex_1()
+                                    .min_w(px(160.0))
                                     .child(Input::new(&tree_search_input).small()),
                             )
                             .children(filtering.then(|| {

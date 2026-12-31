@@ -1,0 +1,24 @@
+[e2e-project] step=desktop-adb-command-center-e2e mode=desktop ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/adb-command-center.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-adb-command-center-e2e-5n0tj9dq
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cca7-032a-7142-b9df-0f3640542e61 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > opens from Launcher with curated frequent chapter and executes host devices command 832ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > guards destructive kill-server action and preserves long adb help output 991ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > executes device-scoped get-state with serial injection and toggles favorites 950ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > aborts a running streaming ADB command cleanly via Stop button 868ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > renders multi-row push, install, and am_start forms completely unclipped without squeezing run controls 1.03s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > fixes install default flags, dumpsys service switching, am_start empty guard, shell_custom quotes, and reconnect offline 1.91s
+ ✓ |desktop| tests/adb-command-center.e2e.ts (6 tests) 6.58s
+
+ Test Files  1 passed (1)
+      Tests  6 passed (6)
+   Start at  23:10:27
+   Duration  6.72s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=6 passed=6 failed=0 flaky=0 skipped=0 interrupted=0

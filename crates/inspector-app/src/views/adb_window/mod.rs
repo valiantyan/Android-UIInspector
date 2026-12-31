@@ -825,8 +825,8 @@ impl Render for AdbWindowView {
                     h_resizable("adb-window-split")
                         .child(
                             resizable_panel()
-                                .size(px(280.0))
-                                .size_range(px(210.0)..px(460.0))
+                                .size(px(320.0))
+                                .size_range(px(240.0)..px(480.0))
                                 .child(
                                     div()
                                         .size_full()

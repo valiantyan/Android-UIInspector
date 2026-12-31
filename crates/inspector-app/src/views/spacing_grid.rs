@@ -77,7 +77,7 @@ pub fn render_compact_spacing_grid(
                         .min_w(px(28.0))
                         .h(px(24.0))
                         .px_1p5()
-                        .rounded(px(GlassRadius::MD))
+                        .rounded(px(GlassRadius::SM))
                         .bg(p.input_bg)
                         .border_1()
                         .border_color(if is_invalid { p.red } else { p.border_hairline })
@@ -267,7 +267,7 @@ pub fn render_compact_spacing_grid(
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
-                .gap_1p5()
+                .gap_2p5()
                 .children(top_row),
         )
         .children((!bot_row.is_empty()).then(|| {
@@ -275,7 +275,7 @@ pub fn render_compact_spacing_grid(
                 .w_full()
                 .min_w(px(0.0))
                 .flex()
-                .gap_1p5()
+                .gap_2p5()
                 .children(bot_row)
         }))
 }

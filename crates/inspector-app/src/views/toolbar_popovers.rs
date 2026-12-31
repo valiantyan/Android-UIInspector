@@ -5,7 +5,20 @@ use gpui::{
     Anchor, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, point, px,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn is_selected_ide(candidate: &Path, configured: Option<&Path>) -> bool {
+    let Some(cur) = configured else {
+        return false;
+    };
+    if candidate == cur {
+        return true;
+    }
+    match (candidate.file_stem(), cur.file_stem()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
 
 pub fn render_process_switcher_popover(
     app_entity: Entity<InspectorApp>,
@@ -94,6 +107,7 @@ pub fn render_ide_menu_popover(
 ) -> impl IntoElement + use<> {
     let app_browse = app_entity.clone();
     let app_dismiss = app_entity.clone();
+    let configured_ide = app.config.source_config.ide_path.as_deref();
     let menu = div()
         .id("popover-ide-menu")
         .role(Role::Dialog)
@@ -116,6 +130,7 @@ pub fn render_ide_menu_popover(
                         .file_stem()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.display().to_string());
+                    let active = is_selected_ide(path, configured_ide);
                     let path_owned = path.clone();
                     let item_id = SharedString::from(format!("ide-opt-{idx}"));
                     let app_sel = app_entity.clone();
@@ -124,12 +139,31 @@ pub fn render_ide_menu_popover(
                         .role(Role::Button)
                         .accessibility_id(item_id)
                         .aria_label(label.clone())
+                        .aria_selected(active)
                         .px_2p5()
                         .py_1p5()
                         .rounded(px(GlassRadius::MD))
-                        .text_color(p.text_primary)
+                        .bg(if active {
+                            p.accent_soft_bg
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .text_color(if active {
+                            p.accent_text
+                        } else {
+                            p.text_primary
+                        })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .hover(move |s| s.bg(p.row_hover_bg))
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .on_click(move |_, _, cx| {
                             let p_clone = path_owned.clone();
                             app_sel.update(cx, |this, cx| {
@@ -144,7 +178,8 @@ pub fn render_ide_menu_popover(
                                 this.notify_panels(PanelMask::TOOLBAR | PanelMask::STATUS, cx);
                             });
                         })
-                        .child(label)
+                        .child(div().min_w_0().truncate().child(label))
+                        .children(active.then(|| div().flex_shrink_0().child("✓")))
                 }),
         )
         .child(
@@ -418,4 +453,23 @@ pub fn render_readonly_reason_popover(
             });
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_selected_ide;
+    use std::path::Path;
+
+    #[test]
+    fn is_selected_ide_matches_exact_path_or_app_stem_case_insensitively() {
+        let studio = Path::new("/Applications/Android Studio.app");
+        let idea = Path::new("/Applications/IntelliJ IDEA.app");
+        assert!(is_selected_ide(studio, Some(studio)));
+        assert!(is_selected_ide(
+            studio,
+            Some(Path::new("/Users/me/Applications/android studio.app"))
+        ));
+        assert!(!is_selected_ide(idea, Some(studio)));
+        assert!(!is_selected_ide(studio, None));
+    }
 }

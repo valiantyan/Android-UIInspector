@@ -1,0 +1,117 @@
+[e2e-project] step=inspector-app-unit-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib -- --nocapture; echo '"'"'T0018_AC01_OK'"'"''
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.73s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/bd35d2b625fa4a65/out/inspector_app-bd35d2b625fa4a65)
+
+running 100 tests
+test state::adb_commands::tests::adb_form_params_max_height_adapts_across_min_default_and_large_viewports ... ok
+test state::adb_commands::tests::adb_run_state_run_gen_rejects_stale_cancel_callbacks_without_killing_new_run ... ok
+test state::adb_commands::tests::check_device_target_online_blocks_device_scope_when_offline_or_empty ... ok
+test state::adb_commands::tests::extract_saved_binary_path_parses_runner_confirmation_line ... ok
+test state::adb_commands::tests::pre_run_hint_emits_device_confirm_guidance_for_install_commands_only ... ok
+test state::adb_commands::tests::toggle_catalog_favorite_ids_adds_removes_and_bounds ... ok
+test state::adb_commands::tests::bounds_history_count_and_truncates_oversized_output_utf8_safely ... ok
+test state::adb_commands::tests::build_form_execution_clears_target_serial_for_reconnect_offline ... ok
+test state::adb_commands::tests::adb_output_buffer_filtered_rows_supports_case_insensitive_multi_token_and_filter ... ok
+test state::events::tests::make_wake_callback_delivers_directly_and_coalesces_on_bounded_channel ... ok
+test state::events::tests::push_adb_log_bounded_enforces_250_cap_and_filters_unread_errors_by_pid_and_panel ... ok
+test state::adb_commands::tests::widest_output_line_index_accounts_for_long_urls_and_cjk_width ... ok
+test state::network::tests::delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body ... ok
+test state::events::tests::drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained ... ok
+test state::network::tests::history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state ... ok
+test state::network::tests::pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire ... ok
+test state::network::tests::ring_buffer_delta_upsert_merges_and_reconciles_body_byte_accounting ... ok
+test state::network_export::tests::classifies_success_failed_pending_and_other_outcomes ... ok
+[WP-13 Optimistic Bench] 50x rapid +1dp nudges + prediction builds: total=90us (1.80us/click)
+test state::optimistic::tests::prediction_covers_padding_margin_bg_alpha_hidden_and_transforms ... ok
+test state::optimistic::tests::rapid_1dp_nudges_update_optimistic_predictions_under_1ms ... ok
+test state::network::tests::merge_delta_record_reuses_request_body_arc_without_deep_copy ... ok
+test state::optimistic::tests::rollback_respects_edit_seq_and_calibration_clears_only_calibrated_edits ... ok
+test state::properties::tests::format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback ... ok
+test state::properties::tests::parses_and_clamps_property_edits ... ok
+test state::network::tests::ring_buffer_enforces_max_record_count_and_clear_resets_budget ... ok
+test state::adb_commands::tests::adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line ... ok
+test state::properties::tests::records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup ... ok
+test state::properties::tests::parses_natural_units_short_hex_and_exports_graphics_layer_and_xml_transforms_with_escaping ... ok
+test state::snapshot::tests::default_selection_falls_back_to_android_content_child_when_no_fragment ... ok
+test state::screenshot::tests::sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers ... ok
+test state::network_export::tests::selects_records_formats_filenames_and_streams_json_txt_excel_cleanly ... ok
+test state::screenshot::tests::png_fallback_decodes_exact_pixels_and_rejects_empty_or_corrupt_bytes ... ok
+test state::stores::tests::click_to_edit_slot_keeps_zero_idle_editors_on_node_switch_and_at_most_one_when_active ... ok
+test state::source::tests::hides_plumbing_fragments_and_normalizes_relative_activity_names ... ok
+test state::snapshot::tests::default_selection_skips_decor_view_and_prefers_concrete_fragment ... ok
+test state::supervisor::tests::stale_session_gen_is_rejected_while_matching_attempt_records_success ... ok
+test state::source::tests::source_root_cache_avoids_render_stat_and_rejects_stale_async_checks ... ok
+test state::supervisor::tests::supervisor_follows_200_500_1000ms_exponential_backoff_and_exhausts_cleanly_after_3_attempts ... ok
+test state::tests::is_tree_filtering_unifies_text_query_and_quick_filters ... ok
+test state::supervisor::tests::user_initiated_disconnect_cancels_in_flight_healing_and_blocks_subsequent_auto_heal ... ok
+test state::tests::pending_refresh_merge_preserves_manual_priority_and_updates_auto_reason ... ok
+test state::tests::status_color_uses_explicit_level_without_substring_guessing ... ok
+test state::tree_model::tests::quick_filters_collapse_and_hide_invisible_nodes_accurately ... ok
+test state::tree_model::tests::ensure_tree_model_indexes_rows_accurately_across_filters_and_compact_mode ... ok
+test state::tree_model::tests::search_debounce_coalesces_rapid_keystrokes_commits_empty_immediately_and_flushes ... ok
+test state::tree_model::tests::tree_row_item_is_compact_8_bytes_with_zero_string_clones ... ok
+test views::canvas_overlay::tests::clip_rect_to_stage_scales_clamps_and_rejects_offscreen_or_empty ... ok
+test views::adb_window::catalog_pane::tests::spec_matches_query_supports_multi_word_and_search_across_fields ... ok
+test views::canvas_overlay::tests::compute_spacing_guides_handles_all_directions_overlap_and_density_fallback ... ok
+test views::glass_chrome::tests::toast_state_auto_dismiss_only_clears_matching_generation ... ok
+test views::glass_chrome::tests::toast_state_clear_invalidates_pending_timer_generation ... ok
+test views::launcher::tests::launcher_app_list_only_reserves_scroll_gutter_when_overflowing ... ok
+test views::log_panel::tests::copy_all_logs_respects_active_log_filter ... ok
+test views::network_window::json_tape_view::tests::format_pretty_matches_serde_json_pretty_and_collapsed_skip_works_on_siblings ... ok
+test views::network_window::json_tape_view::tests::plain_line_ranges_soft_wrap_utf8_safely_strip_crlf_and_respect_cap ... ok
+test views::network_window::json_tape_view::tests::handles_deep_128_level_nesting_without_stack_overflow_and_collapses_in_o1 ... ok
+test views::network_window::json_tape_view::tests::handles_string_escapes_surrogate_pair_emoji_empty_containers_and_leaf_copy ... ok
+test views::network_window::json_tape_view::tests::preserves_key_order_64bit_integers_trailing_zeros_and_scientific_numbers_losslessly ... ok
+test views::network_window::json_tape_view::tests::rejects_malformed_truncated_and_invalid_escape_json_safely ... ok
+test views::network_window::json_tree::tests::json_tape_respects_row_cap_and_rejects_non_json ... ok
+test views::network_window::json_tree::tests::json_tape_starts_all_collapsed_and_expands_node_by_node ... ok
+test state::network::tests::ring_buffer_enforces_total_body_budget_by_evicting_oldest_records ... ok
+test views::network_window::json_tree::tests::plain_line_ranges_soft_wrap_long_single_lines_and_respect_cap ... ok
+test views::network_window::json_tree::tests::nested_scroll_decision_consumes_inside_bounds_and_hands_off_at_edges ... ok
+test views::network_window::json_tree::tests::list_sync_action_patches_prepend_and_eviction_without_full_reset ... ok
+test views::network_window::json_tree::tests::response_viewport_height_clamps_between_single_row_and_max_height ... ok
+test views::network_window::json_tree::tests::search_matches_url_only_and_ignores_headers_or_response_body ... ok
+test views::network_window::request_card::tests::format_curl_compact_value_attaches_trailing_slash_inline_without_orphan_line ... ok
+test views::network_window::request_card::tests::pre_wire_notice_distinguishes_application_headers_from_wire_headers ... ok
+test views::network_window::request_card::tests::split_url_highlight_spans_marks_case_insensitive_tokens_without_dropping_chars ... ok
+test views::network_window::response_view::tests::json_tree_key_and_container_formatting_has_no_leading_space_before_colon ... ok
+test state::network::tests::ring_buffer_delta_upsert_triggers_budget_eviction_when_response_grows ... ok
+test views::network_window::response_view::tests::json_tape_primitive_copy_value_unquotes_strings_and_preserves_scalars ... ok
+test views::network_window::store::tests::only_failed_and_patch_filters_narrow_display_and_export_rows ... ok
+test views::network_window::store::tests::external_clear_drops_pin_freeze_and_caches ... ok
+test views::network_window::store::tests::disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records ... ok
+test views::network_window::store::tests::cached_json_and_plain_responses_share_arc_str_zero_copy_with_network_record ... ok
+test views::network_window::store::tests::pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place ... ok
+test views::network_window::store::tests::session_gen_change_resets_caches_expanded_state_and_pin_freeze ... ok
+test views::network_window::store::tests::ring_buffer_eviction_symmetrically_prunes_caches_and_reports_evicted_ids ... ok
+test views::property_row::tests::layout_gravity_unspecified_maps_to_none_minus_one ... ok
+test views::network_window::store::tests::visible_export_records_respect_method_search_only_matches_and_pin_freeze ... ok
+test views::property_row::tests::parse_rgba_u32_handles_valid_hex_and_rejects_non_ascii_without_panic ... ok
+test views::theme::tests::glass_shadow_groups_drop_inset_specular_and_emit_exactly_one_outer_shadow ... ok
+test views::theme::tests::palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders ... ok
+test views::theme::tests::dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers ... ok
+test views::theme::tests::theme_mode_resolves_explicit_override_and_os_fallback ... ok
+test views::toolbar_popovers::tests::is_selected_ide_matches_exact_path_or_app_stem_case_insensitively ... ok
+test views::ui::resizable::tests::handle_drag_clamps_both_panes_to_min_max_and_preserves_total_width ... ok
+test views::ui::scrollbar::tests::thumb_drag_inverse_mapping_roundtrips_and_guards_zero_travel ... ok
+test views::ui::scrollbar::tests::thumb_geometry_hides_without_overflow_and_clamps_size_and_position ... ok
+test views::ui::resizable::tests::workspace_split_distributes_widths_at_default_narrow_and_zero_containers ... ok
+test views::ui::text_input::tests::chinese_pinyin_ime_composition_commit_unmark_and_single_step_undo ... ok
+test views::ui::text_input::tests::key_command_supports_copy_cut_paste_undo_redo_enter_blur_and_escape_propagation ... ok
+test views::ui::text_input::tests::mixed_cjk_ascii_and_emoji_utf8_utf16_cursor_and_selection_never_panic ... ok
+test views::ui::text_input::tests::word_navigation_double_click_selection_and_newline_sanitization ... ok
+test views::ui::text_input::tests::undo_redo_stack_is_bounded_and_clears_redo_on_new_edit ... ok
+[WP-03 Bench] 2MB POST curl preview build: 2.073 ms
+test views::network_window::store::tests::large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond ... ok
+test state::screenshot::tests::dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb ... ok
+[WP-09 Image Pipeline] 864x1920 JPEG: bgra_decode=13908us surface_decode=16986us legacy_resident=12.66MB new_resident=2.46MB reduction=80.6%
+test state::screenshot::tests::zero_copy_jpeg_decode_cuts_resident_memory_over_50_percent_and_preserves_color_picking ... ok
+
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+T0018_AC01_OK
+
+[e2e-project] exit_code=0

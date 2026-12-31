@@ -338,16 +338,12 @@ impl AdbWindowView {
             .accessibility_id(id)
             .aria_label(aria)
             .aria_selected(active)
+            .relative()
             .w_full()
-            .px_2()
+            .pl_2p5()
+            .pr_2()
             .py_1p5()
             .rounded_l(px(8.0))
-            .border_l_2()
-            .border_color(if active {
-                accent
-            } else {
-                gpui::rgba(0x00000000)
-            })
             .bg(if active {
                 active_bg
             } else {
@@ -366,6 +362,16 @@ impl AdbWindowView {
             .gap_1p5()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.switch_catalog_tab(tab, window, cx);
+            }))
+            .children(active.then(|| {
+                div()
+                    .absolute()
+                    .left(px(1.0))
+                    .top(px(5.0))
+                    .bottom(px(5.0))
+                    .w(px(3.0))
+                    .rounded_full()
+                    .bg(accent)
             }))
             .child(marker)
             .child(
