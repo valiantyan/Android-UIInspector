@@ -1,11 +1,12 @@
 use crate::state::{CanvasHoverState, InspectorApp};
-use crate::views::theme::{glass_chip, glass_segment_track};
+use crate::views::glass_chrome::{glass_empty_state, glass_segment_item};
+use crate::views::theme::{GlassRadius, GlassType, MONO_FONT, glass_chip, glass_segment_track};
 use crate::views::{panel_frame, popover_surface};
 use gpui::{
-    Anchor, BorderStyle, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render, Role,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, outline, point, px,
-    rgb, rgba, size,
+    Anchor, BorderStyle, Bounds, BoxShadow, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render,
+    Role, StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, outline,
+    point, px, size,
 };
 use inspector_protocol::Rect;
 use std::cell::Cell;
@@ -22,6 +23,7 @@ pub struct CanvasOverlayGeometry {
     pub disp_h: f32,
     pub scale: f32,
     pub density: f32,
+    pub use_dp_unit: bool,
     pub selected_bounds: Option<Rect>,
 }
 
@@ -64,15 +66,33 @@ impl Render for CanvasHoverOverlay {
             });
 
         let ruler_guides = match (g.selected_bounds, hover_bounds.as_ref()) {
-            (Some(sel), Some((hov, _))) => compute_spacing_guides(sel, *hov, g.density),
+            (Some(sel), Some((hov, _))) => {
+                compute_spacing_guides(sel, *hov, g.density, g.use_dp_unit)
+            }
             _ => Vec::new(),
         };
 
+        let co = app_ref.palette().canvas_overlay;
         let screen_w = g.screen_w;
         let screen_h = g.screen_h;
         let disp_w = g.disp_w;
         let disp_h = g.disp_h;
         let scale = g.scale;
+
+        let hover_halo = vec![BoxShadow {
+            color: co.hover_halo.into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        }];
+        let ruler_halo = vec![BoxShadow {
+            color: co.ruler_halo.into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(1.0),
+            inset: false,
+        }];
 
         div()
             .absolute()
@@ -94,10 +114,12 @@ impl Render for CanvasHoverOverlay {
                     .top(px(label_y))
                     .px_1()
                     .py_0p5()
-                    .rounded_sm()
-                    .bg(rgba(0x0284c7dd))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
+                    .rounded(px(GlassRadius::SM))
+                    .bg(co.hover_badge_bg)
+                    .border_1()
+                    .border_color(co.hover_halo)
+                    .text_color(co.hover_badge_fg)
+                    .text_size(px(GlassType::CAPTION))
                     .whitespace_nowrap();
                 badge = if align_right {
                     badge.right_0()
@@ -112,7 +134,8 @@ impl Render for CanvasHoverOverlay {
                         .w(px(w.max(2.0)))
                         .h(px(h.max(2.0)))
                         .border_1()
-                        .border_color(rgb(0x38bdf8))
+                        .border_color(co.hover_stroke)
+                        .shadow(hover_halo)
                         .child(badge.child(name)),
                 )
             }))
@@ -135,7 +158,8 @@ impl Render for CanvasHoverOverlay {
                     .top(px(ly))
                     .w(px(if is_horiz { len } else { 1.5 }))
                     .h(px(if is_horiz { 1.5 } else { len }))
-                    .bg(rgb(0xf43f5e))
+                    .bg(co.ruler_line)
+                    .shadow(ruler_halo.clone())
                     .child(
                         div()
                             .absolute()
@@ -150,10 +174,12 @@ impl Render for CanvasHoverOverlay {
                                 (len * 0.5 - 8.0).max(0.0)
                             }))
                             .px_1()
-                            .rounded_sm()
-                            .bg(rgb(0xe11d48))
-                            .text_color(rgb(0xffffff))
-                            .text_xs()
+                            .rounded(px(GlassRadius::SM))
+                            .bg(co.ruler_badge_bg)
+                            .border_1()
+                            .border_color(co.ruler_halo)
+                            .text_color(co.ruler_badge_fg)
+                            .text_size(px(GlassType::CAPTION))
                             .whitespace_nowrap()
                             .child(guide.label),
                     )
@@ -195,12 +221,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .selected_node()
         .map(|n| (n.bounds, n.simple_name.clone()));
 
+    let co = p.canvas_overlay;
     let bounds_overlay = app.show_all_bounds.then(|| {
         let rects = app.cached_visible_rects.clone();
+        let border = co.all_bounds_stroke;
         canvas(
             |_bounds, _window, _cx| {},
             move |stage_bounds, _, window, _cx| {
-                let border = rgba(0x38bdf855);
                 for &r in rects.iter() {
                     if let Some((x, y, w, h)) = clip_rect_to_stage(r, screen_w, screen_h, scale) {
                         let quad_bounds = Bounds {
@@ -240,6 +267,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         disp_h,
         scale,
         density,
+        use_dp_unit: app.use_dp_unit,
         selected_bounds: selected_bounds.as_ref().map(|(r, _)| *r),
     });
     let hover_overlay = app.canvas_hover_overlay.clone();
@@ -408,9 +436,9 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     app.connection_mode(),
                     Some(inspector_adb::ConnectionMode::ReadOnlyFallback { .. })
                 );
+            let hover_for_stack = app.canvas_hover.clone();
             let items: Vec<_> = ids
                 .iter()
-                .take(10)
                 .filter_map(|&nid| {
                     let n = if let Some(idx) = &app.snapshot_index {
                         idx.get_node(snap, nid)?
@@ -424,6 +452,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         .as_deref()
                         .map(|id| format!("{} @id/{id}", n.simple_name))
                         .unwrap_or_else(|| n.simple_name.clone());
+                    let hover_item = hover_for_stack.clone();
                     Some(
                         div()
                             .id(gpui::SharedString::from(format!("hit-stack-item-{nid}")))
@@ -438,6 +467,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                             .justify_between()
                             .gap_2()
                             .text_xs()
+                            .on_hover(move |hovered: &bool, _window, cx| {
+                                hover_item.update(cx, |s, cx| {
+                                    if *hovered {
+                                        if s.hover_node_id != Some(nid) {
+                                            s.hover_node_id = Some(nid);
+                                            cx.notify();
+                                        }
+                                    } else if s.hover_node_id == Some(nid) {
+                                        s.hover_node_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.select_node_from_canvas(nid, window, cx);
@@ -528,10 +570,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .top(px(label_top))
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
-                .bg(rgb(0x16a34a))
-                .text_color(rgb(0xffffff))
-                .text_xs()
+                .rounded(px(GlassRadius::SM))
+                .bg(co.selected_badge_bg)
+                .border_1()
+                .border_color(co.selected_halo)
+                .text_color(co.selected_badge_fg)
+                .text_size(px(GlassType::CAPTION))
                 .whitespace_nowrap();
             label_el = if align_right {
                 label_el.right(px(2.0))
@@ -546,12 +590,19 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .w(px(w.max(2.0)))
                 .h(px(h.max(2.0)))
                 .border_2()
-                .border_color(rgb(0x22c55e));
+                .border_color(co.selected_stroke)
+                .shadow(vec![BoxShadow {
+                    color: co.selected_halo.into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(1.0),
+                    inset: false,
+                }]);
 
             let box_el = if coverage > 0.8 {
                 box_el
             } else {
-                box_el.bg(rgba(0x22c55e24))
+                box_el.bg(co.selected_fill)
             };
 
             let badge_size_text = if app.use_dp_unit {
@@ -586,6 +637,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     .top_0()
     .left_0();
 
+    let zoom_pct = ((scale / fit_scale.max(0.01)) * 100.0).round() as i32;
+    let zoom_pct_text = format!("{zoom_pct}%");
+    let is_overflowing = disp_w > avail_w || disp_h > avail_h;
+
     let picked_hex = app.color_picker_active.then(|| {
         app.canvas_hover
             .read(cx)
@@ -608,7 +663,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                 .border_color(p.divider)
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(GlassType::TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
                         .child("实时画面"),
@@ -626,116 +681,77 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 .bg(p.amber_soft_bg)
                                 .border_1()
                                 .border_color(p.amber_soft_border)
-                                .font_family("Menlo")
-                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_size(px(GlassType::CAPTION))
                                 .text_color(p.amber_text)
                                 .child(hex_txt)
                         }))
                         .child(
-                            div()
-                                .id("btn-color-picker")
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(if app.color_picker_active {
-                                    p.amber_soft_bg
+                            glass_chip(
+                                p,
+                                "btn-color-picker",
+                                if app.color_picker_active {
+                                    "取色中"
                                 } else {
-                                    p.subcard_bg
-                                })
-                                .border_1()
-                                .border_color(if app.color_picker_active {
-                                    p.amber_soft_border
-                                } else {
-                                    p.border_hairline
-                                })
-                                .text_color(if app.color_picker_active {
-                                    p.amber_text
-                                } else {
-                                    p.text_secondary
-                                })
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .cursor_pointer()
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.color_picker_active = !this.color_picker_active;
-                                    if !this.color_picker_active {
-                                        this.canvas_hover.update(cx, |s, cx| {
-                                            s.picked_color_hex = None;
-                                            cx.notify();
-                                        });
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("取色"),
+                                    "取色"
+                                },
+                                app.color_picker_active,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.color_picker_active = !this.color_picker_active;
+                                if !this.color_picker_active {
+                                    this.canvas_hover.update(cx, |s, cx| {
+                                        s.picked_color_hex = None;
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            })),
                         )
                         .child(
                             glass_segment_track(p)
                                 .child(
-                                    div()
-                                        .id("btn-zoom-out")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_color(p.text_secondary)
-                                        .hover(move |s| {
-                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
+                                    glass_segment_item(p, "btn-zoom-out", "−", "缩小", false)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let cur = this.canvas_zoom.unwrap_or(fit_scale);
                                             this.canvas_zoom = Some((cur * 0.8).max(0.2));
                                             cx.notify();
-                                        }))
-                                        .child("−"),
+                                        })),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-zoom-fit")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(if app.canvas_zoom.is_none() {
-                                            p.segment_active_bg
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if app.canvas_zoom.is_none() {
-                                            p.text_primary
-                                        } else {
-                                            p.text_secondary
-                                        })
-                                        .font_weight(if app.canvas_zoom.is_none() {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                    glass_segment_item(
+                                        p,
+                                        "btn-zoom-fit",
+                                        "适应",
+                                        "适应窗口",
+                                        app.canvas_zoom.is_none(),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
                                             this.canvas_zoom = None;
                                             cx.notify();
-                                        }))
-                                        .child("适应"),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    div()
-                                        .id("btn-zoom-in")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .text_color(p.text_secondary)
-                                        .hover(move |s| {
-                                            s.bg(p.row_hover_bg).text_color(p.text_primary)
-                                        })
-                                        .cursor_pointer()
-                                        .text_xs()
+                                    glass_segment_item(p, "btn-zoom-in", "+", "放大", false)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let cur = this.canvas_zoom.unwrap_or(fit_scale);
                                             this.canvas_zoom = Some((cur * 1.25).min(2.5));
                                             cx.notify();
-                                        }))
-                                        .child("+"),
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("canvas-zoom-pct")
+                                        .role(Role::Status)
+                                        .accessibility_id("canvas-zoom-pct")
+                                        .aria_label(zoom_pct_text.clone())
+                                        .px_1p5()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(GlassType::CAPTION))
+                                        .text_color(p.text_secondary)
+                                        .child(zoom_pct_text),
                                 ),
                         )
                         .child(
@@ -754,28 +770,32 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                         ),
                 ),
         )
-        .child(
-            div()
+        .child({
+            let scroll = div()
                 .id("canvas-scroll")
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_scroll()
-                .flex()
-                .items_center()
-                .justify_center()
+                .flex();
+            let scroll = if is_overflowing {
+                scroll.items_start().justify_start().p_1p5()
+            } else {
+                scroll.items_center().justify_center()
+            };
+            scroll
                 .child(container_tracker)
                 .child(if app.snapshot.is_some() {
                     framed_stage.into_any_element()
                 } else {
-                    div()
-                        .p_4()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child("等待连接设备并同步手机画面...")
-                        .into_any_element()
-                }),
-        )
+                    glass_empty_state(
+                        p,
+                        "等待手机画面",
+                        "连接设备并同步后将显示实时截屏与控件框。",
+                    )
+                    .into_any_element()
+                })
+        })
 }
 
 fn clip_rect_to_stage(
@@ -828,10 +848,74 @@ struct RulerGuide {
     label: String,
 }
 
-fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
+fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+        && outer != inner
+}
+
+fn compute_spacing_guides(a: Rect, b: Rect, density: f32, use_dp: bool) -> Vec<RulerGuide> {
     let mut guides = Vec::new();
     let d = if density > 0.0 { density } else { 3.0 };
-    let fmt_dp = |px_dist: i32| format!("{}dp", (px_dist.abs() as f32 / d).round() as i32);
+    let fmt_dist = |px_dist: i32| {
+        if use_dp {
+            format!("{}dp", (px_dist.abs() as f32 / d).round() as i32)
+        } else {
+            format!("{}px", px_dist.abs())
+        }
+    };
+
+    // Parent-child containment: measure all 4 non-zero inner insets from outer edges to inner box
+    let containment = if rect_contains_rect(a, b) {
+        Some((a, b))
+    } else if rect_contains_rect(b, a) {
+        Some((b, a))
+    } else {
+        None
+    };
+    if let Some((outer, inner)) = containment {
+        let mid_x = ((inner.left + inner.right) / 2) as f32;
+        let mid_y = ((inner.top + inner.bottom) / 2) as f32;
+        if inner.left > outer.left {
+            guides.push(RulerGuide {
+                x1: outer.left as f32,
+                y1: mid_y,
+                x2: inner.left as f32,
+                y2: mid_y,
+                label: fmt_dist(inner.left - outer.left),
+            });
+        }
+        if outer.right > inner.right {
+            guides.push(RulerGuide {
+                x1: inner.right as f32,
+                y1: mid_y,
+                x2: outer.right as f32,
+                y2: mid_y,
+                label: fmt_dist(outer.right - inner.right),
+            });
+        }
+        if inner.top > outer.top {
+            guides.push(RulerGuide {
+                x1: mid_x,
+                y1: outer.top as f32,
+                x2: mid_x,
+                y2: inner.top as f32,
+                label: fmt_dist(inner.top - outer.top),
+            });
+        }
+        if outer.bottom > inner.bottom {
+            guides.push(RulerGuide {
+                x1: mid_x,
+                y1: inner.bottom as f32,
+                x2: mid_x,
+                y2: outer.bottom as f32,
+                label: fmt_dist(outer.bottom - inner.bottom),
+            });
+        }
+        return guides;
+    }
 
     if a.right < b.left {
         let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
@@ -840,7 +924,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: mid_y,
             x2: b.left as f32,
             y2: mid_y,
-            label: fmt_dp(b.left - a.right),
+            label: fmt_dist(b.left - a.right),
         });
     } else if b.right < a.left {
         let mid_y = ((a.top.max(b.top) + a.bottom.min(b.bottom)) / 2) as f32;
@@ -849,7 +933,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: mid_y,
             x2: a.left as f32,
             y2: mid_y,
-            label: fmt_dp(a.left - b.right),
+            label: fmt_dist(a.left - b.right),
         });
     }
 
@@ -860,7 +944,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: a.bottom as f32,
             x2: mid_x,
             y2: b.top as f32,
-            label: fmt_dp(b.top - a.bottom),
+            label: fmt_dist(b.top - a.bottom),
         });
     } else if b.bottom < a.top {
         let mid_x = ((a.left.max(b.left) + a.right.min(b.right)) / 2) as f32;
@@ -869,7 +953,7 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
             y1: b.bottom as f32,
             x2: mid_x,
             y2: a.top as f32,
-            label: fmt_dp(a.top - b.bottom),
+            label: fmt_dist(a.top - b.bottom),
         });
     }
     guides
@@ -951,14 +1035,18 @@ mod tests {
             right: 248,
             bottom: 80,
         };
-        let g_r = compute_spacing_guides(a, b_right, 3.0);
+        let g_r = compute_spacing_guides(a, b_right, 3.0, true);
         assert_eq!(g_r.len(), 1);
         assert_eq!(g_r[0].x1, 100.0);
         assert_eq!(g_r[0].x2, 148.0);
         assert_eq!(g_r[0].label, "16dp");
+        assert_eq!(
+            compute_spacing_guides(a, b_right, 3.0, false)[0].label,
+            "48px"
+        );
 
         // Symmetric reversed order (b left of a)
-        let g_l = compute_spacing_guides(b_right, a, 3.0);
+        let g_l = compute_spacing_guides(b_right, a, 3.0, true);
         assert_eq!(g_l.len(), 1);
         assert_eq!(g_l[0].x1, 100.0);
         assert_eq!(g_l[0].x2, 148.0);
@@ -971,20 +1059,47 @@ mod tests {
             right: 230,
             bottom: 260,
         };
-        let g_diag = compute_spacing_guides(a, b_diag, 3.0);
+        let g_diag = compute_spacing_guides(a, b_diag, 3.0, true);
         assert_eq!(g_diag.len(), 2);
         assert_eq!(g_diag[0].label, "10dp");
         assert_eq!(g_diag[1].label, "20dp");
 
-        // Overlapping rects produce 0 guides; non-positive density falls back to 3.0
+        // Parent-child containment measures all 4 inner insets in both dp and px modes
+        let parent = Rect {
+            left: 0,
+            top: 0,
+            right: 300,
+            bottom: 200,
+        };
+        let child = Rect {
+            left: 30,
+            top: 15,
+            right: 240,
+            bottom: 140,
+        };
+        let insets_dp: Vec<String> = compute_spacing_guides(parent, child, 3.0, true)
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(insets_dp, vec!["10dp", "20dp", "5dp", "20dp"]);
+        let insets_px: Vec<String> = compute_spacing_guides(child, parent, 3.0, false)
+            .into_iter()
+            .map(|g| g.label)
+            .collect();
+        assert_eq!(insets_px, vec!["30px", "60px", "15px", "60px"]);
+
+        // Partially overlapping (non-contained) rects produce 0 guides; density <= 0 falls back to 3.0
         let overlap = Rect {
             left: 50,
             top: 50,
             right: 150,
             bottom: 150,
         };
-        assert!(compute_spacing_guides(a, overlap, 3.0).is_empty());
-        assert_eq!(compute_spacing_guides(a, b_right, 0.0)[0].label, "16dp");
+        assert!(compute_spacing_guides(a, overlap, 3.0, true).is_empty());
+        assert_eq!(
+            compute_spacing_guides(a, b_right, 0.0, true)[0].label,
+            "16dp"
+        );
     }
 
     #[test]

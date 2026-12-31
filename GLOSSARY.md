@@ -17,19 +17,19 @@ _Avoid_: full snapshot, raw dump
 _Avoid_: node dump, full attributes
 
 **Application Request Headers**（应用层请求头）:
-目标 App 代码在传输层拦截器标准化或补全请求之前附带的 HTTP 请求头。
+目标 App 代码在传输层拦截器标准化或补全请求之前附带的 HTTP 请求头（OkHttp `Pending`/建连前失败阶段及 `HttpURLConnection` 抓包均显式标注 `application` 阶段）。
 _Avoid_: raw headers, initial headers
 
 **Wire Request Headers**（网络层请求头）:
-经传输层拦截器（`BridgeInterceptor` 与 `networkInterceptors`）处理后真正发送到网络线上的最终 HTTP 请求头。
+经传输层拦截器（OkHttp `BridgeInterceptor` 与 `networkInterceptors`）处理后真正发送到网络线上的最终 HTTP 请求头（标注 `wire` 阶段）。
 _Avoid_: real headers, final raw headers
 
 **Delta Update**（增量更新）:
-用于在请求完成后更新 `Pending` 记录状态与响应数据、并省略已发送请求体的后续事件；`request_headers` 为空时继承 `Pending` 旧头，非空时覆盖为 **Wire Request Headers**。
+用于在请求完成后更新 `Pending` 记录状态与响应数据、并省略已发送请求体的后续事件；`request_headers` 为空时继承 `Pending` 旧头（并保留其 `application` 阶段标记），非空时覆盖为 **Wire Request Headers**。
 _Avoid_: patch record, partial overwrite
 
-**Session Epoch**（会话世代，`session_gen`）:
-每当桌面端连接、切换或断开目标 Android 进程时单调递增的世代计数，用于触发衍生 UI 缓存全量重置。
+**Session Epoch**（会话世代，`session_gen` / `network_session_epoch`）:
+`session_gen` 在每次连接、切换或断开目标进程时单调递增，用于隔离异步 RPC 回调；`network_session_epoch` 仅在切换目标 App 或显式清空网络记录时递增，用于触发网络窗口缓存重置与解除 **Pin Freeze**（目标进程闪退断连时保持 `network_session_epoch` 不变，保留崩溃前已捕获的请求供排查）。
 _Avoid_: session id, refresh tick
 
 **Read-Only Fallback**（只读降级）:
@@ -44,7 +44,7 @@ _Avoid_: pause capture, list lock
 
 - **Probe** 产出 **Skeleton Snapshot** 帧与按需的 **Node Properties**；不可用时桌面端进入 **Read-Only Fallback**。
 - `Pending` 网络记录初始携带 **Application Request Headers**，完成后由 **Delta Update** 收敛状态并按需替换为 **Wire Request Headers**。
-- **Session Epoch** 递增会使网络窗口缓存失效，并自动解除当前的 **Pin Freeze**。
+- `network_session_epoch` 递增会使网络窗口缓存失效，并自动解除当前的 **Pin Freeze**；目标 App 异常断连仅递增 `session_gen`，不清空已抓到的网络记录。
 
 ## Flagged ambiguities
 

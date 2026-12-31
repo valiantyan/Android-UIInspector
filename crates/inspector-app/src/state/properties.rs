@@ -127,11 +127,53 @@ pub fn format_diff_as_xml(diffs: &HashMap<(u64, String), EditDiffRecord>, densit
     out
 }
 
+fn escape_xml_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_scale_type_value(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "MATRIX" => "matrix".into(),
+        "FIT_XY" => "fitXY".into(),
+        "FIT_START" => "fitStart".into(),
+        "FIT_CENTER" => "fitCenter".into(),
+        "FIT_END" => "fitEnd".into(),
+        "CENTER" => "center".into(),
+        "CENTER_CROP" => "centerCrop".into(),
+        "CENTER_INSIDE" => "centerInside".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn xml_layout_mode_value(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "MATCH_PARENT" => Some("match_parent"),
+        "WRAP_CONTENT" => Some("wrap_content"),
+        _ => None,
+    }
+}
+
 fn xml_attr_for(key: &str, val: &PropertyValue, density: f32) -> Option<String> {
     let to_dp = |px: i64| ((px as f32 / density).round() as i64).to_string() + "dp";
     Some(match (key, val) {
         ("width", PropertyValue::Int(v)) => format!("android:layout_width=\"{}\"", to_dp(*v)),
         ("height", PropertyValue::Int(v)) => format!("android:layout_height=\"{}\"", to_dp(*v)),
+        ("width_mode", PropertyValue::String(s)) => {
+            format!("android:layout_width=\"{}\"", xml_layout_mode_value(s)?)
+        }
+        ("height_mode", PropertyValue::String(s)) => {
+            format!("android:layout_height=\"{}\"", xml_layout_mode_value(s)?)
+        }
         ("padding_left", PropertyValue::Int(v)) => {
             format!("android:paddingLeft=\"{}\"", to_dp(*v))
         }
@@ -161,8 +203,27 @@ fn xml_attr_for(key: &str, val: &PropertyValue, density: f32) -> Option<String> 
                 (*v as f32 / density).round()
             )
         }
+        ("scale_x", PropertyValue::Float(v)) => format!("android:scaleX=\"{v:.2}\""),
+        ("scale_y", PropertyValue::Float(v)) => format!("android:scaleY=\"{v:.2}\""),
+        ("rotation", PropertyValue::Float(v)) => format!("android:rotation=\"{v:.2}\""),
+        ("rotation_x", PropertyValue::Float(v)) => format!("android:rotationX=\"{v:.2}\""),
+        ("rotation_y", PropertyValue::Float(v)) => format!("android:rotationY=\"{v:.2}\""),
+        ("translation_x", PropertyValue::Float(v)) => {
+            format!(
+                "android:translationX=\"{}dp\"",
+                (*v as f32 / density).round() as i64
+            )
+        }
+        ("translation_y", PropertyValue::Float(v)) => {
+            format!(
+                "android:translationY=\"{}dp\"",
+                (*v as f32 / density).round() as i64
+            )
+        }
         ("bg_color", PropertyValue::Color(c)) => format!("android:background=\"{c}\""),
-        ("text", PropertyValue::String(s)) => format!("android:text=\"{s}\""),
+        ("text", PropertyValue::String(s)) => {
+            format!("android:text=\"{}\"", escape_xml_attr(s))
+        }
         ("text_color", PropertyValue::Color(c)) => format!("android:textColor=\"{c}\""),
         ("text_size_sp", PropertyValue::Float(v)) => format!("android:textSize=\"{v:.0}sp\""),
         ("visibility", PropertyValue::String(s)) => {
@@ -173,7 +234,7 @@ fn xml_attr_for(key: &str, val: &PropertyValue, density: f32) -> Option<String> 
             format!("android:includeFontPadding=\"{b}\"")
         }
         ("scale_type", PropertyValue::String(s)) => {
-            format!("android:scaleType=\"{}\"", s.to_ascii_lowercase())
+            format!("android:scaleType=\"{}\"", xml_scale_type_value(s))
         }
         ("clip_children", PropertyValue::Bool(b)) => format!("android:clipChildren=\"{b}\""),
         ("clip_to_padding", PropertyValue::Bool(b)) => format!("android:clipToPadding=\"{b}\""),
@@ -186,48 +247,93 @@ pub fn format_diff_as_compose(
     density: f32,
 ) -> String {
     let d = if density > 0.0 { density } else { 3.0 };
+    let mut by_node: HashMap<u64, Vec<&EditDiffRecord>> = HashMap::new();
+    for rec in diffs.values() {
+        by_node.entry(rec.node_id).or_default().push(rec);
+    }
+    let mut node_ids: Vec<u64> = by_node.keys().copied().collect();
+    node_ids.sort();
+
     let mut lines = Vec::new();
-    let mut recs: Vec<&EditDiffRecord> = diffs.values().collect();
-    recs.sort_by(|a, b| a.node_id.cmp(&b.node_id).then(a.key.cmp(&b.key)));
-    for rec in recs {
-        match (rec.key.as_str(), &rec.current_raw) {
-            ("width", PropertyValue::Int(v)) => lines.push(format!(
-                ".width({}.dp) // {}",
-                (*v as f32 / d).round() as i64,
-                rec.node_label
-            )),
-            ("height", PropertyValue::Int(v)) => lines.push(format!(
-                ".height({}.dp) // {}",
-                (*v as f32 / d).round() as i64,
-                rec.node_label
-            )),
-            ("padding_left", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(start = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_top", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(top = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_right", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(end = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_bottom", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(bottom = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("alpha", PropertyValue::Float(v)) => lines.push(format!(".alpha({v:.2}f)")),
-            ("bg_color", PropertyValue::Color(c)) => {
-                lines.push(format!(
-                    ".background(Color(0x{}))",
-                    c.trim_start_matches('#')
-                ));
+    for nid in node_ids {
+        let mut recs = by_node.remove(&nid).unwrap_or_default();
+        recs.sort_by(|a, b| a.key.cmp(&b.key));
+        let has_transform = recs.iter().any(|r| {
+            matches!(
+                r.key.as_str(),
+                "scale_x" | "scale_y" | "rotation" | "translation_x" | "translation_y"
+            )
+        });
+        let mut gfx_lines = Vec::new();
+        let node_label = recs.first().map(|r| r.node_label.as_str()).unwrap_or("");
+
+        for rec in &recs {
+            match (rec.key.as_str(), &rec.current_raw) {
+                ("width", PropertyValue::Int(v)) => lines.push(format!(
+                    ".width({}.dp) // {}",
+                    (*v as f32 / d).round() as i64,
+                    rec.node_label
+                )),
+                ("height", PropertyValue::Int(v)) => lines.push(format!(
+                    ".height({}.dp) // {}",
+                    (*v as f32 / d).round() as i64,
+                    rec.node_label
+                )),
+                ("padding_left", PropertyValue::Int(v)) => lines.push(format!(
+                    ".padding(start = {}.dp)",
+                    (*v as f32 / d).round() as i64
+                )),
+                ("padding_top", PropertyValue::Int(v)) => lines.push(format!(
+                    ".padding(top = {}.dp)",
+                    (*v as f32 / d).round() as i64
+                )),
+                ("padding_right", PropertyValue::Int(v)) => lines.push(format!(
+                    ".padding(end = {}.dp)",
+                    (*v as f32 / d).round() as i64
+                )),
+                ("padding_bottom", PropertyValue::Int(v)) => lines.push(format!(
+                    ".padding(bottom = {}.dp)",
+                    (*v as f32 / d).round() as i64
+                )),
+                ("alpha", PropertyValue::Float(v)) => {
+                    if has_transform {
+                        gfx_lines.push(format!("    alpha = {v:.2}f"));
+                    } else {
+                        lines.push(format!(".alpha({v:.2}f)"));
+                    }
+                }
+                ("scale_x", PropertyValue::Float(v)) => {
+                    gfx_lines.push(format!("    scaleX = {v:.2}f"));
+                }
+                ("scale_y", PropertyValue::Float(v)) => {
+                    gfx_lines.push(format!("    scaleY = {v:.2}f"));
+                }
+                ("rotation", PropertyValue::Float(v)) => {
+                    gfx_lines.push(format!("    rotationZ = {v:.2}f"));
+                }
+                ("translation_x", PropertyValue::Float(v)) => {
+                    gfx_lines.push(format!("    translationX = {v:.2}f"));
+                }
+                ("translation_y", PropertyValue::Float(v)) => {
+                    gfx_lines.push(format!("    translationY = {v:.2}f"));
+                }
+                ("bg_color", PropertyValue::Color(c)) => {
+                    lines.push(format!(
+                        ".background(Color(0x{}))",
+                        c.trim_start_matches('#')
+                    ));
+                }
+                ("text_size_sp", PropertyValue::Float(v)) => {
+                    lines.push(format!("fontSize = {v:.0}.sp"));
+                }
+                _ => {}
             }
-            ("text_size_sp", PropertyValue::Float(v)) => {
-                lines.push(format!("fontSize = {v:.0}.sp"));
-            }
-            _ => {}
+        }
+
+        if !gfx_lines.is_empty() {
+            lines.push(format!("Modifier.graphicsLayer {{ // {node_label}"));
+            lines.extend(gfx_lines);
+            lines.push("}".to_string());
         }
     }
     lines.join("\n")
@@ -295,9 +401,19 @@ impl InspectorApp {
             let sub = cx.subscribe_in(
                 &input,
                 window,
-                move |this, _state, ev, window, cx| match ev {
+                move |this, state, ev, window, cx| match ev {
                     InputEvent::PressEnter { .. } => {
                         this.commit_property_editor(&key_for_cb, window, cx);
+                    }
+                    InputEvent::Blur => {
+                        let cur = state.read(cx).value().trim().to_string();
+                        let snap_val = this
+                            .prop_editors
+                            .get(&key_for_cb)
+                            .map(|e| e.snapshot_text.trim().to_string());
+                        if snap_val.as_deref() != Some(cur.as_str()) {
+                            this.commit_property_editor(&key_for_cb, window, cx);
+                        }
                     }
                     InputEvent::Change => {
                         this.invalid_prop_keys.remove(&key_for_cb);
@@ -434,8 +550,9 @@ impl InspectorApp {
             _ => return,
         };
         let next_val = clamp_property_value(&prop.key, raw_next);
-        if let Some(entry) = self.prop_editors.get(&prop.key) {
+        if let Some(entry) = self.prop_editors.get_mut(&prop.key) {
             let txt = format_editor_value(&prop.key, &next_val, density, self.use_dp_unit);
+            entry.snapshot_text = txt.clone();
             entry
                 .input
                 .update(cx, |inp, cx| inp.set_value(txt, window, cx));
@@ -701,6 +818,14 @@ pub fn format_editor_value(key: &str, value: &PropertyValue, density: f32, use_d
     value.display_text()
 }
 
+fn strip_unit_suffix<'a>(raw: &'a str, suffix: &str) -> Option<&'a str> {
+    if raw.len() > suffix.len() && raw[raw.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        Some(raw[..raw.len() - suffix.len()].trim())
+    } else {
+        None
+    }
+}
+
 fn parse_editor_value(
     key: &str,
     template: &PropertyValue,
@@ -708,25 +833,57 @@ fn parse_editor_value(
     density: f32,
     use_dp: bool,
 ) -> Result<PropertyValue, String> {
-    if use_dp && is_pixel_dimension_key(key) {
-        let d = if density > 0.0 { density } else { 3.0 } as f64;
+    let trimmed = raw.trim();
+    let d = if density > 0.0 { density } else { 3.0 } as f64;
+
+    if is_pixel_dimension_key(key) {
+        let (num_str, treat_as_dp) = if let Some(s) =
+            strip_unit_suffix(trimmed, "dip").or_else(|| strip_unit_suffix(trimmed, "dp"))
+        {
+            (s, true)
+        } else if let Some(s) = strip_unit_suffix(trimmed, "px") {
+            (s, false)
+        } else {
+            (trimmed, use_dp)
+        };
+        let scale = if treat_as_dp { d } else { 1.0 };
         return match template {
-            PropertyValue::Int(_) => raw
+            PropertyValue::Int(_) => num_str
                 .parse::<f64>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .map(|dp| PropertyValue::Int((dp * d).round() as i64))
-                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
-            PropertyValue::Float(_) => raw
+                .map(|v| PropertyValue::Int((v * scale).round() as i64))
+                .ok_or_else(|| "需要有限数字（支持 dp / px 后缀）".to_string()),
+            PropertyValue::Float(_) => num_str
                 .parse::<f64>()
                 .ok()
                 .filter(|v| v.is_finite())
-                .map(|dp| PropertyValue::Float(((dp * d) * 100.0).round() / 100.0))
-                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
-            _ => parse_value_like(template, raw),
+                .map(|v| PropertyValue::Float(((v * scale) * 100.0).round() / 100.0))
+                .ok_or_else(|| "需要有限数字（支持 dp / px 后缀）".to_string()),
+            _ => parse_value_like(template, trimmed),
         };
     }
-    parse_value_like(template, raw)
+
+    if key == "text_size_sp" && matches!(template, PropertyValue::Float(_)) {
+        if let Some(s) = strip_unit_suffix(trimmed, "sp") {
+            return s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(PropertyValue::Float)
+                .ok_or_else(|| "需要有限数字 (sp)".to_string());
+        }
+        if let Some(s) = strip_unit_suffix(trimmed, "px") {
+            return s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|px_val| PropertyValue::Float(((px_val / d) * 100.0).round() / 100.0))
+                .ok_or_else(|| "需要有限数字 (px)".to_string());
+        }
+    }
+
+    parse_value_like(template, trimmed)
 }
 
 fn clamp_property_value(key: &str, val: PropertyValue) -> PropertyValue {
@@ -762,13 +919,43 @@ fn parse_value_like(template: &PropertyValue, raw: &str) -> Result<PropertyValue
         },
         PropertyValue::Color(_) => {
             let hex = raw.trim().trim_start_matches('#');
-            if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                Ok(PropertyValue::Color(format!(
+            if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err("需要 #RGB / #ARGB / #RRGGBB / #AARRGGBB".to_string());
+            }
+            match hex.len() {
+                3 => {
+                    let b = hex.as_bytes();
+                    let expand = |c: u8| (c as char).to_ascii_uppercase();
+                    Ok(PropertyValue::Color(format!(
+                        "#FF{}{}{}{}{}{}",
+                        expand(b[0]),
+                        expand(b[0]),
+                        expand(b[1]),
+                        expand(b[1]),
+                        expand(b[2]),
+                        expand(b[2]),
+                    )))
+                }
+                4 => {
+                    let b = hex.as_bytes();
+                    let expand = |c: u8| (c as char).to_ascii_uppercase();
+                    Ok(PropertyValue::Color(format!(
+                        "#{}{}{}{}{}{}{}{}",
+                        expand(b[0]),
+                        expand(b[0]),
+                        expand(b[1]),
+                        expand(b[1]),
+                        expand(b[2]),
+                        expand(b[2]),
+                        expand(b[3]),
+                        expand(b[3]),
+                    )))
+                }
+                6 | 8 => Ok(PropertyValue::Color(format!(
                     "#{}",
                     hex.to_ascii_uppercase()
-                )))
-            } else {
-                Err("需要 #RRGGBB 或 #AARRGGBB".to_string())
+                ))),
+                _ => Err("需要 #RGB / #ARGB / #RRGGBB / #AARRGGBB".to_string()),
             }
         }
         PropertyValue::String(_) => Ok(PropertyValue::String(raw.to_string())),
@@ -988,6 +1175,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,
@@ -1080,5 +1268,144 @@ mod tests {
         assert!(!diffs.contains_key(&(9, "width".into())));
         assert!(!diffs.contains_key(&(9, "width_mode".into())));
         assert!(diffs.contains_key(&(9, "visibility".into())));
+    }
+
+    #[test]
+    fn parses_natural_units_short_hex_and_exports_graphics_layer_and_xml_transforms_with_escaping()
+    {
+        // 1. Natural unit parsing (16dp / 48px / 14sp / 42px->sp) overrides toggle cleanly
+        assert_eq!(
+            parse_editor_value("width", &PropertyValue::Int(0), "16dp", 3.0, false).unwrap(),
+            PropertyValue::Int(48)
+        );
+        assert_eq!(
+            parse_editor_value("width", &PropertyValue::Int(0), "48px", 3.0, true).unwrap(),
+            PropertyValue::Int(48)
+        );
+        assert_eq!(
+            parse_editor_value("elevation", &PropertyValue::Float(0.0), "8 dip", 3.0, false)
+                .unwrap(),
+            PropertyValue::Float(24.0)
+        );
+        assert_eq!(
+            parse_editor_value(
+                "text_size_sp",
+                &PropertyValue::Float(14.0),
+                "14sp",
+                3.0,
+                true
+            )
+            .unwrap(),
+            PropertyValue::Float(14.0)
+        );
+        assert_eq!(
+            parse_editor_value(
+                "text_size_sp",
+                &PropertyValue::Float(14.0),
+                "42px",
+                3.0,
+                true
+            )
+            .unwrap(),
+            PropertyValue::Float(14.0)
+        );
+
+        // 2. Short 3/4-digit hex color expansion (#FFF -> #FFFFFFFF, #80F0 -> #8800FF00)
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#FFF").unwrap(),
+            PropertyValue::Color("#FFFFFFFF".into())
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#0f8").unwrap(),
+            PropertyValue::Color("#FF00FF88".into())
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#80F0").unwrap(),
+            PropertyValue::Color("#8800FF00".into())
+        );
+        assert!(parse_value_like(&PropertyValue::Color("#00000000".into()), "#12").is_err());
+
+        // 3. format_diff_as_compose emits Modifier.graphicsLayer with all 5 transforms + alpha
+        let mut diffs = HashMap::new();
+        let mut add = |key: &str, val: PropertyValue| {
+            diffs.insert(
+                (5, key.into()),
+                EditDiffRecord {
+                    node_id: 5,
+                    node_label: "ComposeCard @id/hero".into(),
+                    key: key.into(),
+                    original_raw: PropertyValue::Float(0.0),
+                    current_raw: val,
+                },
+            );
+        };
+        add("alpha", PropertyValue::Float(0.8));
+        add("scale_x", PropertyValue::Float(1.25));
+        add("scale_y", PropertyValue::Float(0.95));
+        add("rotation", PropertyValue::Float(15.0));
+        add("translation_x", PropertyValue::Float(12.0));
+        add("translation_y", PropertyValue::Float(-6.0));
+        let compose = format_diff_as_compose(&diffs, 3.0);
+        assert!(compose.contains("Modifier.graphicsLayer {"), "{compose}");
+        assert!(compose.contains("alpha = 0.80f"), "{compose}");
+        assert!(compose.contains("scaleX = 1.25f"), "{compose}");
+        assert!(compose.contains("scaleY = 0.95f"), "{compose}");
+        assert!(compose.contains("rotationZ = 15.00f"), "{compose}");
+        assert!(compose.contains("translationX = 12.00f"), "{compose}");
+        assert!(compose.contains("translationY = -6.00f"), "{compose}");
+
+        // 4. xml_attr_for camelCase scaleType, Transform, layout mode, and XML entity escaping
+        assert_eq!(
+            xml_attr_for(
+                "scale_type",
+                &PropertyValue::String("CENTER_CROP".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:scaleType=\"centerCrop\"")
+        );
+        assert_eq!(
+            xml_attr_for("scale_type", &PropertyValue::String("FIT_XY".into()), 3.0).as_deref(),
+            Some("android:scaleType=\"fitXY\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "width_mode",
+                &PropertyValue::String("MATCH_PARENT".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:layout_width=\"match_parent\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "height_mode",
+                &PropertyValue::String("WRAP_CONTENT".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:layout_height=\"wrap_content\"")
+        );
+        assert_eq!(
+            xml_attr_for("scale_x", &PropertyValue::Float(1.25), 3.0).as_deref(),
+            Some("android:scaleX=\"1.25\"")
+        );
+        assert_eq!(
+            xml_attr_for("rotation", &PropertyValue::Float(15.0), 3.0).as_deref(),
+            Some("android:rotation=\"15.00\"")
+        );
+        assert_eq!(
+            xml_attr_for("translation_x", &PropertyValue::Float(48.0), 3.0).as_deref(),
+            Some("android:translationX=\"16dp\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "text",
+                &PropertyValue::String("A & B <tag> \"hi\"".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:text=\"A &amp; B &lt;tag&gt; &quot;hi&quot;\"")
+        );
     }
 }

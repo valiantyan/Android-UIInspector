@@ -9,8 +9,8 @@
 | 桌面 UI 应用 | `crates/inspector-app` | GPUI 窗口生命周期、状态编排、异步事件泵、各业务视图渲染与 E2E 示例 | `inspector-adb`, `inspector-source`, `inspector-protocol` |
 | ADB 与探针会话 | `crates/inspector-adb` | 设备与可调试进程发现、探针二进制内嵌、JVMTI 挂载与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与流式执行器 | `inspector-protocol` |
 | 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
-| 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含单行 POSIX cURL 格式化与 JSON 美化）、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
-| Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`NativeBridge`、`WindowCollector`、`FastJsonWriter`、`ViewInspector`、`ComposeInspector`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
+| 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`（含 `truncated` 截断标志）、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含多行 POSIX cURL 格式化、2MB 零 DOM 边界预览与 JSON 美化）、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
+| Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`NativeBridge`、`WindowCollector`（含浮窗节点保底预算）、`FastJsonWriter`、`ViewInspector`、`ComposeInspector`、`ComposeNodeNamer`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
 | Android 端侧 Native 加载器 | `agent-native/` | `jvmti_loader.c`：零 PLT、16KB 页对齐 JVMTI 入口与堆实例发现桥接，加载 `aui_agent.dex` 并启动 `AgentEntry` | JVMTI / JNI 标准头文件 |
 
 ### 硬性架构约束
@@ -24,8 +24,8 @@
 
 - `crates/inspector-app/src/main.rs`：GPUI 应用初始化、主题配置与主窗口生命周期。
 - `crates/inspector-app/src/state/`（状态与异步编排层）：统一持有 `InspectorApp` 状态、设备/探针会话、属性热改/还原、源码索引配置、事件泵（`async-channel` 零空转唤醒）与网络请求有界缓冲（500 条 / 32MB）。
-- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、工具栏、画布、视图树、属性面板、日志抽屉、独立网络窗口与独立 ADB 命令中心窗口；高频局部更新经独立 GPUI 实体隔离（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
-- `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引、定位 Compose/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 唤起。
+- `crates/inspector-app/src/views/`（界面渲染层）：承载启动页、环境体检、工具栏、共享 Liquid Glass Chrome（`glass_chrome.rs`）、画布、视图树、属性面板、日志抽屉、独立网络窗口与独立 ADB 命令中心窗口；高频局部更新经独立 GPUI 实体隔离（详见 `docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md`）。
+- `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引与惰性 `.kt` `testTag` 索引、定位 Compose（含祖先回溯）/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 自动发现及唤起。
 - `crates/inspector-app/examples/e2e.rs`：端侧探针参数化实机冒烟入口；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
 
 **运行时主链路**：桌面端经 ADB Smart Socket（`127.0.0.1:5037`）推送按内容哈希命名的探针到目标 `code_cache` 并挂载 `localabstract:aui_<pid>`；端侧采集 **Skeleton Snapshot** 经 `FastJsonWriter` 与可选 Zlib 帧回传，选中节点后按需拉取 **Node Properties**；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**。
@@ -37,7 +37,7 @@
 | `assets/agent/aui_agent.dex` | 构建产物（gitignored） | 由 `./scripts/build-agent.sh` 编译生成，通过 `include_bytes!` 嵌入 `inspector-adb` |
 | `assets/agent/libaui_loader_{arm64-v8a,armeabi-v7a,x86_64}.so` | 构建产物（gitignored） | 三架构零 PLT / 16KB 页对齐 JVMTI Native 加载器 |
 | `assets/icon/{app_icon.png,AppIcon.icns}` | 应用图标资源 | 透明背景超椭圆 macOS 应用图标，随 `.app` bundle 打包 |
-| `scripts/build-desktop-app.sh` | 本地应用打包 | 编译并组装 `Android UI Inspector.app` |
+| `scripts/build-desktop-app.sh` | E2E 调试包组装 | 编译并组装用于桌面 E2E 的 debug bundle（`target/e2e/AndroidUIInspector.app`） |
 | `scripts/build-release-dmg.sh` | 发布包构建 | 生成 `target/release-dist/Android-UI-Inspector-<ver>-macos-arm64.dmg` 与 `SHA256SUMS` |
 | `scripts/publish-release.sh` | 本地兜底发版脚本 | 云端 `macos-latest` runner 容量不足时，本地校验 `main` 与 `CHANGELOG.md`、打包并发布 GitHub Release |
 | `.github/workflows/release.yml` | 自动发版工作流 | 推 `v*` tag 时校验 `main` 与 `CHANGELOG.md`，自动构建并发布 GitHub Release |

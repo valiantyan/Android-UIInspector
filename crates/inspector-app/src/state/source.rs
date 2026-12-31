@@ -390,7 +390,7 @@ impl InspectorApp {
         else {
             self.set_status(
                 StatusLevel::Warn,
-                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+                "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
             cx.notify();
             return;
@@ -427,7 +427,7 @@ impl InspectorApp {
                     this.source_root_cache.mark_invalid(&missing_root);
                     this.set_status(
                         StatusLevel::Warn,
-                        "关联的源码目录已不存在，请在顶栏「源码 ▾」中重新关联",
+                        "关联的源码目录已不存在，请在顶部页面条右侧「关联源码目录…」中重新关联",
                     );
                     cx.notify();
                 }
@@ -458,7 +458,7 @@ impl InspectorApp {
         else {
             self.set_status(
                 StatusLevel::Warn,
-                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+                "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
             cx.notify();
             return;
@@ -516,7 +516,7 @@ impl InspectorApp {
                     this.source_root_cache.mark_invalid(&missing_root);
                     this.set_status(
                         StatusLevel::Warn,
-                        "关联的源码目录已不存在，请在顶栏「源码 ▾」中重新关联",
+                        "关联的源码目录已不存在，请在顶部页面条右侧「关联源码目录…」中重新关联",
                     );
                     cx.notify();
                 }
@@ -544,7 +544,7 @@ impl InspectorApp {
         if !self.has_valid_source_root() {
             self.set_status(
                 StatusLevel::Warn,
-                "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
+                "未关联有效源码目录，无法跳转代码；可在顶部页面条右侧「关联源码目录…」中按需关联",
             );
             cx.notify();
             return;
@@ -741,6 +741,7 @@ mod tests {
             screen_height: 2400,
             density: 3.0,
             read_only_mode: false,
+            truncated: false,
             dirty_node_ids: Vec::new(),
             windows: vec![WindowNode {
                 window_id: 1,

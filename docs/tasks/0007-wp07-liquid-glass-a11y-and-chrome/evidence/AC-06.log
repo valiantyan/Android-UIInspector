@@ -1,0 +1,209 @@
+[e2e-project] step=check-project-gate mode=command ac_ids=AC-06
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=./scripts/check-project.sh
+==> Checking shell scripts syntax
+==> Checking version sync (Cargo.toml / Info.plist / CHANGELOG.md)
+    ok: version=3.4.1 (CFBundleVersion=21)
+==> Checking production file LOC baseline guard
+    ok: checked 69 files (0 exempt, 4 shrink-only baselines)
+==> Checking docs/tasks/*/e2e-plan.json coverage
+    ok: validated e2e-plan.json coverage across 7 frozen tasks
+==> Ensuring agent probe assets are up-to-date (--if-needed)
+[build-agent] up-to-date (c309e66dc797); skipping rebuild
+==> Verifying ELF 16KB alignment, Agent_OnAttach export, and zero business-function @plt
+    ok: verified 3 native loaders (PT_LOAD p_align=0x4000, Agent_OnAttach exported, 0 business @plt)
+==> Scanning tests/*.e2e.ts for anti-cheat patterns & running TypeScript type check
+    ok: scanned 7 E2E suites (0 .only/.skip/waitForTimeout)
+==> Running host-side C native loader sanitizer tests
+    warn: host ASan runtime failed/deadlocked during dyld init probe (known macOS 27 + CLT 17 issue); ASan+UBSan compilation succeeded, executing with UBSan + stack-protector + GuardMalloc
+GuardMalloc[agent-native-host-test-73539]: Allocations will be placed on 16 byte boundaries.
+GuardMalloc[agent-native-host-test-73539]:  - Some buffer overruns may not be noticed.
+GuardMalloc[agent-native-host-test-73539]:  - Applications using vector instructions (e.g., SSE) should work.
+GuardMalloc[agent-native-host-test-73539]: version 064578.81.1
+test_jvmti_loader_host passed (5 test suites, UBSan+GuardMalloc)
+==> Running host-side Java agent pure-logic self-tests
+注: /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+AgentPureSelfTest passed (408 assertions)
+==> Checking rustfmt
+==> Checking clippy (-D warnings)
+    Checking inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.15s
+==> Running workspace unit tests (with Java->Rust contract fixtures)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/e462f6b3a91fbd1d/out/inspector_adb-e462f6b3a91fbd1d)
+
+running 34 tests
+test command_catalog::tests::catalog_has_unique_ids_and_covers_official_adb_subcommands ... ok
+test command_catalog::tests::build_command_args_enforces_required_params ... ok
+test command_catalog::tests::format_preview_and_strip_serial_preserve_quoting ... ok
+test command_catalog::tests::build_command_args_injects_serial_only_for_non_host_commands ... ok
+test command_catalog::tests::detects_destructive_raw_commands_without_false_positives ... ok
+test command_catalog::tests::parse_raw_adb_input_handles_quotes_leading_adb_and_serial_rules ... ok
+test command_catalog::tests::featured_commands_and_book_labels_are_valid_and_unique ... ok
+test command_runner::tests::terminal_shell_cmd_rejects_newline_and_control_serials_and_omits_posix_quotes_on_windows ... ok
+test discovery::tests::parses_adb_devices_and_processes ... ok
+test discovery::tests::adb_health_report_and_version_parsing ... ok
+test fallback::tests::handles_empty_multi_window_deep_hierarchies_and_png_headers ... ok
+test fallback::tests::parses_uiautomator_hierarchy_and_strips_illegal_control_chars ... ok
+test fallback::tests::rejects_malformed_xml_and_handles_bounds_and_escaped_attributes ... ok
+test logcat::tests::classifies_all_v_time_log_levels_crash_keywords_and_pid_edges ... ok
+test logcat::tests::classifies_crash_and_agent_lines ... ok
+test logcat::tests::extracts_stack_fqcn_for_app_frames_and_filters_framework_frames ... ok
+test logcat::tests::logcat_filter_includes_aui_agent_net_and_classifies_v_time_lines ... ok
+test session::tests::check_probe_mismatch_detects_version_and_hash_drift ... ok
+test session::tests::connect_auto_degrades_offline_for_api_below_26_and_release_apps ... ok
+test adb_client::tests::device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors ... ok
+test adb_client::tests::host_version_and_query_call_production_wire_logic_including_fail_and_invalid_replies ... ok
+test session::tests::generates_atomic_deploy_and_fast_attach_scripts_with_safer_dcl_and_multiuser ... ok
+test session::tests::rejects_overlong_and_traversal_package_and_process_names ... ok
+test adb_client::tests::device_track_jdwp_once_and_shell_call_production_functions ... ok
+test session::tests::validates_package_names_and_extracts_abs_dir ... ok
+test session::tests::control_commands_surface_agent_error_and_reset_property_roundtrips ... ok
+test session::tests::handles_ping_interleaved_events_and_compressed_replies_over_loopback ... ok
+test command_runner::tests::child_cleanup_guard_kills_and_reaps_child_on_drop ... ok
+test command_runner::tests::streams_stdout_and_stderr_lines_and_reports_exit_code ... ok
+test command_runner::tests::captures_binary_output_directly_to_file ... ok
+test command_runner::tests::cancels_long_running_process_promptly ... ok
+test discovery::tests::pipe_collector_returns_without_deadlock_when_grandchild_holds_stdout ... ok
+test adb_client::tests::write_adb_cmd_rejects_oversized_payload_and_distinguishes_disconnect_from_timeout ... ok
+test session::tests::rpc_distinguishes_disconnected_from_timed_out ... ok
+
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 60 tests
+test state::adb_commands::tests::toggle_catalog_favorite_ids_adds_removes_and_bounds ... ok
+test state::adb_commands::tests::widest_output_line_index_accounts_for_long_urls_and_cjk_width ... ok
+test state::adb_commands::tests::adb_run_state_run_gen_rejects_stale_cancel_callbacks_without_killing_new_run ... ok
+test state::events::tests::bridge_with_wake_forwards_in_order_and_coalesces_wakeups ... ok
+test state::events::tests::push_adb_log_bounded_enforces_250_cap_and_filters_unread_errors_by_pid_and_panel ... ok
+test state::network::tests::history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state ... ok
+test state::events::tests::drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained ... ok
+test state::network::tests::delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body ... ok
+test state::adb_commands::tests::bounds_history_count_and_truncates_oversized_output_utf8_safely ... ok
+test state::network::tests::pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire ... ok
+test state::network::tests::ring_buffer_delta_upsert_merges_and_reconciles_body_byte_accounting ... ok
+test state::properties::tests::parses_and_clamps_property_edits ... ok
+test state::properties::tests::format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback ... ok
+test state::session::tests::default_selection_falls_back_to_android_content_child_when_no_fragment ... ok
+test state::session::tests::default_selection_skips_decor_view_and_prefers_concrete_fragment ... ok
+test state::properties::tests::records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup ... ok
+test state::source::tests::hides_plumbing_fragments_and_normalizes_relative_activity_names ... ok
+test state::tests::pending_refresh_merge_preserves_manual_priority_and_updates_auto_reason ... ok
+test views::glass_chrome::tests::toast_state_auto_dismiss_only_clears_matching_generation ... ok
+test views::glass_chrome::tests::toast_state_clear_invalidates_pending_timer_generation ... ok
+test state::tests::status_color_uses_explicit_level_without_substring_guessing ... ok
+test views::hierarchy_tree::tests::search_preserves_ancestors_and_compact_skips_decor_boilerplate ... ok
+test views::hierarchy_tree::tests::skeleton_content_desc_matches_search_without_properties ... ok
+test views::hierarchy_tree::tests::quick_filters_collapse_and_hide_invisible_nodes_accurately ... ok
+test views::network_window::export::tests::export_dir_override_prefers_cli_flag_then_env_and_ignores_empty ... ok
+test views::network_window::export::tests::classifies_success_failed_pending_and_other_outcomes ... ok
+test views::network_window::export::tests::selects_records_per_mode_preserving_newest_first_order ... ok
+test views::network_window::export::tests::serializes_txt_with_sections_and_sanitizes_filenames_per_format ... ok
+test views::network_window::json_tree::tests::list_sync_action_patches_prepend_and_eviction_without_full_reset ... ok
+test views::network_window::export::tests::builds_five_field_json_array_with_expected_result_semantics ... ok
+test views::network_window::json_tree::tests::json_tree_respects_row_cap_and_rejects_non_json ... ok
+test views::network_window::json_tree::tests::nested_scroll_decision_consumes_inside_bounds_and_hands_off_at_edges ... ok
+test views::network_window::json_tree::tests::plain_display_lines_soft_wrap_long_single_lines_and_respect_cap ... ok
+test state::source::tests::source_root_cache_avoids_render_stat_and_rejects_stale_async_checks ... ok
+test state::network::tests::ring_buffer_enforces_max_record_count_and_clear_resets_budget ... ok
+test views::network_window::json_tree::tests::response_viewport_height_clamps_between_single_row_and_max_height ... ok
+test views::network_window::json_tree::tests::search_matches_url_only_and_ignores_headers_or_response_body ... ok
+test views::network_window::request_card::tests::pre_wire_notice_distinguishes_application_headers_from_wire_headers ... ok
+test views::network_window::request_card::tests::split_url_highlight_spans_marks_case_insensitive_tokens_without_dropping_chars ... ok
+test views::network_window::store::tests::disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records ... ok
+test views::network_window::json_tree::tests::json_tree_starts_all_collapsed_and_expands_node_by_node ... ok
+test views::network_window::response_view::tests::json_tree_key_and_container_formatting_has_no_leading_space_before_colon ... ok
+test views::network_window::store::tests::external_clear_drops_pin_freeze_and_caches ... ok
+test views::network_window::store::tests::pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place ... ok
+test views::network_window::store::tests::ring_buffer_eviction_symmetrically_prunes_caches_and_reports_evicted_ids ... ok
+test views::network_window::store::tests::session_gen_change_resets_caches_expanded_state_and_pin_freeze ... ok
+test views::property_panel::tests::layout_gravity_unspecified_maps_to_none_minus_one ... ok
+test views::screen_canvas::tests::clip_rect_to_stage_scales_clamps_and_rejects_offscreen_or_empty ... ok
+test views::property_panel::tests::parse_rgba_u32_handles_valid_hex_and_rejects_non_ascii_without_panic ... ok
+test views::network_window::store::tests::visible_export_records_respect_method_search_only_matches_and_pin_freeze ... ok
+test views::screen_canvas::tests::sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers ... ok
+test views::screen_canvas::tests::compute_spacing_guides_handles_all_directions_overlap_and_density_fallback ... ok
+test views::theme::tests::theme_mode_resolves_explicit_override_and_os_fallback ... ok
+test views::theme::tests::palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders ... ok
+test views::theme::tests::dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers ... ok
+test state::network::tests::ring_buffer_delta_upsert_triggers_budget_eviction_when_response_grows ... ok
+test state::network::tests::ring_buffer_enforces_total_body_budget_by_evicting_oldest_records ... ok
+test views::network_window::export::tests::writes_valid_json_txt_and_native_xlsx_including_oversized_cell_truncation ... ok
+test state::adb_commands::tests::adb_output_buffer_evicts_by_line_cap_and_byte_budget_and_keeps_single_oversized_line ... ok
+test views::network_window::store::tests::large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond ... ok
+
+test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 1 test
+test streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s
+
+     Running unittests src/lib.rs (target/debug/build/inspector-protocol/b711422d7e75c024/out/inspector_protocol-b711422d7e75c024)
+
+running 17 tests
+test network::tests::handles_json_pretty_print_truncated_json_and_binary_summary ... ok
+test network::tests::formats_reproducible_multiline_curl_with_pretty_json_and_escaping ... ok
+test network::tests::shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes ... ok
+test tests::hit_test_clips_to_parent_and_penetrates_empty_overlay ... ok
+test network::tests::wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method ... ok
+test tests::hit_test_prefers_top_window_and_deepest_child ... ok
+test network::tests::zero_dom_pretty_json_handles_nesting_escapes_unicode_numbers_and_rejects_malformed ... ok
+test tests::snapshot_index_tracks_android_content_and_ascii_case_insensitive_search ... ok
+test tests::hit_test_penetrates_transparent_full_screen_leaf_and_decodes_defaults ... ok
+test tests::frame_roundtrip_and_truncated_error ... ok
+test tests::java_frame_io_binary_interop_fixture_decodes_cleanly ... ok
+test tests::pong_handshake_is_backward_compatible_and_reset_property_roundtrips ... ok
+test tests::java_fast_json_writer_contract_fixture_deserializes ... ok
+test tests::java_okhttp_network_contract_fixture_deserializes_with_header_stages ... ok
+test network::tests::zero_dom_pretty_json_preview_bounds_2mb_payload_fast_and_write_curl_to_matches_format_curl ... ok
+test tests::compressed_json_roundtrip_skeleton_transparency_and_snapshot_index ... ok
+test tests::rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running unittests src/lib.rs (target/debug/build/inspector-source/f0e6811cd25f0714/out/inspector_source-f0e6811cd25f0714)
+
+running 13 tests
+test config::tests::config_path_override_prefers_cli_flag_then_env_and_ignores_empty ... ok
+test config::tests::legacy_config_without_adb_favorites_deserializes_with_default ... ok
+test config::tests::adb_favorites_roundtrip_and_default_device_scoped_true ... ok
+test config::tests::empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8 ... ok
+test tests::persists_theme_mode_roundtrip_and_defaults_to_none ... ok
+test ide::tests::builds_pure_launch_commands_across_ide_families_and_paths_with_spaces ... ok
+test tests::validates_source_root_safety_guardrails ... ok
+test tests::resolves_xml_id_menu_and_ignores_comments_test_and_build_dirs ... ok
+test tests::resolves_custom_view_block_comment_multimodule_and_flavor_config ... ok
+test tests::parallel_xml_id_index_builds_cleanly_for_40_layout_files ... ok
+test tests::resolves_compose_source_test_tag_owner_fallback_and_multimodule_disambiguation ... ok
+test config::tests::concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption ... ok
+test ide::tests::run_cli_reaped_does_not_deadlock_on_large_stderr_output ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests inspector_adb
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests inspector_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests inspector_source
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+==> All checks passed
+
+[e2e-project] exit_code=0

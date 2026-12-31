@@ -1,8 +1,11 @@
 use crate::state::InspectorApp;
+use crate::views::glass_chrome::glass_icon_btn;
+use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType};
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px, rgba,
 };
+use gpui_component::Sizable as _;
 use inspector_protocol::{PropertyItem, PropertyValue};
 
 pub fn render_compact_spacing_grid(
@@ -33,129 +36,139 @@ pub fn render_compact_spacing_grid(
                 _ => String::new(),
             };
             let step = if app.use_dp_unit { 1.0 } else { 4.0 };
-            let val_input = app
-                .prop_editors
-                .get(&key)
-                .map(|entry| gpui_component::input::Input::new(&entry.input));
+            let (is_uncommitted, val_input) = match app.prop_editors.get(&key) {
+                Some(entry) => {
+                    let cur_text = entry.input.read(cx).value().trim().to_string();
+                    let uncommitted = cur_text != entry.snapshot_text.trim();
+                    (
+                        uncommitted,
+                        Some(gpui_component::input::Input::new(&entry.input).small()),
+                    )
+                }
+                None => (false, None),
+            };
+
+            let row_border = if is_invalid {
+                p.red
+            } else if is_uncommitted {
+                p.amber_soft_border
+            } else {
+                rgba(0x00000000)
+            };
 
             div()
                 .flex_1()
-                .min_w(px(140.0))
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
+                        .gap_1()
+                        .text_size(px(GlassType::CAPTION))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .children(is_dirty_node.then(|| {
-                                    div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.amber)
+                                .children((is_dirty_node || is_uncommitted).then(|| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(p.amber)
                                 }))
                                 .child(
                                     div()
-                                        .text_color(p.text_secondary)
+                                        .truncate()
+                                        .text_color(if is_uncommitted {
+                                            p.amber_text
+                                        } else {
+                                            p.text_secondary
+                                        })
                                         .child(format!("{short_label} ({unit_suffix})")),
                                 ),
                         )
-                        .child(div().text_color(p.text_tertiary).child(alt_hint)),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(p.text_tertiary)
+                                .child(alt_hint),
+                        ),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w(px(0.0))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .rounded(px(9.0))
+                        .gap_0p5()
+                        .rounded(px(GlassRadius::MD))
                         .border_1()
-                        .border_color(if is_invalid { p.red } else { rgba(0x00000000) })
+                        .border_color(row_border)
                         .child(
-                            div()
-                                .id(SharedString::from(format!("dec-{key}")))
-                                .role(Role::Button)
-                                .accessibility_id(SharedString::from(format!("dec-{key}")))
-                                .aria_label(format!("减少 {key}"))
-                                .w(px(22.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(p.pill_bg())
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| {
-                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("dec-{key}")),
+                                "−",
+                                format!("减少 {key}"),
+                                GlassBtnKind::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_dec, -step, window, cx);
-                                }))
-                                .child("−"),
+                                },
+                            )),
                         )
-                        .children(val_input.map(|inp| div().flex_1().min_w(px(46.0)).child(inp)))
+                        .children(val_input.map(|inp| div().flex_1().min_w(px(28.0)).child(inp)))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("inc-{key}")))
-                                .role(Role::Button)
-                                .accessibility_id(SharedString::from(format!("inc-{key}")))
-                                .aria_label(format!("增加 {key}"))
-                                .w(px(22.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(p.pill_bg())
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| {
-                                    s.bg(p.pill_hover_bg()).border_color(p.border_accent)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("inc-{key}")),
+                                "+",
+                                format!("增加 {key}"),
+                                GlassBtnKind::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.nudge_numeric_property(&item_inc, step, window, cx);
-                                }))
-                                .child("+"),
+                                },
+                            )),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("apply-{key}")))
-                                .role(Role::Button)
-                                .accessibility_id(SharedString::from(format!("apply-{key}")))
-                                .aria_label(format!("应用 {key}"))
-                                .w(px(22.0))
-                                .h(px(24.0))
-                                .rounded_full()
-                                .bg(p.pill_bg())
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| {
-                                    s.bg(p.green_soft_bg)
-                                        .border_color(p.green_soft_border)
-                                        .text_color(p.green_text)
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(p.text_tertiary)
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                            glass_icon_btn(
+                                p,
+                                SharedString::from(format!("apply-{key}")),
+                                "↵",
+                                format!("应用 {key}"),
+                                if is_uncommitted {
+                                    GlassBtnKind::TintGreen
+                                } else {
+                                    GlassBtnKind::Secondary
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
                                     this.commit_property_editor(&key_apply, window, cx);
-                                }))
-                                .child("↵"),
+                                },
+                            )),
                         ),
                 )
+                .children(is_invalid.then(|| {
+                    div()
+                        .text_size(px(GlassType::CAPTION))
+                        .text_color(p.red_text)
+                        .child("格式无效，请输入有效数字")
+                }))
         })
         .collect();
 
@@ -170,17 +183,41 @@ pub fn render_compact_spacing_grid(
     }
 
     div()
+        .id(SharedString::from(format!(
+            "spacing-grid-{}",
+            title.to_ascii_lowercase()
+        )))
+        .accessibility_id(SharedString::from(format!(
+            "spacing-grid-{}",
+            title.to_ascii_lowercase()
+        )))
+        .w_full()
+        .min_w(px(0.0))
         .flex()
         .flex_col()
         .gap_1p5()
         .child(
             div()
-                .text_xs()
+                .text_size(px(GlassType::CAPTION))
                 .text_color(p.text_tertiary)
                 .child(title.to_string()),
         )
-        .child(div().flex().gap_2().children(top_row))
-        .children((!bot_row.is_empty()).then(|| div().flex().gap_2().children(bot_row)))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .gap_1p5()
+                .children(top_row),
+        )
+        .children((!bot_row.is_empty()).then(|| {
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .gap_1p5()
+                .children(bot_row)
+        }))
 }
 
 pub fn render_color_presets(
@@ -217,6 +254,7 @@ pub fn render_color_presets(
                 })
                 .bg(rgba(rgba_col))
                 .hover(move |s| s.border_color(p.border_accent))
+                .active(|s| s.opacity(0.8))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.apply_property_edit(

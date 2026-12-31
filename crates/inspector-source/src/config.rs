@@ -74,8 +74,10 @@ pub struct SourceConfig {
     /// Optional explicit UI theme override ("dark" or "light"); `None` follows OS appearance.
     #[serde(default)]
     pub theme_mode: Option<String>,
+    /// Reserved for future window-geometry persistence (currently unused; main window defaults to 1380×860).
     #[serde(default)]
     pub window_width: Option<f32>,
+    /// Reserved for future window-geometry persistence (currently unused; main window defaults to 1380×860).
     #[serde(default)]
     pub window_height: Option<f32>,
     #[serde(default)]

@@ -1,12 +1,14 @@
 use super::{AdbWindowView, AppContextSnapshot, CatalogTab};
+use crate::views::glass_chrome::glass_empty_state;
 use crate::views::panel_frame;
-use crate::views::theme::GlassPalette;
+use crate::views::theme::{GlassPalette, GlassType, MONO_FONT};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba, Role,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
+use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::{
     AdbCategory, AdbCommandSpec, DangerLevel, all_commands, featured_commands, find_command,
 };
@@ -26,14 +28,43 @@ fn category_accent(p: GlassPalette, cat: AdbCategory) -> Rgba {
     }
 }
 
-fn spec_matches_query(spec: &AdbCommandSpec, query: &str) -> bool {
-    spec.id.to_ascii_lowercase().contains(query)
-        || spec.title.to_ascii_lowercase().contains(query)
-        || spec.summary.to_ascii_lowercase().contains(query)
-        || spec
-            .base_args
-            .iter()
-            .any(|a| a.to_ascii_lowercase().contains(query))
+pub(super) fn spec_matches_query(spec: &AdbCommandSpec, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let id_l = spec.id.to_ascii_lowercase();
+    let title_l = spec.title.to_ascii_lowercase();
+    let summary_l = spec.summary.to_ascii_lowercase();
+    tokens.iter().all(|tok| {
+        id_l.contains(tok)
+            || title_l.contains(tok)
+            || summary_l.contains(tok)
+            || spec
+                .base_args
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains(tok))
+    })
+}
+
+fn custom_favorite_matches_query(fav: &AdbFavoriteCommand, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let title_l = fav.title.to_ascii_lowercase();
+    let raw_l = fav.raw_args.to_ascii_lowercase();
+    tokens
+        .iter()
+        .all(|tok| title_l.contains(tok) || raw_l.contains(tok))
 }
 
 impl AdbWindowView {
@@ -60,8 +91,7 @@ impl AdbWindowView {
         };
 
         let bookmark_rail = div()
-            .id("adb-cat-strip")
-            .w(px(76.0))
+            .w(px(70.0))
             .flex_shrink_0()
             .h_full()
             .bg(p.subcard_bg)
@@ -69,7 +99,6 @@ impl AdbWindowView {
             .border_color(p.divider)
             .py_2()
             .pl_1()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_0p5()
@@ -108,7 +137,9 @@ impl AdbWindowView {
                     CatalogTab::Category(cat),
                     cx,
                 )
-            }));
+            }))
+            .overflow_y_scrollbar()
+            .id("adb-cat-strip");
 
         let (page_dot, page_title, page_count_text, list_content) = if !query.is_empty() {
             let (count, content) = self.render_search_results(
@@ -216,18 +247,17 @@ impl AdbWindowView {
             )
             .child(
                 div()
-                    .id("adb-catalog-scroll")
                     .flex_1()
                     .min_h(px(0.0))
-                    .overflow_y_scroll()
                     .p_2()
-                    .child(list_content),
+                    .pr_3()
+                    .child(list_content)
+                    .overflow_y_scrollbar()
+                    .id("adb-catalog-scroll"),
             );
 
         panel_frame(p)
-            .w(px(336.0))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .p_0()
             .gap_0()
             .overflow_hidden()
@@ -471,27 +501,33 @@ impl AdbWindowView {
             }))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_1()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_family("Menlo")
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(GlassType::BODY))
+                                    .font_family(MONO_FONT)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(cmd_tok),
                             )
                             .children((!zh_label.is_empty()).then(|| {
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
@@ -522,12 +558,12 @@ impl AdbWindowView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if builtin_favs.is_empty() && custom_favs.is_empty() {
-            return div()
-                .p_3()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child("暂无收藏。点击任意内置命令右侧「☆」，或在右侧原始命令栏点击「★ 收藏」即可持久化保存。")
-                .into_any_element();
+            return glass_empty_state(
+                p,
+                "暂无收藏",
+                "点击任意内置命令右侧「☆」，或在右侧原始命令栏点击「★ 收藏」持久化保存。",
+            )
+            .into_any_element();
         }
 
         let mut container = div().flex().flex_col().gap_2();
@@ -615,10 +651,7 @@ impl AdbWindowView {
 
         let matched_custom: Vec<&AdbFavoriteCommand> = custom_favs
             .iter()
-            .filter(|f| {
-                f.title.to_ascii_lowercase().contains(query)
-                    || f.raw_args.to_ascii_lowercase().contains(query)
-            })
+            .filter(|f| custom_favorite_matches_query(f, query))
             .collect();
         if !matched_custom.is_empty() {
             total += matched_custom.len();
@@ -639,12 +672,12 @@ impl AdbWindowView {
         }
 
         if total == 0 {
-            let empty = div()
-                .p_3()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child("未找到匹配的目录命令，可直接在右侧「原始 ADB 命令栏」输入执行。")
-                .into_any_element();
+            let empty = glass_empty_state(
+                p,
+                "未找到匹配的目录命令",
+                "可直接在右侧「原始 ADB 命令栏」输入并执行任意 adb 命令。",
+            )
+            .into_any_element();
             return (0, empty);
         }
 
@@ -761,8 +794,8 @@ impl AdbWindowView {
             .child(
                 div()
                     .truncate()
-                    .text_xs()
-                    .font_family("Menlo")
+                    .text_size(px(GlassType::BODY))
+                    .font_family(MONO_FONT)
                     .text_color(p.text_secondary)
                     .child(fav.raw_args.clone()),
             )
@@ -780,6 +813,8 @@ impl AdbWindowView {
                             .bg(p.pill_bg())
                             .border_1()
                             .border_color(p.border_hairline)
+                            .hover(move |s| s.bg(p.pill_hover_bg()).border_color(p.border_strong))
+                            .active(|s| s.opacity(0.84))
                             .text_xs()
                             .text_color(p.text_primary)
                             .cursor_pointer()
@@ -797,6 +832,10 @@ impl AdbWindowView {
                             .bg(p.accent_soft_bg)
                             .border_1()
                             .border_color(p.accent_soft_border)
+                            .hover(move |s| {
+                                s.bg(p.accent_hover_bg).border_color(p.accent_hover_border)
+                            })
+                            .active(|s| s.opacity(0.84))
                             .text_xs()
                             .text_color(p.accent_text)
                             .cursor_pointer()
@@ -813,5 +852,23 @@ impl AdbWindowView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_matches_query_supports_multi_word_and_search_across_fields() {
+        let pm_clear = find_command("pm_clear").expect("pm_clear spec");
+        assert!(spec_matches_query(pm_clear, "pm clear"));
+        assert!(spec_matches_query(pm_clear, "SHELL pm"));
+        assert!(spec_matches_query(pm_clear, "clear 缓存"));
+        assert!(!spec_matches_query(pm_clear, "pm nonexistent_word"));
+
+        let screencap = find_command("screencap").expect("screencap spec");
+        assert!(spec_matches_query(screencap, "exec-out png"));
+        assert!(!spec_matches_query(screencap, "exec-out mp4"));
     }
 }

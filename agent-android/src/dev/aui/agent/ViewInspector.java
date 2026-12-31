@@ -296,6 +296,7 @@ public final class ViewInspector {
     }
 
     static String formatGravity(int g) {
+        if (g == -1) return "NONE (-1)";
         if (g == Gravity.NO_GRAVITY) return "NO_GRAVITY";
         StringBuilder sb = new StringBuilder();
         int h = g & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;
@@ -318,11 +319,47 @@ public final class ViewInspector {
         return sb.length() > 0 ? sb.toString() : ("0x" + Integer.toHexString(g));
     }
 
-    private static String extractConstraintSummary(ViewGroup.LayoutParams lp) {
-        return extractConstraintSummaryFromObject(lp);
+    static void cacheResourceEntryNameForTest(int id, String entryName) {
+        if (entryName == null) {
+            RES_ENTRY_CACHE.remove(id);
+        } else {
+            RES_ENTRY_CACHE.put(id, entryName);
+        }
+    }
+
+    static String resolveConstraintTargetId(int id, Resources res) {
+        String cached = RES_ENTRY_CACHE.get(id);
+        if (cached != null && !cached.isEmpty()) {
+            return cached.startsWith("0x") ? cached : ("@id/" + cached);
+        }
+        if (res != null) {
+            try {
+                String entry = res.getResourceEntryName(id);
+                String pkg = res.getResourcePackageName(id);
+                String resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
+                if (RES_ENTRY_CACHE.size() >= MAX_RES_CACHE) {
+                    RES_ENTRY_CACHE.clear();
+                }
+                RES_ENTRY_CACHE.put(id, resolved);
+                return "@id/" + resolved;
+            } catch (Throwable ignored) {}
+        }
+        return "0x" + Integer.toHexString(id);
+    }
+
+    private static String extractConstraintSummary(View view, ViewGroup.LayoutParams lp) {
+        Resources res = null;
+        try {
+            res = view.getResources();
+        } catch (Throwable ignored) {}
+        return extractConstraintSummaryFromObject(lp, res);
     }
 
     static String extractConstraintSummaryFromObject(Object lp) {
+        return extractConstraintSummaryFromObject(lp, null);
+    }
+
+    static String extractConstraintSummaryFromObject(Object lp, Resources res) {
         String[] fields = new String[]{
                 "leftToLeft", "leftToRight", "rightToLeft", "rightToRight",
                 "startToStart", "startToEnd", "endToStart", "endToEnd",
@@ -339,7 +376,7 @@ public final class ViewInspector {
                     sb.append(f).append("=parent");
                 } else if (id > 0) {
                     if (sb.length() > 0) sb.append(", ");
-                    sb.append(f).append("=0x").append(Integer.toHexString(id));
+                    sb.append(f).append('=').append(resolveConstraintTargetId(id, res));
                 }
             }
         }
@@ -413,7 +450,7 @@ public final class ViewInspector {
                             formatGravity(flp.gravity), false, null));
                 }
             } else if (lp.getClass().getName().contains("ConstraintLayout$LayoutParams")) {
-                String summary = extractConstraintSummary(lp);
+                String summary = extractConstraintSummary(view, lp);
                 if (summary != null) {
                     props.put(prop("layout_constraints", "Constraints", "Layout", "String",
                             summary, false, null));

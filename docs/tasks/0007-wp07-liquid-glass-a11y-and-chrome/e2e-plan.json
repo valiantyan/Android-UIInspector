@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wcag-aa-and-tokens",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test -p inspector-app views::theme::tests -- --nocapture; stray=$(grep -rn '\"Menlo\"' crates/ | grep -v 'crates/inspector-app/src/views/theme.rs:' || true); if [ -n \"$stray\" ]; then echo \"ERROR: stray Menlo literals found:\" >&2; echo \"$stray\" >&2; exit 1; fi; echo 'ZERO_STRAY_MENLO_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers \\.\\.\\. ok)(?=[\\s\\S]*palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders \\.\\.\\. ok)(?=[\\s\\S]*ZERO_STRAY_MENLO_OK)",
+      "summary": "GlassPalette::dark()/light() 全核心表面/按钮/Hover/Canvas 徽标在最差深浅壁纸合成下 WCAG 2.1 对比度全项 >= 4.5:1，且全仓零散落硬编码 Menlo"
+    },
+    {
+      "id": "chrome-format-and-agent-units",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test -p inspector-app views::glass_chrome::tests -- --nocapture; cargo test -p inspector-app views::network_window::response_view::tests -- --nocapture; cargo test -p inspector-app views::network_window::request_card::tests -- --nocapture; cargo test -p inspector-app views::property_panel::tests -- --nocapture; ./scripts/build-agent.sh --if-needed; echo 'CHROME_AND_AGENT_UNITS_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*toast_state_auto_dismiss_only_clears_matching_generation \\.\\.\\. ok)(?=[\\s\\S]*json_tree_key_and_container_formatting_has_no_leading_space_before_colon \\.\\.\\. ok)(?=[\\s\\S]*split_url_highlight_spans_marks_case_insensitive_tokens_without_dropping_chars \\.\\.\\. ok)(?=[\\s\\S]*layout_gravity_unspecified_maps_to_none_minus_one \\.\\.\\. ok)(?=[\\s\\S]*CHROME_AND_AGENT_UNITS_OK)",
+      "summary": "ToastState 代际隔离自动消退、JSON 树无冒号前空格、URL 局部高亮、LayoutGravity NONE (-1) 映射及探针三架构 .so/.dex 构建全部通过"
+    },
+    {
+      "id": "wp07-desktop-ui-chrome",
+      "mode": "desktop",
+      "ac_ids": ["AC-03", "AC-04"],
+      "test": "tests/wp07-ui-chrome.e2e.ts",
+      "args": ["--reporter", "list"],
+      "pass_patterns": {
+        "AC-03": "(?=[\\s\\S]*maintains single-row 44px workspace toolbar, secondary IDE strip, dirty-only reset-all, and narrow spacing grid at 960x640)(?=[\\s\\S]*renders ADB Command Center at minimum 720x480 with single-indent titlebar, unified bottom status toast, theme toggle, and non-collapsed console)",
+        "AC-04": "shows Launcher Release readonly badge \\+ accurate count, and unifies Network Window theme toggle, emoji-free pin banner, and 3s toast"
+      },
+      "summaries": {
+        "AC-03": "wp07-ui-chrome.e2e.ts 在线模拟器实测通过：960x640 主窗顶栏严格单行零折行、dirty-only reset-all、IDE 二级条、spacing_grid 零溢出，720x480 ADB 窗无双缩进且控制台零坍塌，5 张深浅主题截图已落盘 evidence/",
+        "AC-04": "wp07-ui-chrome.e2e.ts 验证三窗口主题切换跨窗实时同步、网络窗无彩色 Emoji 与固定态重复 Toast、ADB 窗无误导 ⌘ 与 3s 自动消退 Toast、启动页 Release 只读徽标与准确计数文案"
+      }
+    },
+    {
+      "id": "existing-desktop-e2e-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": [
+        "tests/network-curl-window.e2e.ts",
+        "tests/adb-command-center.e2e.ts",
+        "tests/coverage-gaps.e2e.ts",
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*tests/adb-command-center\\.e2e\\.ts)(?=[\\s\\S]*tests/coverage-gaps\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*24 passed)",
+      "summary": "既有 5 套桌面 E2E 回归（desktop-inspector、network-curl-window、adb-command-center、coverage-gaps、wp02-desktop-fixes 共 24 条用例）在在线模拟器全绿零回归"
+    },
+    {
+      "id": "check-project-gate",
+      "mode": "command",
+      "ac_ids": ["AC-06"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "(?=[\\s\\S]*ok: checked \\d+ files)(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across [7-9]\\d* frozen tasks)(?=[\\s\\S]*ok: verified 3 native loaders \\(PT_LOAD p_align=0x4000, Agent_OnAttach exported, 0 business @plt\\))(?=[\\s\\S]*ok: scanned [7-9]\\d* E2E suites \\(0 \\.only/\\.skip/waitForTimeout\\))(?=[\\s\\S]*AgentPureSelfTest passed)(?=[\\s\\S]*All checks passed)",
+      "summary": "./scripts/check-project.sh 全绿通过（LOC 基线、7 个冻结任务 e2e-plan.json、三架构 ELF、TS 反作弊与 tsc、C sanitizer、AgentPureSelfTest、fmt、clippy -D warnings 与 cargo test --workspace）"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 pub mod adb_window;
 pub mod diff_drawer;
+pub mod glass_chrome;
 pub mod hierarchy_tree;
 pub mod launcher;
 pub mod log_panel;

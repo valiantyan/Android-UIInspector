@@ -1,0 +1,85 @@
+[e2e-project] step=wp08-net-adb-units-and-doc-zero-drift mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test -p inspector-app views::network_window::store::tests::only_failed_and_patch_filters_narrow_display_and_export_rows -- --nocapture; cargo test -p inspector-app views::network_window::response_view::tests::json_primitive_copy_value_unquotes_strings_and_preserves_scalars -- --nocapture; cargo test -p inspector-app views::adb_window::catalog_pane::tests::spec_matches_query_supports_multi_word_and_search_across_fields -- --nocapture; cargo test -p inspector-app views::adb_window::tests -- --nocapture; cargo test -p inspector-app state::adb_commands::tests::adb_output_buffer_filtered_rows_supports_case_insensitive_multi_token_and_filter -- --nocapture; cargo test -p inspector-adb discovery::tests::validates_wireless_adb_endpoints_and_rejects_malformed_or_flag_inputs -- --nocapture; ! grep -q '"'"'1\.3\.1'"'"' README.md; ! grep -q '"'"'单行 POSIX cURL'"'"' docs/architecture.md; grep -q '"'"'ComposeNodeNamer'"'"' docs/architecture.md; ! grep -q '"'"'`forward`'"'"' docs/invariants.md; ! grep -rn '"'"'顶栏「源码 ▾」'"'"' crates/; grep -q '"'"'network_session_epoch'"'"' GLOSSARY.md; grep -q '"'"'all_commands().len()'"'"' crates/inspector-app/src/views/adb_window/mod.rs; grep -q '"'"'Reserved for future window-geometry'"'"' crates/inspector-source/src/config.rs; echo '"'"'WP08_NET_ADB_AND_DOC_ZERO_DRIFT_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test views::network_window::store::tests::only_failed_and_patch_filters_narrow_display_and_export_rows ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test views::network_window::response_view::tests::json_primitive_copy_value_unquotes_strings_and_preserves_scalars ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test views::adb_window::catalog_pane::tests::spec_matches_query_supports_multi_word_and_search_across_fields ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 2 tests
+test views::adb_window::tests::extract_saved_binary_path_parses_runner_confirmation_line ... ok
+test views::adb_window::tests::check_device_target_online_blocks_device_scope_when_offline_or_empty ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test state::adb_commands::tests::adb_output_buffer_filtered_rows_supports_case_insensitive_multi_token_and_filter ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 1 test
+test discovery::tests::validates_wireless_adb_endpoints_and_rejects_malformed_or_flag_inputs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 35 filtered out; finished in 0.00s
+
+WP08_NET_ADB_AND_DOC_ZERO_DRIFT_OK
+
+[e2e-project] exit_code=0

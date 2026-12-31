@@ -29,17 +29,13 @@ public final class NetworkCaptureManager {
     public static final int MAX_RECORDS = 500;
     public static final int MAX_TEXT_BODY_BYTES = 2 * 1024 * 1024;
     public static final long MAX_TOTAL_BODY_BYTES = 32L * 1024L * 1024L;
-    private static final long RESCAN_MIN_INTERVAL_MS = 5000L;
+    static final long RESCAN_MIN_INTERVAL_MS = 5000L;
     private static final long INITIAL_OKHTTP_SCAN_DELAY_MS = 600L;
 
     public interface Listener {
         void onNetworkEventBytes(byte[] utf8Envelope);
     }
 
-    private static final byte[] HISTORY_PREFIX_TRUE =
-            "{\"msg\":\"NetworkHistory\",\"capturing\":true,\"records\":[".getBytes(StandardCharsets.UTF_8);
-    private static final byte[] HISTORY_PREFIX_FALSE =
-            "{\"msg\":\"NetworkHistory\",\"capturing\":false,\"records\":[".getBytes(StandardCharsets.UTF_8);
     private static final byte[] HISTORY_SUFFIX = "]}".getBytes(StandardCharsets.UTF_8);
     private static final byte[] NET_EVENT_PREFIX =
             "{\"msg\":\"NetworkEvent\",\"record\":".getBytes(StandardCharsets.UTF_8);
@@ -117,17 +113,30 @@ public final class NetworkCaptureManager {
         t.start();
     }
 
-    public static void rescanOkHttpIfNoneAsync() {
-        if (!CAPTURING.get() || HOOKED_OKHTTP_COUNT.get() > 0) return;
-        rescanOkHttpDebouncedAsync();
+    public static int getHookedOkHttpCount() {
+        return HOOKED_OKHTTP_COUNT.get();
+    }
+
+    static void setHookedOkHttpCountForTest(int count) {
+        HOOKED_OKHTTP_COUNT.set(Math.max(0, count));
+    }
+
+    static void resetRescanTimestampForTest(long tsMs) {
+        LAST_RESCAN_MS.set(tsMs);
+    }
+
+    /** Debounces JVMTI heap rescans to at most once per {@link #RESCAN_MIN_INTERVAL_MS} to avoid STW spam. */
+    static boolean tryAcquireRescanSlot(long nowMs) {
+        long prev = LAST_RESCAN_MS.get();
+        if (prev > 0L && nowMs - prev < RESCAN_MIN_INTERVAL_MS) {
+            return false;
+        }
+        return LAST_RESCAN_MS.compareAndSet(prev, nowMs);
     }
 
     public static void rescanOkHttpDebouncedAsync() {
         if (!CAPTURING.get()) return;
-        long now = System.currentTimeMillis();
-        long prev = LAST_RESCAN_MS.get();
-        if (now - prev < RESCAN_MIN_INTERVAL_MS) return;
-        if (!LAST_RESCAN_MS.compareAndSet(prev, now)) return;
+        if (!tryAcquireRescanSlot(System.currentTimeMillis())) return;
 
         Thread t = new Thread(() -> {
             try {
@@ -140,6 +149,23 @@ public final class NetworkCaptureManager {
         }, "AuiNetRescan");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** Debounced synchronous rescan invoked by manual "Rescan clients" button on the agent client thread. */
+    public static int rescanOkHttpDebouncedSync() {
+        if (!CAPTURING.get()) return HOOKED_OKHTTP_COUNT.get();
+        if (!tryAcquireRescanSlot(System.currentTimeMillis())) {
+            return HOOKED_OKHTTP_COUNT.get();
+        }
+        try {
+            int added = scanOkHttpGuarded();
+            if (added > 0) {
+                int total = HOOKED_OKHTTP_COUNT.addAndGet(added);
+                Log.i(TAG, "Manual rescan hooked " + added + " new OkHttp client(s), total=" + total);
+                return total;
+            }
+        } catch (Throwable ignored) {}
+        return HOOKED_OKHTTP_COUNT.get();
     }
 
     public static boolean isCapturing() {
@@ -183,7 +209,9 @@ public final class NetworkCaptureManager {
     /** Streams pre-encoded UTF-8 JSON records straight into {@code out} without building a DOM. */
     public static void writeHistoryResponseToBaos(WindowCollector.ExposedBaos out) {
         out.reset();
-        byte[] prefix = CAPTURING.get() ? HISTORY_PREFIX_TRUE : HISTORY_PREFIX_FALSE;
+        String prefixStr = "{\"msg\":\"NetworkHistory\",\"capturing\":" + CAPTURING.get()
+                + ",\"hooked_okhttp_count\":" + HOOKED_OKHTTP_COUNT.get() + ",\"records\":[";
+        byte[] prefix = prefixStr.getBytes(StandardCharsets.UTF_8);
         out.write(prefix, 0, prefix.length);
         boolean first = true;
         synchronized (LOCK) {

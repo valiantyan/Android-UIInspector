@@ -1,11 +1,15 @@
 use crate::state::{InspectorApp, TreeQuickFilter};
-use crate::views::theme::{GlassPalette, glass_chip};
+use crate::views::glass_chrome::{glass_empty_state, glass_icon_btn};
+use crate::views::theme::{GlassBtnKind, GlassPalette, GlassType, glass_chip};
 use crate::views::{panel_frame, window_kind_style};
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px, rgba, uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
+    ParentElement, Role, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px,
+    rgba, uniform_list,
 };
+use gpui_component::Sizable as _;
 use gpui_component::input::Input;
+use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_protocol::{NodeKind, UiNode, WindowKind};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -52,6 +56,7 @@ pub(crate) struct CachedTreeModel {
     key: Option<TreeCacheKey>,
     rows: Arc<Vec<TreeRowItem>>,
     match_count: usize,
+    widest_idx: Option<usize>,
     node_id_to_row_idx: std::collections::HashMap<u64, usize>,
 }
 
@@ -110,7 +115,9 @@ fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
     let mut items: Vec<TreeRowItem> = Vec::new();
     let mut node_id_to_row_idx = std::collections::HashMap::new();
     let mut match_count = 0usize;
-    let filtering = !query.is_empty() || app.tree_quick_filter != TreeQuickFilter::All;
+    let mut widest_idx = None;
+    let mut widest_score = 0usize;
+    let filtering = app.is_tree_filtering();
 
     if let Some(snap) = &app.snapshot {
         for (w_idx, win) in snap.windows.iter().enumerate() {
@@ -139,7 +146,18 @@ fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
                 fqcn: inspector_source::normalize_fqcn(&win.title),
             });
             for r in rows {
-                node_id_to_row_idx.insert(r.node.node_id, items.len());
+                let row_ix = items.len();
+                let score = r.depth * 2
+                    + r.node.simple_name.len()
+                    + r.node.res_id_name.as_deref().map_or(0, |s| s.len() + 6)
+                    + r.node.fragment_name.as_deref().map_or(0, |s| s.len() + 12)
+                    + r.node.text_preview.as_deref().map_or(0, |s| s.len() + 4)
+                    + 12;
+                if score > widest_score {
+                    widest_score = score;
+                    widest_idx = Some(row_ix);
+                }
+                node_id_to_row_idx.insert(r.node.node_id, row_ix);
                 items.push(TreeRowItem::Node {
                     node_id: r.node.node_id,
                     depth: r.depth,
@@ -162,6 +180,7 @@ fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
         key: Some(next_key),
         rows: arc_items.clone(),
         match_count,
+        widest_idx,
         node_id_to_row_idx,
     };
     (arc_items, match_count)
@@ -169,10 +188,10 @@ fn ensure_tree_model(app: &mut InspectorApp) -> (Arc<Vec<TreeRowItem>>, usize) {
 
 /// Returns direct search hit node IDs in display order (used by Cmd+G / Shift+Cmd+G cycling).
 pub fn matching_node_ids(app: &InspectorApp) -> Vec<u64> {
-    let query = app.tree_filter_text.trim().to_ascii_lowercase();
-    if query.is_empty() && app.tree_quick_filter == TreeQuickFilter::All {
+    if !app.is_tree_filtering() {
         return Vec::new();
     }
+    let query = app.tree_filter_text.trim().to_ascii_lowercase();
     let key = current_tree_cache_key(app, query.clone());
     if app.cached_tree.key.as_ref() == Some(&key) {
         return app
@@ -315,12 +334,14 @@ fn find_android_content(node: &UiNode) -> Option<&UiNode> {
 pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
     let query = app.tree_filter_text.trim().to_ascii_lowercase();
-    let filtering = !query.is_empty() || app.tree_quick_filter != TreeQuickFilter::All;
+    let filtering = app.is_tree_filtering();
+    let is_truncated = app.snapshot.as_ref().is_some_and(|s| s.truncated);
     let selected_id = app.selected_node_id;
     let has_source = app.has_valid_source_root();
 
     let (items, match_count) = ensure_tree_model(app);
     let total_rows = items.len();
+    let widest_idx = app.cached_tree.widest_idx;
 
     if app.pending_scroll_to_selected {
         app.pending_scroll_to_selected = false;
@@ -337,82 +358,94 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
     let dirty_nodes = Arc::clone(&app.dirty_nodes);
     let items_for_list = items.clone();
 
-    let tree_list_el: AnyElement = if !query.is_empty() && match_count == 0 {
-        div()
-            .p_4()
-            .text_xs()
-            .text_color(p.text_secondary)
-            .child(format!("没有匹配 \"{query}\" 的控件（按 Esc 清除搜索）"))
-            .into_any_element()
+    let tree_list_el: AnyElement = if filtering && match_count == 0 {
+        let empty_title = if !query.is_empty() {
+            format!("没有匹配 \"{query}\" 的控件")
+        } else {
+            "当前快捷筛选下没有匹配的控件".to_string()
+        };
+        glass_empty_state(p, empty_title, "按 Esc 清除搜索与快捷筛选").into_any_element()
     } else {
-        uniform_list(
-            "hierarchy-scroll",
-            total_rows,
-            move |range, _window, _cx| {
-                range
-                    .map(|ix| {
-                        let Some(item) = items_for_list.get(ix) else {
-                            return div().h(px(TREE_ROW_HEIGHT)).into_any_element();
-                        };
-                        match item {
-                            TreeRowItem::WindowHeader {
-                                w_idx,
-                                root_id,
-                                kind,
-                                title,
-                                fqcn,
-                            } => render_window_header(
-                                p,
-                                *w_idx,
-                                *root_id,
-                                *kind,
-                                title,
-                                fqcn,
-                                has_source,
-                                app_entity.clone(),
-                            )
-                            .into_any_element(),
-                            TreeRowItem::Node {
-                                node_id,
-                                depth,
-                                simple_name,
-                                res_id_name,
-                                fragment_name,
-                                text_preview,
-                                kind,
-                                visible,
-                                has_children,
-                                collapsed,
-                                is_direct_match,
-                            } => render_row(
-                                p,
-                                *node_id,
-                                *depth,
-                                simple_name,
-                                res_id_name.as_deref(),
-                                fragment_name.as_deref(),
-                                text_preview.as_deref(),
-                                *kind,
-                                *visible,
-                                *has_children,
-                                *collapsed,
-                                *is_direct_match,
-                                selected_id == Some(*node_id),
-                                dirty_nodes.contains(node_id),
-                                filtering,
-                                app_entity.clone(),
-                                hover_entity.clone(),
-                            )
-                            .into_any_element(),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            },
-        )
-        .track_scroll(&app.tree_uniform_scroll)
-        .flex_1()
-        .min_h(px(0.0))
-        .into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    "hierarchy-scroll",
+                    total_rows,
+                    move |range, _window, _cx| {
+                        range
+                            .map(|ix| {
+                                let Some(item) = items_for_list.get(ix) else {
+                                    return div().h(px(TREE_ROW_HEIGHT)).into_any_element();
+                                };
+                                match item {
+                                    TreeRowItem::WindowHeader {
+                                        w_idx,
+                                        root_id,
+                                        kind,
+                                        title,
+                                        fqcn,
+                                    } => render_window_header(
+                                        p,
+                                        *w_idx,
+                                        *root_id,
+                                        *kind,
+                                        title,
+                                        fqcn,
+                                        has_source,
+                                        app_entity.clone(),
+                                    )
+                                    .into_any_element(),
+                                    TreeRowItem::Node {
+                                        node_id,
+                                        depth,
+                                        simple_name,
+                                        res_id_name,
+                                        fragment_name,
+                                        text_preview,
+                                        kind,
+                                        visible,
+                                        has_children,
+                                        collapsed,
+                                        is_direct_match,
+                                    } => render_row(
+                                        p,
+                                        *node_id,
+                                        *depth,
+                                        simple_name,
+                                        res_id_name.as_deref(),
+                                        fragment_name.as_deref(),
+                                        text_preview.as_deref(),
+                                        *kind,
+                                        *visible,
+                                        *has_children,
+                                        *collapsed,
+                                        *is_direct_match,
+                                        selected_id == Some(*node_id),
+                                        dirty_nodes.contains(node_id),
+                                        filtering,
+                                        app_entity.clone(),
+                                        hover_entity.clone(),
+                                    )
+                                    .into_any_element(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(widest_idx)
+                .track_scroll(&app.tree_uniform_scroll)
+                .size_full()
+                .pr_3()
+                .pb_3(),
+            )
+            .scrollbar(&app.tree_uniform_scroll, ScrollbarAxis::Both)
+            .into_any_element()
     };
 
     let breadcrumb_items: Vec<(u64, String)> = app
@@ -509,11 +542,27 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .gap_1p5()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(GlassType::TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .child("控件树"),
                         )
+                        .children(is_truncated.then(|| {
+                            div()
+                                .id("tree-truncated-badge")
+                                .role(Role::Status)
+                                .accessibility_id("tree-truncated-badge")
+                                .aria_label("节点超 1500 已截断")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(p.amber_soft_bg)
+                                .border_1()
+                                .border_color(p.amber_soft_border)
+                                .text_size(px(GlassType::CAPTION))
+                                .text_color(p.amber_text)
+                                .child("已截断")
+                        }))
                         .child(
                             glass_chip(
                                 p,
@@ -542,56 +591,27 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                                 cx.notify();
                             })),
                         )
-                        .child(
-                            glass_chip(
-                                p,
-                                "filter-custom",
-                                "Custom",
-                                app.tree_quick_filter == TreeQuickFilter::Custom,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tree_quick_filter =
-                                    if this.tree_quick_filter == TreeQuickFilter::Custom {
-                                        TreeQuickFilter::All
-                                    } else {
-                                        TreeQuickFilter::Custom
-                                    };
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            glass_chip(
-                                p,
-                                "filter-compose",
-                                "Compose",
-                                app.tree_quick_filter == TreeQuickFilter::Compose,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tree_quick_filter =
-                                    if this.tree_quick_filter == TreeQuickFilter::Compose {
-                                        TreeQuickFilter::All
-                                    } else {
-                                        TreeQuickFilter::Compose
-                                    };
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            glass_chip(
-                                p,
-                                "filter-zero",
-                                "0×0",
-                                app.tree_quick_filter == TreeQuickFilter::ZeroSize,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tree_quick_filter =
-                                    if this.tree_quick_filter == TreeQuickFilter::ZeroSize {
-                                        TreeQuickFilter::All
-                                    } else {
-                                        TreeQuickFilter::ZeroSize
-                                    };
-                                cx.notify();
-                            })),
+                        .child(div().w(px(1.0)).h(px(14.0)).mx_0p5().bg(p.divider))
+                        .children(
+                            [
+                                ("filter-custom", "Custom", TreeQuickFilter::Custom),
+                                ("filter-compose", "Compose", TreeQuickFilter::Compose),
+                                ("filter-zero", "0×0", TreeQuickFilter::ZeroSize),
+                            ]
+                            .into_iter()
+                            .map(|(id, lbl, target)| {
+                                glass_chip(p, id, lbl, app.tree_quick_filter == target).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.tree_quick_filter = if this.tree_quick_filter == target
+                                        {
+                                            TreeQuickFilter::All
+                                        } else {
+                                            target
+                                        };
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
                         ),
                 )
                 .child(
@@ -599,7 +619,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .children((!query.is_empty()).then(|| {
+                        .children(filtering.then(|| {
                             let text = format!("{match_count} 项");
                             div()
                                 .id("tree-match-count")
@@ -614,27 +634,25 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
                                 .text_color(p.accent_text)
                                 .child(text)
                         }))
-                        .child(div().w(px(196.0)).child(Input::new(&app.tree_search_input)))
-                        .children((!query.is_empty()).then(|| {
+                        .child(
                             div()
-                                .id("btn-clear-tree-search")
-                                .role(Role::Button)
-                                .accessibility_id("btn-clear-tree-search")
-                                .aria_label("清除搜索")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(p.subcard_bg)
-                                .border_1()
-                                .border_color(p.border_hairline)
-                                .hover(move |s| s.bg(p.row_hover_bg))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(p.text_secondary)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .w(px(196.0))
+                                .child(Input::new(&app.tree_search_input).small()),
+                        )
+                        .children(filtering.then(|| {
+                            glass_icon_btn(
+                                p,
+                                "btn-clear-tree-search",
+                                "×",
+                                "清除搜索",
+                                GlassBtnKind::Secondary,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.clear_tree_filter(window, cx);
-                                }))
-                                .child("×")
+                                },
+                            ))
                         })),
                 ),
         )
@@ -806,7 +824,7 @@ fn render_row(
         .aria_label(label)
         .aria_selected(selected)
         .h(px(TREE_ROW_HEIGHT))
-        .w_full()
+        .min_w_full()
         .pl(px(8.0 + indent))
         .pr_2p5()
         .rounded(px(8.0))
@@ -816,7 +834,7 @@ fn render_row(
         .justify_between()
         .gap_2()
         .text_xs()
-        .overflow_hidden()
+        .whitespace_nowrap()
         .on_hover(move |hovered: &bool, _window, cx| {
             // Update only the isolated canvas hover entity — zero full-window re-renders!
             hover_entity.update(cx, |s, cx| {
@@ -890,11 +908,9 @@ fn render_row(
     };
 
     let mut label_row = div()
-        .min_w_0()
         .flex()
         .items_center()
         .gap_1p5()
-        .overflow_hidden()
         .whitespace_nowrap()
         .child(toggle_el)
         .children(dirty.then(|| {

@@ -224,13 +224,13 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     await expect(screen.getByTestId('net-search-match-count')).toContainText('0 命中', {
       timeout: 10_000,
     });
-    await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
+    await expect(screen.getByRole('status', /^匹配/)).toBeHidden();
 
     // Act & Assert 2: URL substring matches and highlights target card
     await searchBox.fill(urlQuery);
     const matchCountBadge = screen.getByTestId('net-search-match-count');
     await expect(matchCountBadge).toContainText('1 / ', { timeout: 10_000 });
-    await expect(screen.getByRole('status', /^🔍 匹配 1\//)).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByRole('status', /^匹配 1\//)).toBeVisible({ timeout: 10_000 });
     await expect(screen.getByTestId('btn-net-jump-match')).toBeVisible();
     await expect(screen.getByTestId('btn-net-prev-match')).toBeVisible();
     await expect(screen.getByTestId('btn-net-next-match')).toBeVisible();
@@ -249,7 +249,7 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
       await expect(matchCountBadge).toContainText(`1 / ${matchTotal}`, { timeout: 10_000 });
     }
     await screen.getByTestId('btn-net-jump-match').tap();
-    await expect(screen.getByRole('status', /^🔍 匹配 1\//)).toBeVisible();
+    await expect(screen.getByRole('status', /^匹配 1\//)).toBeVisible();
 
     // Act & Assert 4: Toggle "仅看匹配" filters displayed rows to exactly matchTotal
     await screen.getByTestId('btn-net-only-matches').tap();
@@ -260,7 +260,7 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     // Act & Assert 5: Clear search and resume capture
     await screen.getByTestId('btn-net-clear-search').tap();
     await expect(matchCountBadge).toBeHidden({ timeout: 10_000 });
-    await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
+    await expect(screen.getByRole('status', /^匹配/)).toBeHidden();
     await screen.getByTestId('btn-net-pause').tap();
     await expect(screen.getByTestId('net-capture-status')).toContainText('采集中', {
       timeout: 10_000,

@@ -19,8 +19,9 @@ pub use command_runner::{
     open_interactive_shell_in_terminal, spawn_adb_binary_capture, spawn_adb_command,
 };
 pub use discovery::{
-    AdbHealthReport, DeviceInfo, ProcessInfo, adb_binary, check_adb_health, list_devices,
-    list_processes, run_adb, set_custom_adb_path, watch_device_changes,
+    AdbHealthReport, DeviceInfo, ProcessInfo, adb_binary, check_adb_health,
+    connect_wireless_device, list_devices, list_processes, restart_adb_server, run_adb,
+    set_custom_adb_path, validate_wireless_endpoint, watch_device_changes,
 };
 pub use logcat::{AdbLogEntry, LogLevel, LogcatWatcher, extract_stack_fqcn};
 pub use session::{

@@ -1,12 +1,12 @@
 use super::NetworkWindowView;
 use super::export_stream::{ExportRequest, default_export_dir, write_export_file};
 use super::store::NetworkWindowStore;
+use crate::views::glass_chrome::{ToastTone, glass_dropdown_btn, glass_segment_item};
 use crate::views::popover_surface;
-use crate::views::theme::GlassPalette;
+use crate::views::theme::{GlassBtnKind, GlassPalette, glass_segment_track};
 use gpui::{
-    Anchor, AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div, point,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
+    StatefulInteractiveElement, Styled, div, point, prelude::FluentBuilder as _, px,
 };
 use inspector_protocol::{NetworkRecord, NetworkState};
 use std::ffi::OsStr;
@@ -237,50 +237,21 @@ fn render_format_selector_row(
                 .child("格式"),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_0p5()
-                .p_0p5()
-                .rounded_full()
-                .bg(p.segment_track_bg)
-                .border_1()
-                .border_color(p.border_hairline)
-                .children(NetworkExportFormat::ALL.into_iter().map(|fmt| {
-                    let active = fmt == active_format;
-                    let id = fmt.button_id();
-                    div()
-                        .id(id)
-                        .role(Role::Button)
-                        .accessibility_id(id)
-                        .aria_label(format!("导出格式 {}", fmt.label()))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .bg(if active {
-                            p.segment_active_bg
-                        } else {
-                            gpui::rgba(0x00000000)
-                        })
-                        .text_color(if active {
-                            p.text_primary
-                        } else {
-                            p.text_secondary
-                        })
-                        .hover(move |s| s.text_color(p.text_primary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.export_format = fmt;
-                            cx.notify();
-                        }))
-                        .child(fmt.label())
-                })),
+            glass_segment_track(p).children(NetworkExportFormat::ALL.into_iter().map(|fmt| {
+                let active = fmt == active_format;
+                let id = fmt.button_id();
+                glass_segment_item(
+                    p,
+                    id,
+                    fmt.label(),
+                    format!("导出格式 {}", fmt.label()),
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.export_format = fmt;
+                    cx.notify();
+                }))
+            })),
         )
         .into_any_element()
 }
@@ -389,49 +360,27 @@ pub(super) fn render_export_control(
     };
     let enabled = state.enabled;
     let was_open = state.open;
-    let trigger = div()
-        .id("btn-net-export")
-        .role(Role::Button)
-        .accessibility_id("btn-net-export")
-        .aria_label("导出网络请求")
-        .px_3()
-        .py_1()
-        .rounded_full()
-        .border_1()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .when(enabled, |d| {
-            d.bg(p.accent_soft_bg)
-                .border_color(p.accent_soft_border)
-                .text_color(p.accent_text)
-                .shadow(p.pill_shadows())
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.accent_soft_border).border_color(p.border_accent))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        // Guard against capture-phase `on_mouse_down_out` having already dismissed
-                        // the popover earlier in the same mouse-down event.
-                        if this.store.show_export_menu == was_open {
-                            this.store.show_export_menu = !was_open;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_click(cx.listener(|this, ev, _, cx| {
-                    if !matches!(ev, ClickEvent::Mouse(_)) {
-                        this.store.show_export_menu = !this.store.show_export_menu;
-                        cx.notify();
-                    }
-                }))
-        })
-        .when(!enabled, |d| {
-            d.bg(p.pill_disabled_bg)
-                .border_color(p.border_hairline)
-                .text_color(p.text_tertiary)
-        })
-        .child(SharedString::from("导出 ▾"));
+    let trigger = glass_dropdown_btn(
+        p,
+        "btn-net-export",
+        "导出 ▾",
+        GlassBtnKind::TintBlue,
+        enabled,
+        cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            // Guard against capture-phase `on_mouse_down_out` having already dismissed
+            // the popover earlier in the same mouse-down event.
+            if this.store.show_export_menu == was_open {
+                this.store.show_export_menu = !was_open;
+                cx.notify();
+            }
+        }),
+        cx.listener(|this, _, _, cx| {
+            this.store.show_export_menu = !this.store.show_export_menu;
+            cx.notify();
+        }),
+    )
+    .aria_label("导出网络请求");
 
     let popover = (enabled && state.open).then(|| {
         let mut menu = div()
@@ -594,8 +543,7 @@ impl NetworkWindowView {
         };
         let records = select_records_for_export(mode, &live_records, &visible_records);
         if records.is_empty() {
-            self.store.set_toast("当前无可导出的网络请求记录", true);
-            cx.notify();
+            self.show_toast("当前无可导出的网络请求记录", ToastTone::Error, cx);
             return;
         }
 
@@ -631,19 +579,22 @@ impl NetworkWindowView {
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    match result {
+                    let gen_id = match result {
                         Ok(count) => {
                             let name = path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().to_string())
                                 .unwrap_or_else(|| path.display().to_string());
                             this.store.set_export_success_toast(
-                                format!("✓ 已导出 {count} 条请求至 {name}"),
+                                format!("已导出 {count} 条请求至 {name}"),
                                 path,
-                            );
+                            )
                         }
-                        Err(err) => this.store.set_toast(format!("导出失败: {err}"), true),
-                    }
+                        Err(err) => this
+                            .store
+                            .set_toast(format!("导出失败: {err}"), ToastTone::Error),
+                    };
+                    this.schedule_toast_dismiss(gen_id, cx);
                     cx.notify();
                 });
             })
@@ -665,19 +616,22 @@ impl NetworkWindowView {
                 .spawn(async move { write_export_file(&write_path, &req) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match result {
+                let gen_id = match result {
                     Ok(count) => {
                         let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| path.display().to_string());
                         this.store.set_export_success_toast(
-                            format!("✓ 已导出 {count} 条请求至 {name}"),
+                            format!("已导出 {count} 条请求至 {name}"),
                             path,
-                        );
+                        )
                     }
-                    Err(err) => this.store.set_toast(format!("导出失败: {err}"), true),
-                }
+                    Err(err) => this
+                        .store
+                        .set_toast(format!("导出失败: {err}"), ToastTone::Error),
+                };
+                this.schedule_toast_dismiss(gen_id, cx);
                 cx.notify();
             });
         })

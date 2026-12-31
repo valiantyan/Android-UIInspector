@@ -1,0 +1,21 @@
+[e2e-project] step=wp08-desktop-ux-features mode=desktop ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/wp08-ux-features.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp08-desktop-ux-features-p7ihd06d
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c795-5ed6-7ea6-841e-567564b890e4 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > displays canvas zoom percentage, exits color picker on Esc, selects first search match on Enter, copies readonly diagnostic value, and exports Compose & XML Diff 4.99s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Network Window 仅失败 filter on HTTP 500 traffic, PATCH chip, OkHttp count/rescan, non-collapsing cURL body, and ⌘F/Esc/⌘W shortcuts 2.30s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Launcher wireless/restart controls, ADB window ⌘F/Esc/multi-word search/Downloads default, and protects standalone window when closing main window 3.75s
+ ✓ |desktop| tests/wp08-ux-features.e2e.ts (3 tests) 11.04s
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  23:33:05
+   Duration  11.19s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=3 passed=3 failed=0 flaky=0 skipped=0 interrupted=0

@@ -23,11 +23,19 @@ pub(super) enum MethodFilter {
     Get,
     Post,
     Put,
+    Patch,
     Delete,
 }
 
 impl MethodFilter {
-    pub(super) const ALL: [Self; 5] = [Self::All, Self::Get, Self::Post, Self::Put, Self::Delete];
+    pub(super) const ALL: [Self; 6] = [
+        Self::All,
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Delete,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -35,6 +43,7 @@ impl MethodFilter {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Put => "PUT",
+            Self::Patch => "PATCH",
             Self::Delete => "DELETE",
         }
     }
@@ -45,6 +54,7 @@ impl MethodFilter {
             Self::Get => method.eq_ignore_ascii_case("GET"),
             Self::Post => method.eq_ignore_ascii_case("POST"),
             Self::Put => method.eq_ignore_ascii_case("PUT"),
+            Self::Patch => method.eq_ignore_ascii_case("PATCH"),
             Self::Delete => method.eq_ignore_ascii_case("DELETE"),
         }
     }

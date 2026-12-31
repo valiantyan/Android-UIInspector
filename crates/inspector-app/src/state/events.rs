@@ -193,15 +193,20 @@ impl InspectorApp {
                         this.refresh_snapshot(Some(reason), window, cx);
                     }
 
-                    // Auto-rescan on USB hotplug / authorization changes while idle on Launcher
+                    // Auto-rescan on USB hotplug / authorization changes on Launcher, and
+                    // proactively verify device online state on Workspace (critical for fallback).
                     let mut device_changed = false;
                     if let Some(drx) = &this.device_watch_rx {
                         while drx.try_recv().is_ok() {
                             device_changed = true;
                         }
                     }
-                    if device_changed && this.screen == AppScreen::Launcher && !this.is_busy() {
-                        this.refresh_devices(cx);
+                    if device_changed {
+                        if this.screen == AppScreen::Launcher && !this.is_busy() {
+                            this.refresh_devices(cx);
+                        } else if this.screen == AppScreen::Workspace && this.session.is_some() {
+                            this.verify_workspace_device_online(cx);
+                        }
                     }
 
                     // Drain bounded batch of real-time logcat entries, re-waking if full

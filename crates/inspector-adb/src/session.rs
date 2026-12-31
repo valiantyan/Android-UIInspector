@@ -837,17 +837,39 @@ impl InspectorSession {
         }
     }
 
-    pub fn fetch_network_history(&self) -> io::Result<(Vec<NetworkRecord>, bool)> {
+    pub fn fetch_network_history(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
         match &self.inner {
             SessionInner::Agent(client) => {
                 let (msg, _) = client.request(&AgentRequest::GetNetworkHistory)?;
                 match msg {
-                    AgentMessage::NetworkHistory { records, capturing } => Ok((records, capturing)),
+                    AgentMessage::NetworkHistory {
+                        records,
+                        capturing,
+                        hooked_okhttp_count,
+                    } => Ok((records, capturing, hooked_okhttp_count)),
                     AgentMessage::Error { message } => Err(io::Error::other(message)),
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok((Vec::new(), false)),
+            SessionInner::Fallback { .. } => Ok((Vec::new(), false, 0)),
+        }
+    }
+
+    pub fn rescan_network_clients(&self) -> io::Result<(Vec<NetworkRecord>, bool, u32)> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let (msg, _) = client.request(&AgentRequest::RescanNetworkClients)?;
+                match msg {
+                    AgentMessage::NetworkHistory {
+                        records,
+                        capturing,
+                        hooked_okhttp_count,
+                    } => Ok((records, capturing, hooked_okhttp_count)),
+                    AgentMessage::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+                }
+            }
+            SessionInner::Fallback { .. } => Ok((Vec::new(), false, 0)),
         }
     }
 

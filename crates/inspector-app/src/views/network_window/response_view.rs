@@ -5,7 +5,7 @@ use super::json_tree::{
     format_json_string_display,
 };
 use super::store::{CachedCurlPreview, CachedResponseBody, CurlPreviewRow};
-use crate::views::theme::GlassPalette;
+use crate::views::theme::{GlassPalette, GlassRadius, GlassType, MONO_FONT};
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
     ParentElement, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
@@ -24,11 +24,6 @@ pub(super) fn compute_curl_viewport_height(total_rows: usize) -> f32 {
         .clamp(CURL_ROW_HEIGHT + CURL_BOX_VPAD, CURL_SCROLL_MAX_H)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) const MONO_FONT: &str = "Menlo";
-#[cfg(not(target_os = "macos"))]
-pub(super) const MONO_FONT: &str = "monospace";
-
 fn handle_nested_scroll_event(
     handle: &UniformListScrollHandle,
     event: &ScrollEvent,
@@ -45,22 +40,12 @@ fn handle_nested_scroll_event(
     decision.consume
 }
 
-fn render_curl_virtual_row(
-    p: GlassPalette,
-    row: &CurlPreviewRow,
-    highlight_card: bool,
-) -> AnyElement {
+fn render_curl_virtual_row(p: GlassPalette, row: &CurlPreviewRow) -> AnyElement {
     let indent_px = if row.indent { px(14.0) } else { px(0.0) };
-    let line_bg = if highlight_card && row.is_first_line {
-        p.amber_soft_border
-    } else {
-        gpui::rgba(0x00000000)
-    };
     div()
         .h(px(CURL_ROW_HEIGHT))
         .min_w_full()
         .rounded(px(4.0))
-        .bg(line_bg)
         .pl(indent_px)
         .flex()
         .items_center()
@@ -87,22 +72,12 @@ fn render_curl_virtual_row(
         .into_any_element()
 }
 
-fn render_curl_compact_lines(
-    p: GlassPalette,
-    lines: &[CurlDisplayLine],
-    highlight_card: bool,
-) -> Vec<AnyElement> {
+fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<AnyElement> {
     lines
         .iter()
-        .enumerate()
-        .map(|(line_idx, line)| {
+        .map(|line| {
             let indent_px = if line.indent { px(14.0) } else { px(0.0) };
             let slash = line.trailing_slash;
-            let line_bg = if highlight_card && line_idx == 0 {
-                p.amber_soft_border
-            } else {
-                gpui::rgba(0x00000000)
-            };
             if line.value.contains('\n') {
                 let mut value_lines = line.value.lines();
                 let first_val = value_lines.next().unwrap_or("").to_string();
@@ -112,7 +87,6 @@ fn render_curl_compact_lines(
                     .w_full()
                     .min_w_0()
                     .rounded(px(4.0))
-                    .bg(line_bg)
                     .pl(indent_px)
                     .flex()
                     .flex_col()
@@ -149,7 +123,6 @@ fn render_curl_compact_lines(
                     .w_full()
                     .min_w_0()
                     .rounded(px(4.0))
-                    .bg(line_bg)
                     .pl(indent_px)
                     .flex()
                     .flex_wrap()
@@ -184,7 +157,6 @@ pub(super) fn render_curl_syntax_block(
     preview: &CachedCurlPreview,
     curl_handle: Option<UniformListScrollHandle>,
     req_id: u64,
-    highlight_card: bool,
 ) -> AnyElement {
     let region_id = SharedString::from(format!("net-curl-code-{req_id}"));
     match preview {
@@ -197,11 +169,11 @@ pub(super) fn render_curl_syntax_block(
             .w_full()
             .min_w_0()
             .font_family(MONO_FONT)
-            .text_xs()
+            .text_size(px(GlassType::BODY))
             .flex()
             .flex_col()
             .gap_0p5()
-            .children(render_curl_compact_lines(p, lines, highlight_card))
+            .children(render_curl_compact_lines(p, lines))
             .into_any_element(),
         CachedCurlPreview::Virtualized {
             rows,
@@ -240,7 +212,7 @@ pub(super) fn render_curl_syntax_block(
                             range
                                 .map(|idx| {
                                     if let Some(row) = rows_for_list.get(idx) {
-                                        render_curl_virtual_row(p, row, highlight_card)
+                                        render_curl_virtual_row(p, row)
                                     } else {
                                         div()
                                             .h(px(CURL_ROW_HEIGHT))
@@ -265,10 +237,68 @@ pub(super) fn render_curl_syntax_block(
                     .with_width_from_item(Some(*widest_idx))
                     .track_scroll(&handle)
                     .font_family(MONO_FONT)
-                    .text_xs(),
+                    .text_size(px(GlassType::BODY)),
                 )
                 .scrollbar(&handle, ScrollbarAxis::Both)
                 .into_any_element()
+        }
+    }
+}
+
+/// Formats a JSON object key literal and colon separator with zero leading space before `:`.
+pub(super) fn format_json_key_parts(key: &str) -> (String, &'static str) {
+    let key_lit = serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
+    (key_lit, ": ")
+}
+
+/// Formats accessible label for a collapsible/open JSON container row (`JSON 节点 "data": { ... }`).
+pub(super) fn format_json_container_aria(
+    key: Option<&str>,
+    open_delim: &str,
+    summary_and_close: Option<(&str, &str)>,
+) -> String {
+    let prefix = match key {
+        Some(k) => {
+            let (lit, sep) = format_json_key_parts(k);
+            format!("{lit}{sep}")
+        }
+        None => String::new(),
+    };
+    match summary_and_close {
+        Some((summary, close_delim)) => {
+            format!("JSON 节点 {prefix}{open_delim} {summary} {close_delim}")
+        }
+        None => format!("JSON 节点 {prefix}{open_delim}"),
+    }
+}
+
+fn render_json_key_prefix(p: GlassPalette, key: &str) -> gpui::Div {
+    let (key_lit, sep) = format_json_key_parts(key);
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(p.purple_text)
+                .child(key_lit),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(p.text_secondary)
+                .child(sep),
+        )
+}
+
+pub(super) fn json_primitive_copy_value(prim: &JsonPrimitive) -> String {
+    match prim {
+        JsonPrimitive::Null => "null".to_string(),
+        JsonPrimitive::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonPrimitive::Number(n) => n.clone(),
+        JsonPrimitive::StringLiteral(s) => {
+            serde_json::from_str::<String>(s).unwrap_or_else(|_| s.clone())
         }
     }
 }
@@ -287,19 +317,7 @@ fn render_json_tree_row(
             .text_color(p.text_secondary)
             .child(",")
     });
-    let key_pair = row.key.as_ref().map(|k| {
-        let key_lit = serde_json::to_string(k).unwrap_or_else(|_| format!("\"{k}\""));
-        (
-            div()
-                .flex_shrink_0()
-                .text_color(p.purple_text)
-                .child(key_lit),
-            div()
-                .flex_shrink_0()
-                .text_color(p.text_secondary)
-                .child(": "),
-        )
-    });
+    let key_prefix = row.key.as_deref().map(|k| render_json_key_prefix(p, k));
 
     match &row.kind {
         JsonRowKind::CollapsedContainer {
@@ -308,10 +326,11 @@ fn render_json_tree_row(
             summary,
         } => {
             let toggle_path = row.path.clone();
-            let aria_name = match &row.key {
-                Some(k) => format!("JSON 节点 {k} {open_delim} {summary} {close_delim}"),
-                None => format!("JSON 节点 {open_delim} {summary} {close_delim}"),
-            };
+            let aria_name = format_json_container_aria(
+                row.key.as_deref(),
+                open_delim,
+                Some((summary.as_str(), close_delim)),
+            );
             let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
@@ -333,18 +352,16 @@ fn render_json_tree_row(
                 })
                 .flex()
                 .items_center()
-                .gap_1()
                 .whitespace_nowrap()
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(12.0))
+                        .w(px(14.0))
+                        .mr_0p5()
                         .text_color(p.text_tertiary)
                         .child("▸"),
                 )
-                .when_some(key_pair, |d, (k_el, colon_el)| {
-                    d.child(k_el).child(colon_el)
-                })
+                .children(key_prefix)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -354,6 +371,7 @@ fn render_json_tree_row(
                 .child(
                     div()
                         .flex_shrink_0()
+                        .mx_1()
                         .px_1p5()
                         .rounded(px(4.0))
                         .bg(p.subcard_bg)
@@ -373,10 +391,7 @@ fn render_json_tree_row(
         }
         JsonRowKind::OpenContainer { open_delim } => {
             let toggle_path = row.path.clone();
-            let aria_name = match &row.key {
-                Some(k) => format!("JSON 节点 {k} {open_delim}"),
-                None => format!("JSON 节点 {open_delim}"),
-            };
+            let aria_name = format_json_container_aria(row.key.as_deref(), open_delim, None);
             let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
@@ -398,18 +413,16 @@ fn render_json_tree_row(
                 })
                 .flex()
                 .items_center()
-                .gap_1()
                 .whitespace_nowrap()
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(12.0))
+                        .w(px(14.0))
+                        .mr_0p5()
                         .text_color(p.text_tertiary)
                         .child("▾"),
                 )
-                .when_some(key_pair, |d, (k_el, colon_el)| {
-                    d.child(k_el).child(colon_el)
-                })
+                .children(key_prefix)
                 .child(
                     div()
                         .flex_shrink_0()
@@ -440,9 +453,7 @@ fn render_json_tree_row(
             .flex()
             .items_center()
             .whitespace_nowrap()
-            .when_some(key_pair, |d, (k_el, colon_el)| {
-                d.child(k_el).child(colon_el)
-            })
+            .children(key_prefix)
             .child(
                 div()
                     .flex_shrink_0()
@@ -452,6 +463,8 @@ fn render_json_tree_row(
             .children(comma_el)
             .into_any_element(),
         JsonRowKind::Primitive(prim) => {
+            let copy_val = json_primitive_copy_value(prim);
+            let leaf_id = SharedString::from(format!("net-json-leaf-{req_id}-{row_idx}"));
             let val_el = match prim {
                 JsonPrimitive::Null => div()
                     .flex_shrink_0()
@@ -475,15 +488,26 @@ fn render_json_tree_row(
                     .into_any_element(),
             };
             div()
+                .id(leaf_id.clone())
+                .role(Role::Button)
+                .accessibility_id(leaf_id)
+                .aria_label(format!("复制字段值 {copy_val}"))
                 .h(px(JSON_ROW_HEIGHT))
                 .min_w_full()
                 .pl(indent_px + px(16.0))
+                .pr_1()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.row_hover_bg))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let v = copy_val.clone();
+                    view.update(cx, |this, cx| this.copy_text(v, " JSON 值", cx));
+                })
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
-                .when_some(key_pair, |d, (k_el, colon_el)| {
-                    d.child(k_el).child(colon_el)
-                })
+                .children(key_prefix)
                 .child(val_el)
                 .children(comma_el)
                 .into_any_element()
@@ -585,10 +609,13 @@ pub(super) fn render_response_drawer(
     let view_expand_all = view_entity.clone();
     let view_collapse_all = view_entity.clone();
     let view_copy_resp = view_entity.clone();
+    let view_copy_err = view_entity.clone();
+    let view_copy_headers = view_entity.clone();
     let rec_for_expand_all = rec.clone();
     let rec_for_copy_resp = rec.clone();
 
     let body_el = if let Some(err_msg) = &rec.error {
+        let err_for_copy = err_msg.clone();
         div()
             .w_full()
             .p_2p5()
@@ -596,8 +623,42 @@ pub(super) fn render_response_drawer(
             .bg(p.red_soft_bg)
             .border_1()
             .border_color(p.red_soft_border)
-            .text_color(p.red_text)
-            .child(format!("请求失败: {err_msg}"))
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .text_color(p.red_text)
+                    .child(format!("请求失败: {err_msg}")),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .role(Role::Button)
+                    .accessibility_id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .aria_label("复制错误")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(p.pill_bg())
+                    .border_1()
+                    .border_color(p.red_soft_border)
+                    .hover(move |s| s.border_color(p.border_accent))
+                    .text_xs()
+                    .text_color(p.red_text)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_copy_err.update(cx, |this, cx| {
+                            this.copy_text(err_for_copy.clone(), "错误信息", cx);
+                        });
+                    })
+                    .child("复制错误"),
+            )
             .into_any_element()
     } else if !has_resp {
         div()
@@ -702,17 +763,17 @@ pub(super) fn render_response_drawer(
         .accessibility_id(SharedString::from(format!("net-resp-panel-{req_id}")))
         .aria_label("响应结果")
         .flex_shrink_0()
-        .w_full()
-        .px_3()
-        .pb_3()
-        .pt_2p5()
-        .bg(p.drawer_bg)
-        .border_t_1()
-        .border_color(p.divider)
+        .mx_3()
+        .mb_3()
+        .p_2p5()
+        .rounded(px(GlassRadius::MD))
+        .bg(p.subcard_bg)
+        .border_1()
+        .border_color(p.border_hairline)
         .flex()
         .flex_col()
         .gap_2()
-        .text_xs()
+        .text_size(px(GlassType::BODY))
         .child(
             div()
                 .flex()
@@ -832,6 +893,7 @@ pub(super) fn render_response_drawer(
                 })),
         )
         .children((headers_open && !headers_text.is_empty()).then(|| {
+            let headers_for_copy = headers_text.clone();
             div()
                 .flex_shrink_0()
                 .w_full()
@@ -840,10 +902,87 @@ pub(super) fn render_response_drawer(
                 .bg(p.subcard_bg)
                 .border_1()
                 .border_color(p.border_hairline)
-                .font_family(MONO_FONT)
-                .text_color(p.text_secondary)
-                .child(headers_text)
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .font_family(MONO_FONT)
+                        .text_color(p.text_secondary)
+                        .child(headers_text),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("btn-copy-net-headers-{req_id}")))
+                        .role(Role::Button)
+                        .accessibility_id(SharedString::from(format!(
+                            "btn-copy-net-headers-{req_id}"
+                        )))
+                        .aria_label("复制 Headers")
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(p.pill_bg())
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .hover(move |s| s.border_color(p.border_accent))
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_copy_headers.update(cx, |this, cx| {
+                                this.copy_text(headers_for_copy.clone(), "响应 Headers", cx);
+                            });
+                        })
+                        .child("复制 Headers"),
+                )
         }))
         .child(body_el)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_tree_key_and_container_formatting_has_no_leading_space_before_colon() {
+        let (lit, sep) = format_json_key_parts("data");
+        assert_eq!(format!("{lit}{sep}"), "\"data\": ");
+        assert!(!sep.starts_with(' '));
+
+        let open_aria = format_json_container_aria(Some("data"), "{", None);
+        assert_eq!(open_aria, "JSON 节点 \"data\": {");
+        assert!(!open_aria.contains("\" :"));
+
+        let collapsed_aria = format_json_container_aria(Some("items"), "[", Some(("3 items", "]")));
+        assert_eq!(collapsed_aria, "JSON 节点 \"items\": [ 3 items ]");
+        assert!(!collapsed_aria.contains("\" :"));
+        assert_eq!(
+            format_json_container_aria(None, "{", Some(("4 keys", "}"))),
+            "JSON 节点 { 4 keys }"
+        );
+    }
+
+    #[test]
+    fn json_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::StringLiteral(r#""hello \"world\"""#.into())),
+            "hello \"world\""
+        );
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::Number("42.5".into())),
+            "42.5"
+        );
+        assert_eq!(
+            json_primitive_copy_value(&JsonPrimitive::Bool(true)),
+            "true"
+        );
+        assert_eq!(json_primitive_copy_value(&JsonPrimitive::Null), "null");
+    }
 }

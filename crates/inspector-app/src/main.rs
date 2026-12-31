@@ -48,10 +48,25 @@ fn open_main_window(cx: &mut App) {
 
     let opening = cx.open_window(options, |window, cx| {
         #[cfg(target_os = "macos")]
-        window.on_window_should_close(cx, |_, cx| {
-            // Keep app and active probe session alive in background when clicking the red close button.
-            cx.hide();
-            false
+        window.on_window_should_close(cx, |window, cx| {
+            let cur_id = window.window_handle().window_id();
+            let other = cx.windows().into_iter().find(|h| h.window_id() != cur_id);
+            if let Some(other_win) = other {
+                // Keep event pump & active probe session alive while keeping standalone windows
+                // (Network / ADB) visible instead of hiding the entire app.
+                window.minimize_window();
+                cx.defer(move |cx| {
+                    let _ = other_win.update(cx, |_, w, cx| {
+                        w.activate_window();
+                        cx.activate(true);
+                    });
+                });
+                false
+            } else {
+                // Single window open: close and quit cleanly.
+                cx.quit();
+                true
+            }
         });
         window.activate_window();
         let view = cx.new(|cx| InspectorApp::new(window, cx));

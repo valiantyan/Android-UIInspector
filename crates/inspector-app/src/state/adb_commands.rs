@@ -82,6 +82,30 @@ impl AdbOutputBuffer {
         (self.rows_cache.clone(), self.widest_idx)
     }
 
+    /// Returns cached full rows when `query` is blank, or case-insensitive multi-word AND filtered rows.
+    pub fn filtered_rows(&mut self, query: &str) -> (Arc<Vec<OutputLine>>, Option<usize>) {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return self.ensure_cache();
+        }
+        let filtered: Vec<OutputLine> = self
+            .lines
+            .iter()
+            .filter(|line| {
+                let low = line.text.to_ascii_lowercase();
+                tokens.iter().all(|tok| low.contains(tok))
+            })
+            .cloned()
+            .collect();
+        let widest = widest_output_line_index(&filtered);
+        (Arc::new(filtered), widest)
+    }
+
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.lines.len()
     }
@@ -368,6 +392,20 @@ impl InspectorApp {
     }
 }
 
+pub fn default_downloads_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        let dl = h.join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+        return h;
+    }
+    std::env::temp_dir()
+}
+
 pub fn widest_output_line_index(lines: &[OutputLine]) -> Option<usize> {
     lines
         .iter()
@@ -569,5 +607,34 @@ mod tests {
         assert_eq!(buf.len(), 1);
         assert!(!buf.is_truncated());
         assert_eq!(buf.join_text().len(), huge.len());
+    }
+
+    #[test]
+    fn adb_output_buffer_filtered_rows_supports_case_insensitive_multi_token_and_filter() {
+        let mut buf = AdbOutputBuffer::default();
+        buf.push_line(OutputLine {
+            stream: OutputStreamKind::Stdout,
+            text: "package:com.example.inspectordemo".into(),
+        });
+        buf.push_line(OutputLine {
+            stream: OutputStreamKind::Stdout,
+            text: "package:com.android.settings".into(),
+        });
+        buf.push_line(OutputLine {
+            stream: OutputStreamKind::Stderr,
+            text: "Error: Permission denied for INSPECTORDEMO".into(),
+        });
+
+        let (all, _) = buf.filtered_rows("   ");
+        assert_eq!(all.len(), 3);
+
+        let (matched, widest) = buf.filtered_rows("inspector error");
+        assert_eq!(matched.len(), 1);
+        assert!(matched[0].text.contains("Permission denied"));
+        assert_eq!(widest, Some(0));
+
+        let (none, widest_none) = buf.filtered_rows("nonexistent_token");
+        assert!(none.is_empty());
+        assert_eq!(widest_none, None);
     }
 }

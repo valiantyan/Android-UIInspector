@@ -1,0 +1,48 @@
+[e2e-project] step=existing-desktop-e2e-regression mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/desktop-inspector.e2e.ts tests/network-curl-window.e2e.ts tests/adb-command-center.e2e.ts tests/coverage-gaps.e2e.ts tests/wp02-desktop-fixes.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-existing-desktop-e2e-regression-nopy3y8t
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c771-f854-7872-8e14-a3b26a13a34d · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > opens from Launcher with curated frequent chapter and executes host devices command 856ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > guards destructive kill-server action and preserves long adb help output 872ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > executes device-scoped get-state with serial injection and toggles favorites 1.06s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > aborts a running streaming ADB command cleanly via Stop button 777ms
+ ✓ |desktop| tests/adb-command-center.e2e.ts (4 tests) 3.57s
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > opens SetupGuide health check page, verifies ADB health, copies brew command, rechecks, and returns to Launcher 834ms
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > degrades gracefully to Read-Only Fallback when attaching to non-debuggable Release sample app 3.96s
+ ✓ |desktop| tests/coverage-gaps.e2e.ts (2 tests) 4.79s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 745ms
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.07s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.19s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.28s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.29s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 1.88s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 1.24s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 1.68s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 1.33s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 1.82s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.03s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=128ms, 5x refresh=[71,72,75,83,122]ms (median=75ms), filter=84ms, target_pss=34431KB->43119KB, host_rss=116016KB->171328KB (delta=55312KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 1.84s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 16.40s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 1.50s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 1.31s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 1.58s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 4.39s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 1.84s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 1.75s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 1.77s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 5.37s
+
+ Test Files  5 passed (5)
+      Tests  24 passed (24)
+   Start at  22:54:24
+   Duration  34.68s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=24 passed=24 failed=0 flaky=0 skipped=0 interrupted=0
