@@ -1,7 +1,7 @@
-use crate::state::InspectorApp;
 use crate::state::properties::{
     format_diff_as_compose, format_diff_as_xml, format_editor_value, is_pixel_dimension_key,
 };
+use crate::state::{InspectorApp, PanelMask};
 use crate::views::action_btn;
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType};
@@ -15,12 +15,13 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
     let p = app.palette();
     let density = app
         .snapshot
+        .snapshot
         .as_ref()
         .map(|s| s.density)
         .filter(|&d| d > 0.0)
         .unwrap_or(3.0);
 
-    let mut recs: Vec<_> = app.edit_diffs.values().collect();
+    let mut recs: Vec<_> = app.edits.edit_diffs.values().collect();
     recs.sort_by(|a, b| a.node_id.cmp(&b.node_id).then(a.key.cmp(&b.key)));
     let total = recs.len();
 
@@ -32,10 +33,14 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
             let key_owned = rec.key.clone();
             let fmt_diff_val = |v: &inspector_protocol::PropertyValue| {
                 if is_pixel_dimension_key(&rec.key) {
-                    let unit = if app.use_dp_unit { "dp" } else { "px" };
+                    let unit = if app.selection.use_dp_unit {
+                        "dp"
+                    } else {
+                        "px"
+                    };
                     format!(
                         "{}{unit}",
-                        format_editor_value(&rec.key, v, density, app.use_dp_unit)
+                        format_editor_value(&rec.key, v, density, app.selection.use_dp_unit)
                     )
                 } else {
                     v.display_text()
@@ -134,7 +139,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                             GlassBtnKind::Secondary,
                             total > 0,
                             cx.listener(move |this, _, _, cx| {
-                                let xml = format_diff_as_xml(&this.edit_diffs, density);
+                                let xml = format_diff_as_xml(&this.edits.edit_diffs, density);
                                 if !xml.is_empty() {
                                     this.copy_to_clipboard(&xml, "XML 改动片段", cx);
                                 }
@@ -147,7 +152,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                             GlassBtnKind::Secondary,
                             total > 0,
                             cx.listener(move |this, _, _, cx| {
-                                let kt = format_diff_as_compose(&this.edit_diffs, density);
+                                let kt = format_diff_as_compose(&this.edits.edit_diffs, density);
                                 if !kt.is_empty() {
                                     this.copy_to_clipboard(&kt, "Compose Modifier", cx);
                                 }
@@ -160,8 +165,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                             GlassBtnKind::Secondary,
                             true,
                             cx.listener(|this, _, _, cx| {
-                                this.show_diff_drawer = false;
-                                cx.notify();
+                                this.edits.show_diff_drawer = false;
+                                this.notify_panels(PanelMask::SHELL | PanelMask::PROPERTY, cx);
                             }),
                         )),
                 ),

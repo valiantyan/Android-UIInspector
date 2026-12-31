@@ -2,8 +2,14 @@ mod catalog_pane;
 mod header_bar;
 mod runner_pane;
 
+use crate::platform;
+use crate::state::adb_commands::{
+    build_form_execution, build_raw_execution, extract_saved_binary_path,
+    launch_interactive_adb_terminal, spawn_adb_execution,
+};
 use crate::state::{
-    AdbHistoryEntry, AdbOutputBuffer, AdbRunState, InspectorApp, default_downloads_dir,
+    AdbHistoryEntry, AdbOutputBuffer, AdbRunState, AdbSignal, InspectorApp, PendingAdbExecution,
+    default_downloads_dir,
 };
 use crate::views::action_btn;
 use crate::views::glass_chrome::{TOAST_AUTO_DISMISS, ToastState, ToastTone, window_status_bar};
@@ -17,11 +23,8 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
-    AdbCategory, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DangerLevel, DeviceInfo,
-    OutputLine, OutputStreamKind, ParamKind, TargetScope, build_command_args, default_params_for,
-    find_command, format_command_preview, is_raw_command_destructive,
-    open_interactive_shell_in_terminal, parse_raw_adb_input, raw_command_refreshes_devices,
-    spawn_adb_binary_capture, spawn_adb_command, strip_leading_serial,
+    AdbCategory, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DeviceInfo, OutputLine,
+    OutputStreamKind, ParamKind, default_params_for, find_command,
 };
 use inspector_source::AdbFavoriteCommand;
 use std::collections::HashMap;
@@ -51,45 +54,6 @@ pub(super) enum CatalogTab {
     Category(AdbCategory),
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct PendingExecution {
-    pub title: String,
-    pub args: Vec<String>,
-    pub raw_args: String,
-    pub display_cmd: String,
-    pub target_serial: Option<String>,
-    pub binary_save_dir: Option<PathBuf>,
-    pub refreshes_devices: bool,
-    pub danger_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ObservedAppState {
-    devices_sig: Vec<(String, String)>,
-    selected_device_idx: Option<usize>,
-    active_package: Option<String>,
-    glass_theme: GlassThemeMode,
-    adb_favorites_version: u64,
-    adb_history_version: u64,
-}
-
-impl ObservedAppState {
-    fn from_app(app: &InspectorApp) -> Self {
-        Self {
-            devices_sig: app
-                .devices
-                .iter()
-                .map(|d| (d.serial.clone(), d.state.clone()))
-                .collect(),
-            selected_device_idx: app.selected_device_idx,
-            active_package: app.active_package_name(),
-            glass_theme: app.glass_theme,
-            adb_favorites_version: app.adb_favorites_version,
-            adb_history_version: app.adb_history_version,
-        }
-    }
-}
-
 pub(super) struct AppContextSnapshot {
     pub p: GlassPalette,
     pub glass_theme: GlassThemeMode,
@@ -101,44 +65,10 @@ pub(super) struct AppContextSnapshot {
     pub history: Vec<Arc<AdbHistoryEntry>>,
 }
 
-fn extract_saved_binary_path(line: &str) -> Option<PathBuf> {
-    if line.starts_with("✓ 已保存二进制输出") {
-        let (_, path_part) = line.rsplit_once("）：")?;
-        let trimmed = path_part.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    None
-}
-
-fn check_device_target_online(
-    scope: TargetScope,
-    devices: &[DeviceInfo],
-    serial: Option<&str>,
-) -> Result<(), String> {
-    if scope != TargetScope::Device {
-        return Ok(());
-    }
-    if let Some(target) = serial.filter(|s| !s.trim().is_empty()) {
-        if devices.iter().any(|d| d.serial == target && d.is_online()) {
-            Ok(())
-        } else {
-            Err(format!(
-                "目标设备 {target} 当前不在线或未授权，无法执行设备级命令"
-            ))
-        }
-    } else if devices.iter().any(DeviceInfo::is_online) {
-        Ok(())
-    } else {
-        Err("未检测到在线 ADB 设备，无法执行设备级命令，请先连接并授权设备".to_string())
-    }
-}
-
 pub struct AdbWindowView {
     pub(super) app: Entity<InspectorApp>,
-    _app_obs: Subscription,
-    observed_app: ObservedAppState,
+    _adb_sig_obs: Subscription,
+    observed_signal: AdbSignal,
     focus_handle: FocusHandle,
 
     pub(super) target_override: TargetOverride,
@@ -161,7 +91,7 @@ pub struct AdbWindowView {
     pub(super) param_values: HashMap<String, String>,
     pub(super) param_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
 
-    pub(super) pending_danger: Option<PendingExecution>,
+    pub(super) pending_danger: Option<PendingAdbExecution>,
     pub(super) run_state: AdbRunState,
     pub(super) last_saved_file: Option<PathBuf>,
 
@@ -182,15 +112,21 @@ impl Focusable for AdbWindowView {
 
 impl AdbWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_observed = ObservedAppState::from_app(app.read(cx));
-        let active_pkg = initial_observed.active_package.clone();
+        let (adb_sig, initial_signal, active_pkg) = {
+            let app_ref = app.read(cx);
+            let sig = app_ref.adb_signal.clone();
+            let init = *sig.read(cx);
+            (sig, init, app_ref.active_package_name())
+        };
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let app_obs = cx.observe(&app, |this, app, cx| {
-            let next = ObservedAppState::from_app(app.read(cx));
-            if next != this.observed_app {
-                this.observed_app = next;
+        // Observe ONLY the dedicated `AdbSignal` entity so unrelated tree/canvas/property/logcat
+        // activity on the main window never wakes the standalone ADB window.
+        let adb_sig_obs = cx.observe(&adb_sig, |this, sig, cx| {
+            let next = *sig.read(cx);
+            if next != this.observed_signal {
+                this.observed_signal = next;
                 cx.notify();
             }
         });
@@ -243,8 +179,8 @@ impl AdbWindowView {
         let initial_cmd_id = "devices";
         let mut view = Self {
             app,
-            _app_obs: app_obs,
-            observed_app: initial_observed,
+            _adb_sig_obs: adb_sig_obs,
+            observed_signal: initial_signal,
             focus_handle,
             target_override: TargetOverride::FollowMain,
             show_device_menu: false,
@@ -289,11 +225,22 @@ impl AdbWindowView {
             return;
         }
         if primary && key.eq_ignore_ascii_case("w") {
-            self.app.update(cx, |app, cx| {
-                app.adb_window = None;
-                cx.notify();
-            });
-            window.remove_window();
+            self.show_device_menu = false;
+            if platform::hide_window(window) {
+                self.app.update(cx, |app, cx| {
+                    app.mark_adb_window_hidden(cx);
+                });
+            } else {
+                self.app.update(cx, |app, cx| {
+                    app.adb_window = None;
+                    app.adb_window_visible = false;
+                    app.notify_panels(
+                        crate::state::PanelMask::TOOLBAR | crate::state::PanelMask::SHELL,
+                        cx,
+                    );
+                });
+                window.remove_window();
+            }
             cx.stop_propagation();
             return;
         }
@@ -346,12 +293,12 @@ impl AdbWindowView {
         let app_ref = self.app.read(cx);
         AppContextSnapshot {
             p: app_ref.palette(),
-            glass_theme: app_ref.glass_theme,
-            devices: app_ref.devices.clone(),
+            glass_theme: app_ref.config.glass_theme,
+            devices: app_ref.session.devices.clone(),
             main_serial: app_ref.active_device_serial(),
             active_package: app_ref.active_package_name(),
-            favorites: app_ref.source_config.adb_favorites.clone(),
-            favorite_cmd_ids: app_ref.source_config.adb_favorite_cmd_ids.clone(),
+            favorites: app_ref.config.source_config.adb_favorites.clone(),
+            favorite_cmd_ids: app_ref.config.source_config.adb_favorite_cmd_ids.clone(),
             history: app_ref.adb_history.iter().cloned().collect(),
         }
     }
@@ -531,47 +478,13 @@ impl AdbWindowView {
         let snap = self.app_snapshot(cx);
         let serial = self.effective_serial(&snap);
         let spec = self.current_spec();
-        if let Err(msg) = check_device_target_online(spec.scope, &snap.devices, serial.as_deref()) {
-            self.show_toast(msg, ToastTone::Warn, cx);
-            return;
-        }
-
-        let args = match build_command_args(spec, &self.param_values, serial.as_deref()) {
-            Ok(a) => a,
+        let exec = match build_form_execution(spec, &self.param_values, &snap.devices, serial) {
+            Ok(e) => e,
             Err(msg) => {
                 self.show_toast(msg, ToastTone::Warn, cx);
                 return;
             }
         };
-
-        let binary_save_dir = match spec.output_mode {
-            CommandOutputMode::BinaryToFileParam { param_key } => self
-                .param_values
-                .get(param_key)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
-            CommandOutputMode::TextStream => None,
-        };
-
-        let display_cmd = format_command_preview(&args);
-        let raw_args = strip_leading_serial(&args);
-        let exec = PendingExecution {
-            title: spec.title.to_string(),
-            args,
-            raw_args,
-            display_cmd,
-            target_serial: if spec.scope == TargetScope::Host {
-                None
-            } else {
-                serial
-            },
-            binary_save_dir,
-            refreshes_devices: spec.refreshes_devices,
-            danger_reason: (spec.danger == DangerLevel::Destructive)
-                .then(|| spec.summary.to_string()),
-        };
-
         if exec.danger_reason.is_some() {
             self.pending_danger = Some(exec);
             cx.notify();
@@ -630,33 +543,13 @@ impl AdbWindowView {
             None
         };
         let raw = raw_override.unwrap_or_else(|| self.raw_text.clone());
-        let args = match parse_raw_adb_input(&raw, serial.as_deref()) {
-            Ok(a) => a,
+        let exec = match build_raw_execution(&raw, serial, title_override, binary_save_dir) {
+            Ok(e) => e,
             Err(msg) => {
                 self.show_toast(msg, ToastTone::Warn, cx);
                 return;
             }
         };
-
-        let display_cmd = format_command_preview(&args);
-        let raw_args = strip_leading_serial(&args);
-        let destructive = is_raw_command_destructive(&args);
-        let refreshes_devices = raw_command_refreshes_devices(&args);
-
-        let exec = PendingExecution {
-            title: title_override.unwrap_or_else(|| "原始 ADB 命令".to_string()),
-            args,
-            raw_args,
-            display_cmd,
-            target_serial: serial,
-            binary_save_dir,
-            refreshes_devices,
-            danger_reason: destructive.then(|| {
-                "检测到破坏性/中断连接命令（如 reboot、uninstall、pm clear、kill-server、remount、rm -rf 等），请确认后执行。"
-                    .to_string()
-            }),
-        };
-
         if exec.danger_reason.is_some() {
             self.pending_danger = Some(exec);
             cx.notify();
@@ -680,7 +573,7 @@ impl AdbWindowView {
 
     pub(super) fn execute_now(
         &mut self,
-        exec: PendingExecution,
+        exec: PendingAdbExecution,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -695,19 +588,8 @@ impl AdbWindowView {
             text: format!("$ {}", exec.display_cmd),
         });
 
-        let (tx, rx) = async_channel::bounded::<AdbRunEvent>(128);
-        let on_event = move |ev: AdbRunEvent| {
-            let _ = tx.send_blocking(ev);
-        };
-
-        let spawn_res = if let Some(save_dir) = exec.binary_save_dir.clone() {
-            spawn_adb_binary_capture(exec.args.clone(), save_dir, "adb_screen", "png", on_event)
-        } else {
-            spawn_adb_command(exec.args.clone(), on_event)
-        };
-
-        let handle = match spawn_res {
-            Ok(h) => h,
+        let (handle, rx) = match spawn_adb_execution(&exec) {
+            Ok(pair) => pair,
             Err(e) => {
                 self.append_output_line(OutputLine {
                     stream: OutputStreamKind::Stderr,
@@ -749,7 +631,6 @@ impl AdbWindowView {
                         if !this.run_state.finish_if_current(run_gen) {
                             return;
                         }
-
                         if let Some(err) = error {
                             this.append_output_line(OutputLine {
                                 stream: OutputStreamKind::Stderr,
@@ -859,7 +740,7 @@ impl AdbWindowView {
         self.show_toast("正在打开系统终端…", ToastTone::Info, cx);
         let task = cx
             .background_executor()
-            .spawn(async move { open_interactive_shell_in_terminal(serial.as_deref()) });
+            .spawn(async move { launch_interactive_adb_terminal(serial.as_deref()) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
@@ -975,55 +856,5 @@ impl Render for AdbWindowView {
                     .text_color(p.text_tertiary)
                     .child(status_summary),
             ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn check_device_target_online_blocks_device_scope_when_offline_or_empty() {
-        let offline = DeviceInfo {
-            serial: "dev-1".into(),
-            state: "offline".into(),
-            model: "Pixel".into(),
-            abi: "arm64-v8a".into(),
-            sdk_int: 34,
-        };
-        let online = DeviceInfo {
-            serial: "dev-2".into(),
-            state: "device".into(),
-            ..offline.clone()
-        };
-        assert!(check_device_target_online(TargetScope::Host, &[], None).is_ok());
-        assert!(check_device_target_online(TargetScope::Device, &[], None).is_err());
-        assert!(
-            check_device_target_online(TargetScope::Device, std::slice::from_ref(&offline), None)
-                .is_err()
-        );
-        assert!(
-            check_device_target_online(
-                TargetScope::Device,
-                &[offline.clone(), online.clone()],
-                Some("dev-1")
-            )
-            .is_err()
-        );
-        assert!(
-            check_device_target_online(TargetScope::Device, &[offline, online], Some("dev-2"))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn extract_saved_binary_path_parses_runner_confirmation_line() {
-        assert_eq!(
-            extract_saved_binary_path(
-                "✓ 已保存二进制输出（12345 字节）：/Users/test/Downloads/adb_screen.png"
-            ),
-            Some(PathBuf::from("/Users/test/Downloads/adb_screen.png"))
-        );
-        assert_eq!(extract_saved_binary_path("plain stdout line"), None);
     }
 }

@@ -20,10 +20,10 @@ pub fn render(
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
     let p = app.palette();
-    let report = app.adb_health.as_ref();
-    let is_checking = app.adb_health_checking;
+    let report = app.session.adb_health.as_ref();
+    let is_checking = app.session.adb_health_checking;
     let is_ready = !is_checking && report.is_some_and(AdbHealthReport::is_ready);
-    let can_return = !app.adb_gate_blocked && is_ready;
+    let can_return = !app.session.adb_gate_blocked && is_ready;
 
     let (badge_text, badge_bg, badge_border, badge_fg) = if is_checking {
         (
@@ -92,6 +92,7 @@ pub fn render(
     };
 
     let custom_adb_display = app
+        .config
         .source_config
         .custom_adb_path
         .as_ref()
@@ -102,7 +103,7 @@ pub fn render(
         .items_center()
         .gap_2()
         .child(theme_toggle_pill(
-            app.glass_theme,
+            app.config.glass_theme,
             cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
         ))
         .children(can_return.then(|| {
@@ -394,7 +395,7 @@ pub fn render(
                                                 this.run_adb_health_check(
                                                     window,
                                                     cx,
-                                                    this.adb_gate_blocked,
+                                                    this.session.adb_gate_blocked,
                                                 );
                                             }),
                                         )
@@ -404,13 +405,13 @@ pub fn render(
                                 .child(action_btn(
                                     p,
                                     "setup-restart-adb",
-                                    if app.adb_restarting {
+                                    if app.session.adb_restarting {
                                         "正在重启 ADB..."
                                     } else {
                                         "重启 ADB 服务"
                                     },
                                     GlassBtnKind::Secondary,
-                                    !app.adb_restarting && !is_checking,
+                                    !app.session.adb_restarting && !is_checking,
                                     cx.listener(|this, _, window, cx| {
                                         this.restart_adb_service(window, cx);
                                     }),

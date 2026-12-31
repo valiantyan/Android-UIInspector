@@ -1,0 +1,63 @@
+[e2e-project] step=wp10-arc-str-zero-copy mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-protocol -- --nocapture; cargo test --locked -p inspector-app --lib state::network::tests -- --nocapture; cargo test --locked -p inspector-app --test streaming_export_alloc -- --nocapture; echo '"'"'WP10_AC01_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/build/inspector-protocol/50d96cc0d90e38ae/out/inspector_protocol-50d96cc0d90e38ae)
+
+running 18 tests
+test tests::hit_test_clips_to_parent_and_penetrates_empty_overlay ... ok
+test network::tests::shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes ... ok
+test network::tests::formats_reproducible_multiline_curl_with_pretty_json_and_escaping ... ok
+test network::tests::handles_json_pretty_print_truncated_json_and_binary_summary ... ok
+test network::tests::zero_dom_pretty_json_handles_nesting_escapes_unicode_numbers_and_rejects_malformed ... ok
+test network::tests::wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method ... ok
+test network::tests::option_arc_str_bodies_roundtrip_json_identically_including_null_and_missing ... ok
+test tests::hit_test_prefers_top_window_and_deepest_child ... ok
+test tests::frame_roundtrip_and_truncated_error ... ok
+test tests::hit_test_penetrates_transparent_full_screen_leaf_and_decodes_defaults ... ok
+test tests::java_fast_json_writer_contract_fixture_deserializes ... ok
+test tests::java_okhttp_network_contract_fixture_deserializes_with_header_stages ... ok
+test tests::pong_handshake_is_backward_compatible_and_reset_property_roundtrips ... ok
+test tests::snapshot_index_tracks_android_content_and_ascii_case_insensitive_search ... ok
+test tests::java_frame_io_binary_interop_fixture_decodes_cleanly ... ok
+test network::tests::zero_dom_pretty_json_preview_bounds_2mb_payload_fast_and_write_curl_to_matches_format_curl ... ok
+test tests::rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds ... ok
+test tests::compressed_json_roundtrip_skeleton_transparency_and_snapshot_index ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+   Doc-tests inspector_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 8 tests
+test state::network::tests::delta_update_with_final_wire_headers_replaces_pending_headers_and_keeps_body ... ok
+test state::network::tests::ring_buffer_delta_upsert_merges_and_reconciles_body_byte_accounting ... ok
+test state::network::tests::merge_delta_record_reuses_request_body_arc_without_deep_copy ... ok
+test state::network::tests::pre_connect_failed_delta_preserves_application_stage_instead_of_claiming_wire ... ok
+test state::network::tests::history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state ... ok
+test state::network::tests::ring_buffer_enforces_max_record_count_and_clear_resets_budget ... ok
+test state::network::tests::ring_buffer_delta_upsert_triggers_budget_eviction_when_response_grows ... ok
+test state::network::tests::ring_buffer_enforces_total_body_budget_by_evicting_oldest_records ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.01s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/161538f1402c4315/out/streaming_export_alloc-161538f1402c4315)
+
+running 1 test
+[WP-03 CountingAlloc] TXT 16x2MB peak extra alloc = 65636 bytes (64.1 KiB)
+[WP-03 CountingAlloc] Excel 16x2MB peak extra alloc = 919557 bytes (898.0 KiB / 0.88 MiB)
+[WP-03 CountingAlloc] JSON 16x2MB peak extra alloc = 65636 bytes (64.1 KiB / 0.06 MiB)
+test streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.52s
+
+WP10_AC01_OK
+
+[e2e-project] exit_code=0

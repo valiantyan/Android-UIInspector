@@ -1,0 +1,27 @@
+[e2e-project] step=wp10-desktop-network-e2e mode=desktop ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/network-curl-window.e2e.ts tests/wp08-ux-features.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp10-desktop-network-e2e-m9i64go8
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2ca5c-d48d-7517-83af-6b6e81a72a7f · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+stderr | |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 6.02s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 1.93s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 2.23s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 10.19s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > displays canvas zoom percentage, exits color picker on Esc, selects first search match on Enter, copies readonly diagnostic value, and exports Compose & XML Diff 3.58s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Network Window 仅失败 filter on HTTP 500 traffic, PATCH chip, OkHttp count/rescan, non-collapsing cURL body, and ⌘F/Esc/⌘W shortcuts 2.86s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Launcher wireless/restart controls, ADB window ⌘F/Esc/multi-word search/Downloads default, and protects standalone window when closing main window 4.11s
+ ✓ |desktop| tests/wp08-ux-features.e2e.ts (3 tests) 10.55s
+
+ Test Files  2 passed (2)
+      Tests  6 passed (6)
+   Start at  12:30:11
+   Duration  20.88s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=6 passed=6 failed=0 flaky=0 skipped=0 interrupted=0

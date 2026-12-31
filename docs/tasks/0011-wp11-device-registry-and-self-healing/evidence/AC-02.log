@@ -1,0 +1,18 @@
+[e2e-project] step=wp11-supervisor-unit-tests mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib state::supervisor::tests -- --nocapture; echo '"'"'WP11_AC02_OK'"'"''
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.16s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 3 tests
+test state::supervisor::tests::stale_session_gen_is_rejected_while_matching_attempt_records_success ... ok
+test state::supervisor::tests::user_initiated_disconnect_cancels_in_flight_healing_and_blocks_subsequent_auto_heal ... ok
+test state::supervisor::tests::supervisor_follows_200_500_1000ms_exponential_backoff_and_exhausts_cleanly_after_3_attempts ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 78 filtered out; finished in 0.00s
+
+WP11_AC02_OK
+
+[e2e-project] exit_code=0

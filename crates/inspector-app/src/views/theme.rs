@@ -547,60 +547,33 @@ impl GlassPalette {
     }
 
     pub fn panel_shadows(&self) -> Vec<BoxShadow> {
-        vec![
-            BoxShadow {
-                color: self.specular_inset.into(),
-                offset: point(px(0.0), px(1.0)),
-                blur_radius: px(0.5),
-                spread_radius: px(0.0),
-                inset: true,
-            },
-            BoxShadow {
-                color: self.shadow_panel.into(),
-                offset: point(px(0.0), px(8.0)),
-                blur_radius: px(22.0),
-                spread_radius: px(-6.0),
-                inset: false,
-            },
-        ]
+        vec![BoxShadow {
+            color: self.shadow_panel.into(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(22.0),
+            spread_radius: px(-6.0),
+            inset: false,
+        }]
     }
 
     pub fn pill_shadows(&self) -> Vec<BoxShadow> {
-        vec![
-            BoxShadow {
-                color: self.specular_inset.into(),
-                offset: point(px(0.0), px(1.0)),
-                blur_radius: px(0.5),
-                spread_radius: px(0.0),
-                inset: true,
-            },
-            BoxShadow {
-                color: self.shadow_panel.into(),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
-                spread_radius: px(-2.0),
-                inset: false,
-            },
-        ]
+        vec![BoxShadow {
+            color: self.shadow_panel.into(),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(6.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        }]
     }
 
     pub fn popover_shadows(&self) -> Vec<BoxShadow> {
-        vec![
-            BoxShadow {
-                color: self.specular_inset.into(),
-                offset: point(px(0.0), px(1.0)),
-                blur_radius: px(0.5),
-                spread_radius: px(0.0),
-                inset: true,
-            },
-            BoxShadow {
-                color: self.shadow_popover.into(),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(32.0),
-                spread_radius: px(-6.0),
-                inset: false,
-            },
-        ]
+        vec![BoxShadow {
+            color: self.shadow_popover.into(),
+            offset: point(px(0.0), px(14.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(-6.0),
+            inset: false,
+        }]
     }
 }
 
@@ -646,11 +619,7 @@ pub fn apply_gpui_theme(mode: GlassThemeMode, cx: &mut App) {
 
 /// Left padding required on macOS when `appears_transparent: true` to clear native traffic lights.
 pub const fn macos_traffic_light_gutter() -> f32 {
-    if cfg!(target_os = "macos") {
-        80.0
-    } else {
-        14.0
-    }
+    crate::platform::macos_traffic_light_gutter()
 }
 
 /// Renders a native macOS-style transparent draggable unified titlebar strip for non-workspace screens.
@@ -695,6 +664,7 @@ pub fn glass_panel(p: GlassPalette) -> Div {
         .min_h(px(0.0))
         .bg(p.surface_bg())
         .border_1()
+        .border_t_1()
         .border_color(p.border_hairline)
         .rounded(px(GlassRadius::LG))
         .shadow(p.panel_shadows())
@@ -714,6 +684,7 @@ pub fn glass_hero_card(p: GlassPalette) -> Div {
         .rounded(px(GlassRadius::XL))
         .bg(p.surface_bg())
         .border_1()
+        .border_t_1()
         .border_color(p.border_hairline)
         .shadow(p.panel_shadows())
         .flex()
@@ -961,6 +932,23 @@ mod tests {
         );
         assert_eq!(GlassThemeMode::Dark.toggled(), GlassThemeMode::Light);
         assert_eq!(GlassThemeMode::Light.toggled(), GlassThemeMode::Dark);
+    }
+
+    #[test]
+    fn glass_shadow_groups_drop_inset_specular_and_emit_exactly_one_outer_shadow() {
+        for p in [GlassPalette::dark(), GlassPalette::light()] {
+            for shadows in [p.panel_shadows(), p.pill_shadows(), p.popover_shadows()] {
+                assert_eq!(
+                    shadows.len(),
+                    1,
+                    "each shadow group must emit exactly 1 outer shadow (halving per-frame shadow quads)"
+                );
+                assert!(
+                    !shadows[0].inset,
+                    "inset highlight shadow must be replaced by border_t_1"
+                );
+            }
+        }
     }
 
     #[test]

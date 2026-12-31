@@ -1,0 +1,52 @@
+[e2e-project] step=wp09-metal-render-isolation mode=command ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo run --locked -p inspector-app --example verify_render_isolation
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.77s
+     Running `target/debug/examples/verify_render_isolation`
+[WP-09 Verify] Synthetic workspace ready: nodes=499, surface_dims=(864, 1920), resident=2.46 MB
+[WP-09 Verify] window.is_a11y_active() = false
+
+=== Phase 1: 20x Canvas Hover ===
+Panel                   Renders  Prepaint# Prepaint(ms)     Paint#    Paint(ms)
+ToolbarPanel                  0          0         0.00          0         0.00
+ScreenCanvasPanel            16         16         0.39         16         2.33
+HierarchyTreePanel            0          0         0.00          0         0.00
+PropertyPanel                 0          0         0.00          0         0.00
+StatusBarPanel                0          0         0.00          0         0.00
+CanvasHoverOverlay           16         16         0.06         16         1.53
+ColorReadoutBadge             0          0         0.00          0         0.00
+
+=== Phase 2: 20x Tree Hover ===
+Panel                   Renders  Prepaint# Prepaint(ms)     Paint#    Paint(ms)
+ToolbarPanel                  0          0         0.00          0         0.00
+ScreenCanvasPanel            16         16         0.56         16         1.97
+HierarchyTreePanel           16         16        10.47         16         6.41
+PropertyPanel                 0          0         0.00          0         0.00
+StatusBarPanel                0          0         0.00          0         0.00
+CanvasHoverOverlay           16         16         0.08         16         0.95
+ColorReadoutBadge             0          0         0.00          0         0.00
+
+=== Phase 3: 10x Color Picker Move ===
+Panel                   Renders  Prepaint# Prepaint(ms)     Paint#    Paint(ms)
+ToolbarPanel                  0          0         0.00          0         0.00
+ScreenCanvasPanel             8          8         1.14          8         2.49
+HierarchyTreePanel            0          0         0.00          0         0.00
+PropertyPanel                 0          0         0.00          0         0.00
+StatusBarPanel                0          0         0.00          0         0.00
+CanvasHoverOverlay            8          8         0.05          8         0.18
+ColorReadoutBadge             8          8         0.03          8         1.60
+
+=== Phase 4: 5x StatusBar-Only Updates ===
+Panel                   Renders  Prepaint# Prepaint(ms)     Paint#    Paint(ms)
+ToolbarPanel                  0          0         0.00          0         0.00
+ScreenCanvasPanel             0          0         0.00          0         0.00
+HierarchyTreePanel            0          0         0.00          0         0.00
+PropertyPanel                 0          0         0.00          0         0.00
+StatusBarPanel                4          4         0.02          4         4.44
+CanvasHoverOverlay            0          0         0.00          0         0.00
+ColorReadoutBadge             0          0         0.00          0         0.00
+
+[WP-09 Verify] PASS: all .cached() render firewalls verified at exact 0.00 ms!
+
+[e2e-project] exit_code=0

@@ -1,9 +1,11 @@
 //! Asynchronous streaming `adb` command runner with cancellation (zero zombie processes),
 //! binary file capture (`exec-out screencap -p`), and native terminal shell launcher.
 
+use crate::command_runner_socket::{classify_smart_socket_route, spawn_smart_socket_command};
 use crate::discovery::{adb_binary, configure_no_window};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +13,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(32);
-const BATCH_FLUSH_MAX_LINES: usize = 64;
-const MAX_LINE_BYTES: usize = 4096;
+pub(crate) const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(32);
+pub(crate) const BATCH_FLUSH_MAX_LINES: usize = 64;
+pub(crate) const MAX_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputStreamKind {
@@ -39,19 +41,37 @@ pub enum AdbRunEvent {
     },
 }
 
-/// Controls an active background ADB command process. Cancelling or dropping terminates the child
-/// process cleanly without leaking zombies or blocking the UI thread.
+/// Controls an active background ADB command (Smart Socket stream or CLI child process).
+/// Cancelling or dropping terminates the stream/child cleanly without leaking zombies or blocking UI.
 pub struct AdbCommandHandle {
     cancel_flag: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
+    shutdown_stream: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl AdbCommandHandle {
+    pub(crate) fn new_with_shutdown(
+        cancel_flag: Arc<AtomicBool>,
+        wake: Arc<(Mutex<bool>, Condvar)>,
+        shutdown_stream: Arc<Mutex<Option<TcpStream>>>,
+    ) -> Self {
+        Self {
+            cancel_flag,
+            wake,
+            shutdown_stream,
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         if let Ok(mut woken) = self.wake.0.lock() {
             *woken = true;
             self.wake.1.notify_all();
+        }
+        if let Ok(guard) = self.shutdown_stream.lock()
+            && let Some(stream) = guard.as_ref()
+        {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 
@@ -67,15 +87,21 @@ impl Drop for AdbCommandHandle {
 }
 
 /// Spawns `adb <args...>` in a background thread with real-time line streaming and cancellation.
+/// High-frequency host-file-free commands (`shell`, `exec-out`, `logcat`, `devices`) run directly
+/// over ADB Smart Socket; all other commands (`install`, `push`, `pull`, `start-server`, etc.)
+/// run via the `adb` CLI.
 pub fn spawn_adb_command<F>(args: Vec<String>, on_event: F) -> io::Result<AdbCommandHandle>
 where
     F: Fn(AdbRunEvent) + Send + Sync + 'static,
 {
+    if let Some(route) = classify_smart_socket_route(&args)? {
+        return spawn_smart_socket_command(route, None, on_event);
+    }
     let bin = adb_binary();
     spawn_process_streaming(bin, args, None, on_event)
 }
 
-/// Spawns `adb <args...>` and writes raw binary stdout directly to a timestamped PNG inside
+/// Spawns `adb <args...>` and writes raw binary stdout directly to a timestamped file inside
 /// `save_dir` (e.g. `exec-out screencap -p`), streaming stderr/status lines to `on_event`.
 pub fn spawn_adb_binary_capture<F>(
     args: Vec<String>,
@@ -87,12 +113,16 @@ pub fn spawn_adb_binary_capture<F>(
 where
     F: Fn(AdbRunEvent) + Send + Sync + 'static,
 {
+    let route = classify_smart_socket_route(&args)?;
     fs::create_dir_all(&save_dir)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let out_path = save_dir.join(format!("{file_prefix}_{ts}.{file_ext}"));
+    if let Some(route) = route {
+        return spawn_smart_socket_command(route, Some(out_path), on_event);
+    }
     let bin = adb_binary();
     spawn_process_streaming(bin, args, Some(out_path), on_event)
 }
@@ -141,6 +171,7 @@ where
     let handle = AdbCommandHandle {
         cancel_flag: cancel_flag.clone(),
         wake: wake.clone(),
+        shutdown_stream: Arc::new(Mutex::new(None)),
     };
 
     let on_event = Arc::new(on_event);
@@ -360,7 +391,11 @@ fn notify_wake(wake: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
-fn copy_binary_pipe(pipe: &mut impl Read, out_path: &Path, cancel: &AtomicBool) -> io::Result<u64> {
+pub(crate) fn copy_binary_pipe(
+    pipe: &mut impl Read,
+    out_path: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<u64> {
     let mut file = File::create(out_path)?;
     let mut buf = [0u8; 32 * 1024];
     let mut total = 0u64;
@@ -434,7 +469,7 @@ fn emit_line(buf: &mut Vec<u8>, stream: OutputStreamKind, tx: &mpsc::SyncSender<
     let _ = tx.send(OutputLine { stream, text });
 }
 
-fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -448,7 +483,7 @@ fn shell_single_quote(s: &str) -> String {
     out
 }
 
-fn validate_adb_serial(serial: &str) -> io::Result<&str> {
+pub(crate) fn validate_adb_serial(serial: &str) -> io::Result<&str> {
     let trimmed = serial.trim();
     if trimmed.is_empty() {
         return Ok("");
@@ -469,7 +504,7 @@ fn validate_adb_serial(serial: &str) -> io::Result<&str> {
     Ok(trimmed)
 }
 
-fn validate_no_control_chars(label: &str, value: &str) -> io::Result<()> {
+pub(crate) fn validate_no_control_chars(label: &str, value: &str) -> io::Result<()> {
     if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

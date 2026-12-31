@@ -11,7 +11,7 @@ const DEFAULT_ADB_PORT: u16 = 5037;
 const SYNC_CHUNK_SIZE: usize = 65_536;
 const REGULAR_FILE_MODE: u32 = 0o100_644;
 
-fn adb_server_addr() -> SocketAddr {
+pub(crate) fn adb_server_addr() -> SocketAddr {
     let port = std::env::var("ANDROID_ADB_SERVER_PORT")
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())
@@ -26,11 +26,6 @@ fn connect_raw(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     Ok(stream)
-}
-
-/// Connects to the local ADB server, spawning `adb start-server` once if the daemon is down.
-pub fn connect_server(timeout: Duration) -> io::Result<TcpStream> {
-    connect_at(adb_server_addr(), timeout, true)
 }
 
 fn connect_at(
@@ -104,7 +99,7 @@ pub fn write_adb_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
     }
 }
 
-fn host_query_at(
+pub(crate) fn host_query_at(
     addr: SocketAddr,
     cmd: &str,
     timeout: Duration,
@@ -126,11 +121,11 @@ fn host_query_at(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub fn host_query(cmd: &str, timeout: Duration) -> io::Result<String> {
-    host_query_at(adb_server_addr(), cmd, timeout, true)
-}
-
-fn host_version_at(addr: SocketAddr, timeout: Duration, auto_start: bool) -> io::Result<u32> {
+pub(crate) fn host_version_at(
+    addr: SocketAddr,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<u32> {
     let hex = host_query_at(addr, "host:version", timeout, auto_start)?;
     u32::from_str_radix(hex.trim(), 16).map_err(|_| {
         io::Error::new(
@@ -144,19 +139,40 @@ pub fn host_version(timeout: Duration) -> io::Result<u32> {
     host_version_at(adb_server_addr(), timeout, true)
 }
 
+pub(crate) fn host_devices_l_at(
+    addr: SocketAddr,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<String> {
+    host_query_at(addr, "host:devices-l", timeout, auto_start)
+}
+
 pub fn host_devices_l(timeout: Duration) -> io::Result<String> {
-    host_query("host:devices-l", timeout)
+    host_devices_l_at(adb_server_addr(), timeout, true)
 }
 
 pub fn host_track_devices_stream() -> io::Result<TcpStream> {
-    let mut stream = connect_server(Duration::from_secs(5))?;
-    write_adb_cmd(&mut stream, "host:track-devices")?;
+    host_track_devices_stream_at(adb_server_addr(), false, true)
+}
+
+pub(crate) fn host_track_devices_stream_at(
+    addr: SocketAddr,
+    long_format: bool,
+    auto_start: bool,
+) -> io::Result<TcpStream> {
+    let mut stream = connect_at(addr, Duration::from_secs(5), auto_start)?;
+    let cmd = if long_format {
+        "host:track-devices-l"
+    } else {
+        "host:track-devices"
+    };
+    write_adb_cmd(&mut stream, cmd)?;
     // Allow periodic stop-flag checks while reading frames
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     Ok(stream)
 }
 
-fn device_stream_at(
+pub(crate) fn device_stream_at(
     addr: SocketAddr,
     serial: &str,
     service: &str,
@@ -176,7 +192,7 @@ pub fn device_stream(serial: &str, service: &str, timeout: Duration) -> io::Resu
     device_stream_at(adb_server_addr(), serial, service, timeout, true)
 }
 
-fn device_shell_at(
+pub(crate) fn device_shell_at(
     addr: SocketAddr,
     serial: &str,
     cmd: &str,
@@ -193,9 +209,19 @@ pub fn device_shell(serial: &str, cmd: &str, timeout: Duration) -> io::Result<Ve
     device_shell_at(adb_server_addr(), serial, cmd, timeout, true)
 }
 
-pub fn device_shell_text(serial: &str, cmd: &str, timeout: Duration) -> io::Result<String> {
-    let bytes = device_shell(serial, cmd, timeout)?;
+pub(crate) fn device_shell_text_at(
+    addr: SocketAddr,
+    serial: &str,
+    cmd: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<String> {
+    let bytes = device_shell_at(addr, serial, cmd, timeout, auto_start)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn device_shell_text(serial: &str, cmd: &str, timeout: Duration) -> io::Result<String> {
+    device_shell_text_at(adb_server_addr(), serial, cmd, timeout, true)
 }
 
 /// Runs raw binary command via `exec-out:` (no PTY CRLF translation), falling back to `shell:`
@@ -211,7 +237,18 @@ pub fn device_exec_out(serial: &str, cmd: &str, timeout: Duration) -> io::Result
     }
 }
 
-fn device_track_jdwp_once_at(
+pub(crate) fn device_track_jdwp_stream_at(
+    addr: SocketAddr,
+    serial: &str,
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<TcpStream> {
+    let stream = device_stream_at(addr, serial, "track-jdwp", timeout, auto_start)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    Ok(stream)
+}
+
+pub(crate) fn device_track_jdwp_once_at(
     addr: SocketAddr,
     serial: &str,
     timeout: Duration,
@@ -245,15 +282,36 @@ pub fn device_track_jdwp_once(serial: &str, timeout: Duration) -> io::Result<Has
     device_track_jdwp_once_at(adb_server_addr(), serial, timeout, true)
 }
 
-fn device_sync_push_at(
-    addr: SocketAddr,
-    serial: &str,
-    remote_path: &str,
-    bytes: &[u8],
-    timeout: Duration,
-    auto_start: bool,
-) -> io::Result<()> {
-    let mut stream = device_stream_at(addr, serial, "sync:", timeout, auto_start)?;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncBatchStats {
+    pub pushed: usize,
+    pub skipped: usize,
+}
+
+fn sync_stat_on_stream(stream: &mut TcpStream, remote_path: &str) -> io::Result<Option<usize>> {
+    let path_bytes = remote_path.as_bytes();
+    stream.write_all(b"STAT")?;
+    stream.write_all(&(path_bytes.len() as u32).to_le_bytes())?;
+    stream.write_all(path_bytes)?;
+    stream.flush()?;
+
+    let mut rsp = [0u8; 16];
+    stream.read_exact(&mut rsp)?;
+    if &rsp[0..4] != b"STAT" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unexpected ADB sync STAT reply: {:?}",
+                String::from_utf8_lossy(&rsp[0..4])
+            ),
+        ));
+    }
+    let mode = u32::from_le_bytes([rsp[4], rsp[5], rsp[6], rsp[7]]);
+    let size = u32::from_le_bytes([rsp[8], rsp[9], rsp[10], rsp[11]]) as usize;
+    if mode == 0 { Ok(None) } else { Ok(Some(size)) }
+}
+
+fn sync_send_on_stream(stream: &mut TcpStream, remote_path: &str, bytes: &[u8]) -> io::Result<()> {
     let spec = format!("{remote_path},{REGULAR_FILE_MODE}");
     let spec_bytes = spec.as_bytes();
     stream.write_all(b"SEND")?;
@@ -302,14 +360,52 @@ fn device_sync_push_at(
     }
 }
 
-/// Pushes bytes directly from memory to the device via ADB `sync:SEND` (zero host temp files).
-pub fn device_sync_push(
+/// Pushes multiple files over a single ADB `sync:` stream, using `STAT` to skip files already
+/// present on the device with the exact expected byte size (zero shell forks).
+pub(crate) fn device_sync_push_if_missing_batch_at(
+    addr: SocketAddr,
+    serial: &str,
+    files: &[(&str, &[u8])],
+    timeout: Duration,
+    auto_start: bool,
+) -> io::Result<SyncBatchStats> {
+    if files.is_empty() {
+        return Ok(SyncBatchStats::default());
+    }
+    let mut stream = device_stream_at(addr, serial, "sync:", timeout, auto_start)?;
+    let mut stats = SyncBatchStats::default();
+    for &(remote_path, bytes) in files {
+        if sync_stat_on_stream(&mut stream, remote_path)? == Some(bytes.len()) {
+            stats.skipped += 1;
+            continue;
+        }
+        sync_send_on_stream(&mut stream, remote_path, bytes)?;
+        stats.pushed += 1;
+    }
+    let _ = stream.write_all(b"QUIT\x00\x00\x00\x00");
+    let _ = stream.flush();
+    Ok(stats)
+}
+
+pub(crate) fn device_sync_push_if_missing_batch(
+    serial: &str,
+    files: &[(&str, &[u8])],
+    timeout: Duration,
+) -> io::Result<SyncBatchStats> {
+    device_sync_push_if_missing_batch_at(adb_server_addr(), serial, files, timeout, true)
+}
+
+#[cfg(test)]
+fn device_sync_push_at(
+    addr: SocketAddr,
     serial: &str,
     remote_path: &str,
     bytes: &[u8],
     timeout: Duration,
+    auto_start: bool,
 ) -> io::Result<()> {
-    device_sync_push_at(adb_server_addr(), serial, remote_path, bytes, timeout, true)
+    let mut stream = device_stream_at(addr, serial, "sync:", timeout, auto_start)?;
+    sync_send_on_stream(&mut stream, remote_path, bytes)
 }
 
 #[cfg(test)]

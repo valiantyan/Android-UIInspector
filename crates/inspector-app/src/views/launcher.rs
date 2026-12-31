@@ -20,13 +20,14 @@ pub fn render(
     let p = app.palette();
     let can_start = !app.is_busy()
         && app
+            .session
             .selected_device_idx
-            .and_then(|i| app.devices.get(i))
+            .and_then(|i| app.session.devices.get(i))
             .is_some_and(|d| d.is_online())
-        && app.selected_process_idx.is_some();
+        && app.session.selected_process_idx.is_some();
 
     let is_scanning = matches!(
-        app.busy_op,
+        app.session.busy_op,
         BusyOp::ScanningDevices | BusyOp::ScanningProcesses
     );
 
@@ -54,13 +55,13 @@ pub fn render(
                         .child(action_btn(
                             p,
                             "launcher-restart-adb",
-                            if app.adb_restarting {
+                            if app.session.adb_restarting {
                                 "重启中..."
                             } else {
                                 "重启 ADB"
                             },
                             GlassBtnKind::Secondary,
-                            !app.adb_restarting,
+                            !app.session.adb_restarting,
                             cx.listener(|this, _, window, cx| this.restart_adb_service(window, cx)),
                         ))
                         .child(action_btn(
@@ -93,17 +94,17 @@ pub fn render(
                 .child(action_btn(
                     p,
                     "launcher-wireless-connect",
-                    if app.wireless_connecting {
+                    if app.session.wireless_connecting {
                         "连接中..."
                     } else {
                         "无线连接"
                     },
                     GlassBtnKind::Secondary,
-                    !app.wireless_connecting,
+                    !app.session.wireless_connecting,
                     cx.listener(|this, _, _, cx| this.connect_wireless_adb(cx)),
                 )),
         )
-        .child(if let Some(err) = &app.last_scan_error {
+        .child(if let Some(err) = &app.session.last_scan_error {
             div()
                 .p_3()
                 .rounded(px(12.0))
@@ -145,7 +146,7 @@ pub fn render(
                         )),
                 )
                 .into_any_element()
-        } else if app.devices.is_empty() {
+        } else if app.session.devices.is_empty() {
             glass_subcard(p)
                 .p_3p5()
                 .text_xs()
@@ -157,8 +158,8 @@ pub fn render(
                 .flex()
                 .flex_wrap()
                 .gap_2()
-                .children(app.devices.iter().enumerate().map(|(idx, dev)| {
-                    let active = app.selected_device_idx == Some(idx);
+                .children(app.session.devices.iter().enumerate().map(|(idx, dev)| {
+                    let active = app.session.selected_device_idx == Some(idx);
                     let online = dev.is_online();
                     let bg = if !online {
                         p.amber_soft_bg
@@ -238,7 +239,7 @@ pub fn render(
                         .items_center()
                         .gap_2()
                         .child({
-                            let release_toggle_label = if app.show_release_apps {
+                            let release_toggle_label = if app.session.show_release_apps {
                                 "已含 Release (只读)"
                             } else {
                                 "显示 Release (只读)"
@@ -251,20 +252,20 @@ pub fn render(
                                 .px_2p5()
                                 .py_0p5()
                                 .rounded_full()
-                                .bg(if app.show_release_apps {
+                                .bg(if app.session.show_release_apps {
                                     p.amber_soft_bg
                                 } else {
                                     p.subcard_bg
                                 })
                                 .border_1()
-                                .border_color(if app.show_release_apps {
+                                .border_color(if app.session.show_release_apps {
                                     p.amber_soft_border
                                 } else {
                                     p.border_hairline
                                 })
                                 .hover(move |s| s.border_color(p.border_accent))
                                 .text_xs()
-                                .text_color(if app.show_release_apps {
+                                .text_color(if app.session.show_release_apps {
                                     p.amber_text
                                 } else {
                                     p.text_secondary
@@ -276,16 +277,22 @@ pub fn render(
                                 .child(release_toggle_label)
                         })
                         .child({
-                            let debug_count =
-                                app.processes.iter().filter(|proc_info| proc_info.debuggable).count();
-                            let release_shown = app.processes.len().saturating_sub(debug_count);
-                            let proc_count_text = if app.show_release_apps && release_shown > 0 {
+                            let debug_count = app
+                                .session
+                                .processes
+                                .iter()
+                                .filter(|proc_info| proc_info.debuggable)
+                                .count();
+                            let release_shown =
+                                app.session.processes.len().saturating_sub(debug_count);
+                            let proc_count_text = if app.session.show_release_apps && release_shown > 0
+                            {
                                 format!(
                                     "{} 个应用（{debug_count} 可调试 · {release_shown} 只读）",
-                                    app.processes.len()
+                                    app.session.processes.len()
                                 )
                             } else {
-                                format!("{} 个可调试应用", app.processes.len())
+                                format!("{} 个可调试应用", app.session.processes.len())
                             };
                             div()
                                 .id("launcher-proc-count")
@@ -300,10 +307,16 @@ pub fn render(
         )
         .child({
             let sel_dev_offline = app
+                .session
                 .selected_device_idx
-                .and_then(|i| app.devices.get(i))
+                .and_then(|i| app.session.devices.get(i))
                 .filter(|d| !d.is_online());
-            let release_count = app.all_processes.iter().filter(|p| !p.debuggable).count();
+            let release_count = app
+                .session
+                .all_processes
+                .iter()
+                .filter(|p| !p.debuggable)
+                .count();
             if let Some(dev) = sel_dev_offline {
                 div()
                     .p_4()
@@ -319,7 +332,7 @@ pub fn render(
                         "该设备当前处于离线状态，请检查 USB 线缆连接或执行 adb reconnect。"
                     })
                     .into_any_element()
-            } else if app.processes.is_empty() {
+            } else if app.session.processes.is_empty() {
                 glass_subcard(p)
                     .p_4()
                     .flex_row()
@@ -332,7 +345,7 @@ pub fn render(
                             .text_color(p.text_secondary)
                             .child("当前设备没有运行中的 Debug 应用，请先在手机端启动调试版 App。"),
                     )
-                    .children((release_count > 0 && !app.show_release_apps).then(|| {
+                    .children((release_count > 0 && !app.session.show_release_apps).then(|| {
                         action_btn(
                             p,
                             "launcher-show-release-empty",
@@ -352,8 +365,8 @@ pub fn render(
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .children(app.processes.iter().enumerate().map(|(idx, proc_info)| {
-                        let active = app.selected_process_idx == Some(idx);
+                    .children(app.session.processes.iter().enumerate().map(|(idx, proc_info)| {
+                        let active = app.session.selected_process_idx == Some(idx);
                         let is_release = !proc_info.debuggable;
                         let pid_text = if proc_info.user_id > 0 {
                             format!("PID {} · u{}", proc_info.pid, proc_info.user_id)
@@ -492,13 +505,14 @@ pub fn render(
         .unwrap_or_else(|| "未选择源码目录（不选也可正常使用，仅详情页无法跳转代码）".to_string());
 
     let ide_path_text = app
+        .config
         .source_config
         .ide_path
         .as_ref()
         .map(|path| {
             format!(
                 "{}  ({})",
-                app.source_config.ide_display_name(),
+                app.config.source_config.ide_display_name(),
                 path.display()
             )
         })
@@ -605,7 +619,7 @@ pub fn render(
                                 .border_color(p.border_hairline)
                                 .text_xs()
                                 .truncate()
-                                .text_color(if app.source_config.ide_path.is_some() {
+                                .text_color(if app.config.source_config.ide_path.is_some() {
                                     p.text_primary
                                 } else {
                                     p.text_tertiary
@@ -623,7 +637,7 @@ pub fn render(
                 ),
         );
 
-    let start_label = match app.busy_op {
+    let start_label = match app.session.busy_op {
         BusyOp::Connecting => "正在自动挂载探针并拉取首屏...",
         BusyOp::ScanningDevices | BusyOp::ScanningProcesses => "正在扫描设备与进程...",
         _ => "开始调试 ↗  (Enter)",
@@ -684,14 +698,14 @@ pub fn render(
         .items_center()
         .gap_2()
         .child(theme_toggle_pill(
-            app.glass_theme,
+            app.config.glass_theme,
             cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
         ))
         .child(action_btn(
             p,
             "launcher-open-adb-window",
             "ADB 命令",
-            if app.adb_window.is_some() {
+            if app.adb_window_visible {
                 GlassBtnKind::TintBlue
             } else {
                 GlassBtnKind::Secondary

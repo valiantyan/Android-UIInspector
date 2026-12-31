@@ -1,0 +1,17 @@
+[e2e-project] step=wp09-zero-copy-screenshot mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib state::screenshot::tests -- --nocapture; echo '"'"'WP09_AC02_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.59s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 3 tests
+test state::screenshot::tests::sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers ... ok
+test state::screenshot::tests::png_fallback_decodes_exact_pixels_and_rejects_empty_or_corrupt_bytes ... ok
+[WP-09 Image Pipeline] 864x1920 JPEG: bgra_decode=14316us surface_decode=26320us legacy_resident=12.66MB new_resident=2.46MB reduction=80.6%
+test state::screenshot::tests::zero_copy_jpeg_decode_cuts_resident_memory_over_50_percent_and_preserves_color_picking ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 67 filtered out; finished in 0.22s
+
+WP09_AC02_OK
+
+[e2e-project] exit_code=0

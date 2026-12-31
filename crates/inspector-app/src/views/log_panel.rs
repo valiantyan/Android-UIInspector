@@ -1,4 +1,4 @@
-use crate::state::{InspectorApp, LogFilter};
+use crate::state::{InspectorApp, LogFilter, PanelMask};
 use crate::views::action_btn;
 use crate::views::glass_chrome::glass_segment_item;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType, MONO_FONT, glass_segment_track};
@@ -39,9 +39,10 @@ pub(crate) fn format_filtered_logs(logs: &VecDeque<Arc<AdbLogEntry>>, filter: Lo
 pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
     let filtered: Vec<Arc<AdbLogEntry>> = app
+        .status_log
         .adb_logs
         .iter()
-        .filter(|e| matches_log_filter(e, app.log_filter))
+        .filter(|e| matches_log_filter(e, app.status_log.log_filter))
         .cloned()
         .collect();
     let total = filtered.len();
@@ -50,8 +51,8 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
         Arc::new(filtered.into_iter().skip(skip).collect());
     let visible_count = visible_entries.len();
 
-    if app.pending_log_scroll_bottom {
-        app.pending_log_scroll_bottom = false;
+    if app.status_log.pending_log_scroll_bottom {
+        app.status_log.pending_log_scroll_bottom = false;
         if visible_count > 0 {
             app.log_uniform_scroll
                 .scroll_to_item(visible_count - 1, ScrollStrategy::Bottom);
@@ -140,14 +141,14 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
     let filter_chip = |id: &'static str, label: &'static str, active: bool, target: LogFilter| {
         glass_segment_item(p, id, label, label, active).on_click(cx.listener(
             move |this, _, _, cx| {
-                this.log_filter = target;
-                this.pending_log_scroll_bottom = true;
-                cx.notify();
+                this.status_log.log_filter = target;
+                this.status_log.pending_log_scroll_bottom = true;
+                this.notify_panels(PanelMask::SHELL, cx);
             },
         ))
     };
 
-    let has_logs = !app.adb_logs.is_empty();
+    let has_logs = !app.status_log.adb_logs.is_empty();
     let has_filtered_logs = total > 0;
 
     div()
@@ -194,19 +195,19 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                                 .child(filter_chip(
                                     "log-filter-all",
                                     "全部",
-                                    app.log_filter == LogFilter::All,
+                                    app.status_log.log_filter == LogFilter::All,
                                     LogFilter::All,
                                 ))
                                 .child(filter_chip(
                                     "log-filter-error",
                                     "仅错误",
-                                    app.log_filter == LogFilter::Error,
+                                    app.status_log.log_filter == LogFilter::Error,
                                     LogFilter::Error,
                                 ))
                                 .child(filter_chip(
                                     "log-filter-agent",
                                     "探针/ADB",
-                                    app.log_filter == LogFilter::Agent,
+                                    app.status_log.log_filter == LogFilter::Agent,
                                     LogFilter::Agent,
                                 )),
                         ),
@@ -223,11 +224,14 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             GlassBtnKind::Secondary,
                             has_filtered_logs,
                             cx.listener(move |this, _, _, cx| {
-                                let all = format_filtered_logs(&this.adb_logs, this.log_filter);
+                                let all = format_filtered_logs(
+                                    &this.status_log.adb_logs,
+                                    this.status_log.log_filter,
+                                );
                                 if all.is_empty() {
                                     return;
                                 }
-                                let label = match this.log_filter {
+                                let label = match this.status_log.log_filter {
                                     LogFilter::All => "全部日志",
                                     LogFilter::Error => "错误日志",
                                     LogFilter::Agent => "探针/ADB 日志",
@@ -242,9 +246,9 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             GlassBtnKind::Secondary,
                             has_logs,
                             cx.listener(|this, _, _, cx| {
-                                this.adb_logs.clear();
-                                this.unread_error_count = 0;
-                                cx.notify();
+                                this.status_log.adb_logs.clear();
+                                this.status_log.unread_error_count = 0;
+                                this.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
                             }),
                         ))
                         .child(action_btn(
@@ -254,8 +258,8 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
                             GlassBtnKind::Secondary,
                             true,
                             cx.listener(|this, _, _, cx| {
-                                this.show_log_panel = false;
-                                cx.notify();
+                                this.status_log.show_log_panel = false;
+                                this.notify_panels(PanelMask::SHELL | PanelMask::STATUS, cx);
                             }),
                         )),
                 ),

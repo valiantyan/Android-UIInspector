@@ -1,6 +1,29 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io;
+use std::sync::Arc;
+
+mod serde_opt_arc_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S>(val: &Option<Arc<str>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(s) => serializer.serialize_some(s.as_ref()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Arc<str>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<String>::deserialize(deserializer).map(|opt| opt.map(Arc::from))
+    }
+}
 
 const MAX_JSON_PRETTY_DEPTH: usize = 512;
 
@@ -53,8 +76,8 @@ pub struct NetworkRecord {
     pub request_headers: Vec<HttpHeader>,
     #[serde(default)]
     pub request_headers_stage: RequestHeadersStage,
-    #[serde(default)]
-    pub request_body: Option<String>,
+    #[serde(default, with = "serde_opt_arc_str")]
+    pub request_body: Option<Arc<str>>,
     #[serde(default)]
     pub request_body_bytes: u64,
     #[serde(default)]
@@ -69,8 +92,8 @@ pub struct NetworkRecord {
     pub status_message: Option<String>,
     #[serde(default)]
     pub response_headers: Vec<HttpHeader>,
-    #[serde(default)]
-    pub response_body: Option<String>,
+    #[serde(default, with = "serde_opt_arc_str")]
+    pub response_body: Option<Arc<str>>,
     #[serde(default)]
     pub response_body_bytes: u64,
     #[serde(default)]
@@ -287,7 +310,7 @@ impl NetworkRecord {
             w.write_str(" \\\n  --data-raw ")?;
             let slice = match max_body_scan_bytes {
                 Some(limit) if body.len() > limit => &body[..floor_char_boundary(body, limit)],
-                _ => body.as_str(),
+                _ => body.as_ref(),
             };
             write_shell_quoted_multiline(w, slice)?;
         } else if self.request_body_binary && self.request_body_bytes > 0 {
@@ -1112,7 +1135,7 @@ mod tests {
 
         // Verify write_curl_to produces byte-for-byte identical output to format_curl
         let mut rec = sample_record();
-        rec.request_body = Some(big);
+        rec.request_body = Some(big.into());
         let formatted = rec.format_curl();
         let mut streamed = Vec::new();
         rec.write_curl_to(&mut streamed).expect("stream curl");
@@ -1162,5 +1185,38 @@ mod tests {
         assert_eq!(format_byte_size(1024 * 1024 - 1), "1024.0 KB");
         assert_eq!(format_byte_size(1024 * 1024), "1.00 MB");
         assert_eq!(format_byte_size(5 * 1024 * 1024 + 512 * 1024), "5.50 MB");
+    }
+
+    #[test]
+    fn option_arc_str_bodies_roundtrip_json_identically_including_null_and_missing() {
+        let mut rec = sample_record();
+        let json = serde_json::to_string(&rec).expect("serialize record");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(
+            parsed["request_body"].as_str(),
+            Some(r#"{"page":1,"q":"hello"}"#)
+        );
+        assert_eq!(
+            parsed["response_body"].as_str(),
+            Some(r#"{"code":0,"items":[1,2]}"#)
+        );
+        let roundtrip: NetworkRecord = serde_json::from_str(&json).expect("deserialize record");
+        assert_eq!(roundtrip, rec);
+
+        // Explicit null and omitted fields both deserialize to None
+        rec.request_body = None;
+        rec.response_body = None;
+        let null_json = serde_json::to_string(&rec).expect("serialize null bodies");
+        let null_val: serde_json::Value = serde_json::from_str(&null_json).unwrap();
+        assert!(null_val["request_body"].is_null());
+        assert!(null_val["response_body"].is_null());
+        let null_roundtrip: NetworkRecord = serde_json::from_str(&null_json).unwrap();
+        assert!(null_roundtrip.request_body.is_none());
+        assert!(null_roundtrip.response_body.is_none());
+
+        let omitted = r#"{"request_id":1,"started_at_ms":1,"state":"Pending","method":"GET","url":"https://example.com"}"#;
+        let omitted_rec: NetworkRecord = serde_json::from_str(omitted).unwrap();
+        assert!(omitted_rec.request_body.is_none());
+        assert!(omitted_rec.response_body.is_none());
     }
 }

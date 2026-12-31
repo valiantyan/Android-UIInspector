@@ -1,11 +1,21 @@
-use super::{AppScreen, BusyOp, InspectorApp, StatusLevel, WakeSignal};
+use super::{AppScreen, InspectorApp, PanelMask, StatusLevel, WakeSignal};
 use gpui::{Context, Window};
-use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
+use inspector_adb::{
+    AdbLogEntry, DeviceRegistryEvent, LogLevel, LogcatWatcher, SessionEvent, WakeCallback,
+};
 use std::sync::{Arc, mpsc};
-use std::thread;
 
 const MAX_ADB_LOGS: usize = 250;
 pub(super) const LOGCAT_DRAIN_BATCH: usize = 128;
+
+/// Builds a direct coalesced wake callback injected into `inspector-adb` producer threads
+/// (`watch_device_changes_with_wake`, `InspectorSession::connect_auto_with_wake`, and
+/// `LogcatWatcher::start_with_wake`), eliminating all 3 extra forwarding OS threads.
+pub(crate) fn make_wake_callback(wake_tx: async_channel::Sender<WakeSignal>) -> WakeCallback {
+    Arc::new(move || {
+        let _ = wake_tx.try_send(WakeSignal);
+    })
+}
 
 /// Drains up to `max_batch` logcat entries and re-arms `wake_tx` if the batch hit capacity so
 /// bursty crash logs never strand their tail waiting for a future event.
@@ -25,24 +35,6 @@ pub(super) fn drain_logcat_batch(
         let _ = wake_tx.try_send(WakeSignal);
     }
     batch
-}
-
-/// Forwards items from a blocking `std::sync::mpsc::Receiver` into a pass-through receiver while
-/// firing a coalesced async wakeup signal so the GPUI event pump sleeps at 0% CPU when idle.
-pub(super) fn bridge_with_wake<T: Send + 'static>(
-    raw_rx: mpsc::Receiver<T>,
-    wake_tx: async_channel::Sender<WakeSignal>,
-) -> mpsc::Receiver<T> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(item) = raw_rx.recv() {
-            if tx.send(item).is_err() {
-                break;
-            }
-            let _ = wake_tx.try_send(WakeSignal);
-        }
-    });
-    rx
 }
 
 /// Pure helper encapsulating bounded logcat/ADB buffer retention (`MAX_ADB_LOGS`) and
@@ -78,12 +70,17 @@ impl InspectorApp {
     }
 
     pub fn push_adb_log_entry(&mut self, entry: AdbLogEntry) {
-        let target_pid = self.snapshot.as_ref().map(|s| s.pid);
-        if push_adb_log_bounded(&mut self.adb_logs, entry, target_pid, self.show_log_panel) {
-            self.unread_error_count += 1;
+        let target_pid = self.snapshot.snapshot.as_ref().map(|s| s.pid);
+        if push_adb_log_bounded(
+            &mut self.status_log.adb_logs,
+            entry,
+            target_pid,
+            self.status_log.show_log_panel,
+        ) {
+            self.status_log.unread_error_count += 1;
         }
-        if self.show_log_panel {
-            self.pending_log_scroll_bottom = true;
+        if self.status_log.show_log_panel {
+            self.status_log.pending_log_scroll_bottom = true;
         }
     }
 
@@ -91,10 +88,6 @@ impl InspectorApp {
         self.logcat_serial = None;
         self.logcat_watcher = None;
         self.logcat_rx = None;
-    }
-
-    pub(super) fn install_session_event_rx(&mut self, raw_rx: mpsc::Receiver<SessionEvent>) {
-        self.event_rx = Some(bridge_with_wake(raw_rx, self.wake_tx.clone()));
     }
 
     pub(super) fn start_logcat_for(&mut self, serial: &str, cx: &mut Context<Self>) {
@@ -106,11 +99,10 @@ impl InspectorApp {
         self.logcat_rx = None;
 
         let serial_owned = serial.to_string();
-        let wake_tx = self.wake_tx.clone();
-        let task = cx.background_executor().spawn(async move {
-            let (watcher, raw_rx) = LogcatWatcher::start(&serial_owned);
-            (watcher, bridge_with_wake(raw_rx, wake_tx))
-        });
+        let wake_cb = make_wake_callback(self.wake_tx.clone());
+        let task = cx
+            .background_executor()
+            .spawn(async move { LogcatWatcher::start_with_wake(&serial_owned, Some(wake_cb)) });
         let expected_serial = serial.to_string();
         cx.spawn(async move |this, cx| {
             let (watcher, rx) = task.await;
@@ -120,20 +112,20 @@ impl InspectorApp {
                 }
                 this.logcat_watcher = Some(watcher);
                 this.logcat_rx = Some(rx);
-                cx.notify();
+                this.notify_panels(PanelMask::STATUS, cx);
             });
         })
         .detach();
     }
 
     /// Event-driven async pump draining `PageChanged`, `NetworkEvent`, USB hotplug, and logcat
-    /// with ZERO idle polling timer (0 wakeups/sec when idle).
+    /// with ZERO idle polling timer (0 wakeups/sec when idle) and ZERO forwarding threads.
     pub(super) fn start_event_pump(&self, window: &mut Window, cx: &mut Context<Self>) {
         let wake_rx = self.wake_rx.clone();
         cx.spawn_in(window, async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
                 let alive = this.update_in(cx, |this, window, cx| {
-                    let mut main_ui_dirty = false;
+                    let mut dirty_mask = PanelMask::NONE;
                     let mut latest_change: Option<String> = None;
                     let mut disconnected: Option<String> = None;
                     let mut incoming_net = Vec::new();
@@ -158,55 +150,49 @@ impl InspectorApp {
                             this.upsert_network_record(rec);
                         }
                         this.notify_network_signal(cx);
-                        // Only re-render main window when toolbar badge count actually changes
+                        // Only re-render ToolbarPanel when the network count badge actually changes
                         if this.network_buffer.len() != prev_count {
-                            main_ui_dirty = true;
+                            dirty_mask = dirty_mask | PanelMask::TOOLBAR;
                         }
                     }
                     if let Some(reason) = disconnected {
-                        this.session_gen = this.session_gen.wrapping_add(1);
-                        this.busy_op = BusyOp::Idle;
-                        this.event_rx = None;
-                        this.session = None;
-                        if cx.has_global::<crate::ActiveSessionGlobal>() {
-                            cx.global_mut::<crate::ActiveSessionGlobal>().0 = None;
-                        }
-                        this.dirty_edits = false;
-                        Arc::make_mut(&mut this.dirty_nodes).clear();
-                        this.edit_diffs.clear();
-                        this.edit_diff_seqs.clear();
-                        this.show_diff_drawer = false;
-                        this.pending_refresh = None;
-                        this.push_adb_log(
-                            LogLevel::Error,
-                            "Session",
-                            format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
-                        );
-                        this.set_status(
-                            StatusLevel::Error,
-                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈"),
-                        );
-                        main_ui_dirty = true;
+                        this.handle_unexpected_disconnect(reason, window, cx);
+                        dirty_mask = dirty_mask | PanelMask::ALL;
                     } else if let Some(reason) = latest_change
-                        && this.auto_refresh
+                        && this.session.auto_refresh
                     {
                         this.refresh_snapshot(Some(reason), window, cx);
                     }
 
-                    // Auto-rescan on USB hotplug / authorization changes on Launcher, and
-                    // proactively verify device online state on Workspace (critical for fallback).
-                    let mut device_changed = false;
-                    if let Some(drx) = &this.device_watch_rx {
-                        while drx.try_recv().is_ok() {
-                            device_changed = true;
+                    // Drain persistent `DeviceRegistry` incremental device/process events (<0.2ms hot read)
+                    let mut devices_changed = false;
+                    let mut changed_proc_serial: Option<String> = None;
+                    if let Some(drx) = &this.device_registry_rx {
+                        while let Ok(ev) = drx.try_recv() {
+                            match ev {
+                                DeviceRegistryEvent::DevicesChanged => {
+                                    devices_changed = true;
+                                }
+                                DeviceRegistryEvent::ProcessesChanged { serial } => {
+                                    changed_proc_serial = Some(serial);
+                                }
+                            }
                         }
                     }
-                    if device_changed {
-                        if this.screen == AppScreen::Launcher && !this.is_busy() {
-                            this.refresh_devices(cx);
-                        } else if this.screen == AppScreen::Workspace && this.session.is_some() {
+                    if devices_changed {
+                        if this.session.screen == AppScreen::Launcher && !this.is_busy() {
+                            this.apply_registry_devices_hot(cx);
+                        } else if this.session.screen == AppScreen::Workspace
+                            && (this.session.session.is_some()
+                                || this.session.supervisor.is_healing())
+                        {
                             this.verify_workspace_device_online(cx);
                         }
+                    } else if let Some(serial) = changed_proc_serial
+                        && this.session.screen == AppScreen::Launcher
+                        && !this.is_busy()
+                    {
+                        this.apply_registry_processes_hot(&serial, cx);
                     }
 
                     // Drain bounded batch of real-time logcat entries, re-waking if full
@@ -215,8 +201,8 @@ impl InspectorApp {
                         None => Vec::new(),
                     };
                     if !incoming_logs.is_empty() {
-                        let prev_unread = this.unread_error_count;
-                        let target_pid = this.snapshot.as_ref().map(|s| s.pid);
+                        let prev_unread = this.status_log.unread_error_count;
+                        let target_pid = this.snapshot.snapshot.as_ref().map(|s| s.pid);
                         let mut saw_target_fatal = false;
                         for entry in incoming_logs {
                             let relevant = entry.message.contains("AuiAgent")
@@ -227,20 +213,22 @@ impl InspectorApp {
                             }
                             this.push_adb_log_entry(entry);
                         }
-                        if saw_target_fatal && !this.show_log_panel {
+                        if saw_target_fatal && !this.status_log.show_log_panel {
                             this.set_status(
-                                super::StatusLevel::Warn,
+                                StatusLevel::Warn,
                                 "检测到目标进程错误/崩溃日志，点击右下角「日志」查看",
                             );
-                            main_ui_dirty = true;
+                            dirty_mask = dirty_mask | PanelMask::STATUS;
                         }
-                        if this.show_log_panel || this.unread_error_count != prev_unread {
-                            main_ui_dirty = true;
+                        if this.status_log.show_log_panel {
+                            dirty_mask = dirty_mask | PanelMask::SHELL | PanelMask::STATUS;
+                        } else if this.status_log.unread_error_count != prev_unread {
+                            dirty_mask = dirty_mask | PanelMask::STATUS;
                         }
                     }
 
-                    if main_ui_dirty {
-                        cx.notify();
+                    if dirty_mask != PanelMask::NONE {
+                        this.notify_panels(dirty_mask, cx);
                     }
                 });
                 if alive.is_err() {
@@ -294,28 +282,23 @@ mod tests {
     }
 
     #[test]
-    fn bridge_with_wake_forwards_in_order_and_coalesces_wakeups() {
-        use std::time::Duration;
-
-        let (raw_tx, raw_rx) = mpsc::channel::<usize>();
+    fn make_wake_callback_delivers_directly_and_coalesces_on_bounded_channel() {
         let (wake_tx, wake_rx) = async_channel::bounded(1);
-        let bridged = bridge_with_wake(raw_rx, wake_tx);
+        let cb = make_wake_callback(wake_tx);
 
-        for i in 0..10 {
-            raw_tx.send(i).unwrap();
+        // Multiple rapid producer notifications coalesce to 1 signal without spawning any OS thread
+        for _ in 0..10 {
+            cb();
         }
-        drop(raw_tx);
-
-        let mut received = Vec::new();
-        while let Ok(v) = bridged.recv_timeout(Duration::from_secs(2)) {
-            received.push(v);
-        }
-        assert_eq!(received, (0..10).collect::<Vec<_>>());
         assert!(
             wake_rx.try_recv().is_ok(),
-            "at least one coalesced wake fired"
+            "WakeCallback must wake GPUI event pump directly"
         );
         assert!(wake_rx.try_recv().is_err(), "wake channel bounded to 1");
+
+        // Subsequent callback re-arms cleanly
+        cb();
+        assert!(wake_rx.try_recv().is_ok());
     }
 
     #[test]
@@ -323,14 +306,12 @@ mod tests {
         use std::collections::VecDeque;
 
         let mut logs = VecDeque::new();
-        // Matching target PID error increments unread when panel closed
         assert!(push_adb_log_bounded(
             &mut logs,
             sample_log(0),
             Some(42),
             false
         ));
-        // Unrelated PID logcat error does NOT increment unread
         assert!(!push_adb_log_bounded(
             &mut logs,
             AdbLogEntry {
@@ -343,7 +324,6 @@ mod tests {
             Some(42),
             false,
         ));
-        // AuiAgent error ALWAYS counts regardless of PID
         assert!(push_adb_log_bounded(
             &mut logs,
             AdbLogEntry {
@@ -356,14 +336,12 @@ mod tests {
             Some(42),
             false,
         ));
-        // Open panel suppresses unread error count
         assert!(!push_adb_log_bounded(
             &mut logs,
             sample_log(1),
             Some(42),
             true
         ));
-        // Non-error level never increments unread
         assert!(!push_adb_log_bounded(
             &mut logs,
             AdbLogEntry {
@@ -377,7 +355,6 @@ mod tests {
             false,
         ));
 
-        // Exceeding MAX_ADB_LOGS evicts oldest entries
         for i in 0..(MAX_ADB_LOGS + 30) {
             push_adb_log_bounded(&mut logs, sample_log(i), Some(42), true);
         }

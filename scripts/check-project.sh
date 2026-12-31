@@ -64,9 +64,6 @@ import sys
 
 DEFAULT_MAX = 1000
 BASELINES = {
-    "crates/inspector-app/src/views/hierarchy_tree.rs": 1113,
-    "crates/inspector-app/src/state/session.rs": 1037,
-    "crates/inspector-app/src/views/property_panel.rs": 1017,
     # Shrink-only baseline for Java HttpsURLConnection single-inheritance delegation boilerplate
     "agent-android/src/dev/aui/agent/UrlConnectionHook.java": 1224,
 }
