@@ -15,7 +15,7 @@ use inspector_protocol::{
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,8 +36,9 @@ struct MuxOutbox {
     closed: bool,
 }
 
-/// Single-buffer framed writer throttled cleanly to `bytes_per_sec` via leaky-bucket `thread::sleep`.
-/// Avoids both double-writes (header + body split) and CPU-starving busy-spin loops on small CI VMs.
+/// Single-buffer framed writer throttled accurately to `bytes_per_sec` via `Instant` leaky-bucket
+/// pacing. Avoids `thread::sleep(2.35ms)` because macOS 26 virtualized CI runners coalesce short
+/// `nanosleep` calls to ~10-12ms, distorting a 2.35ms 32KB USB chunk into an 11ms stall.
 struct ThrottledFrameWriter {
     sock: TcpStream,
     bytes_per_sec: f64,
@@ -72,10 +73,8 @@ impl ThrottledFrameWriter {
         let now = Instant::now();
         let target = self.next_ready.max(now) + wire_time;
         self.next_ready = target;
-        if let Some(rem) = target.checked_duration_since(now)
-            && rem >= Duration::from_micros(200)
-        {
-            thread::sleep(rem);
+        while Instant::now() < target {
+            std::hint::spin_loop();
         }
         Ok(())
     }
@@ -354,19 +353,30 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
     assert!(p2.used_delta, "second snapshot should use DeltaSnapshot");
     let _ = p2.into_complete(Duration::from_secs(2)).unwrap();
 
-    // 2. Flood concurrent heavy Bulk traffic (10 x 256 KB = 2.5 MB at 13.6 MB/s -> ~185ms)
+    // 2. Continuously flood heavy Bulk traffic (256 KB snapshots = 8 x 32 KB chunks at 13.6 MB/s)
+    //    for the entire duration of the 100 high-priority GetNodeProperties probes.
+    let stop_bulk = Arc::new(AtomicBool::new(false));
+    let stop_bulk_bg = stop_bulk.clone();
+    let bulk_completed = Arc::new(AtomicUsize::new(0));
+    let bulk_completed_bg = bulk_completed.clone();
     let bulk_client = client.clone();
     let bulk_handle = thread::spawn(move || {
-        for _ in 0..10 {
+        while !stop_bulk_bg.load(Ordering::Acquire) || bulk_completed_bg.load(Ordering::Acquire) < 4
+        {
             let p = bulk_client
                 .fetch_snapshot_progressive(None, true, true, Duration::from_secs(3))
                 .unwrap();
             let (_, shot) = p.into_complete(Duration::from_secs(3)).unwrap();
             assert_eq!(shot.len(), 256 * 1024);
+            bulk_completed_bg.fetch_add(1, Ordering::AcqRel);
         }
     });
 
-    thread::sleep(Duration::from_millis(8));
+    // Wait briefly so 32 KB Bulk chunks are actively streaming across the throttled link.
+    let warmup_end = Instant::now() + Duration::from_millis(8);
+    while Instant::now() < warmup_end {
+        thread::yield_now();
+    }
 
     // 3. Concurrently fire 100 high-priority GetNodeProperties + 2 single-request timeouts
     let mut prop_latencies_ms = Vec::with_capacity(100);
@@ -396,10 +406,15 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         }
-        thread::sleep(Duration::from_millis(1));
     }
 
+    stop_bulk.store(true, Ordering::Release);
     bulk_handle.join().unwrap();
+    let total_bulk = bulk_completed.load(Ordering::Acquire);
+    assert!(
+        total_bulk >= 4,
+        "expected >= 4 heavy Bulk snapshots completed under concurrent load, got {total_bulk}"
+    );
 
     while let Ok(ev) = event_rx.try_recv() {
         assert!(
