@@ -78,9 +78,12 @@ pub fn render_property_row(
         None
     };
 
-    let label_el = div()
-        .flex_1()
-        .min_w_0()
+    let label_base = if item.editable {
+        div().flex_1().min_w_0()
+    } else {
+        div().flex_shrink_0().max_w(px(124.0))
+    };
+    let label_el = label_base
         .flex()
         .items_center()
         .gap_1()
@@ -128,9 +131,11 @@ pub fn render_property_row(
                     .child(label_el)
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .items_center()
+                            .justify_end()
                             .gap_1p5()
                             .children(color_preview)
                             .child(
@@ -366,7 +371,7 @@ pub fn render_property_row(
             let display_text = format_editor_value(&item.key, effective_val, density, use_dp);
             let pill_id = SharedString::from(format!("prop-val-{key}"));
             let app_act = app_entity.clone();
-            let pill = div()
+            let mut pill = div()
                 .id(pill_id.clone())
                 .role(Role::Button)
                 .accessibility_id(pill_id)
@@ -374,7 +379,7 @@ pub fn render_property_row(
                 .w(input_w)
                 .h(px(24.0))
                 .px_1p5()
-                .rounded(px(GlassRadius::MD))
+                .rounded(px(GlassRadius::SM))
                 .bg(p.input_bg)
                 .border_1()
                 .border_color(if is_invalid { p.red } else { p.border_hairline })
@@ -390,7 +395,11 @@ pub fn render_property_row(
                     app_act.update(cx, |this, cx| {
                         this.activate_property_editor(node_id, &p_item, window, cx);
                     });
-                })
+                });
+            if is_numeric {
+                pill = pill.justify_center();
+            }
+            let pill = pill
                 .child(div().min_w_0().truncate().child(display_text))
                 .into_any_element();
             (false, pill)

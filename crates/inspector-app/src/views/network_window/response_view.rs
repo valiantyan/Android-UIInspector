@@ -75,6 +75,14 @@ fn render_curl_virtual_row(p: GlassPalette, row: &CurlPreviewRow) -> AnyElement 
         .into_any_element()
 }
 
+pub(crate) fn format_curl_compact_value(value: &str, trailing_slash: bool) -> String {
+    if trailing_slash && !value.is_empty() {
+        format!("{value} \\")
+    } else {
+        value.to_string()
+    }
+}
+
 fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<AnyElement> {
     lines
         .iter()
@@ -100,7 +108,6 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
                             .w_full()
                             .min_w_0()
                             .flex()
-                            .flex_wrap()
                             .items_start()
                             .gap_1p5()
                             .child(
@@ -109,7 +116,13 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
                                     .text_color(p.purple_text)
                                     .child(line.keyword.clone()),
                             )
-                            .child(div().min_w_0().text_color(p.green_text).child(first_val)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(p.green_text)
+                                    .child(first_val),
+                            ),
                     )
                     .children(rest_lines.into_iter().map(move |body_line| {
                         div()
@@ -121,6 +134,7 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
                     }))
                     .into_any_element()
             } else {
+                let val_text = format_curl_compact_value(&line.value, slash);
                 div()
                     .flex_shrink_0()
                     .w_full()
@@ -128,7 +142,6 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
                     .rounded(px(4.0))
                     .pl(indent_px)
                     .flex()
-                    .flex_wrap()
                     .items_start()
                     .gap_1p5()
                     .child(
@@ -137,13 +150,14 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
                             .text_color(p.purple_text)
                             .child(line.keyword.clone()),
                     )
-                    .children((!line.value.is_empty()).then(|| {
+                    .children((!val_text.is_empty()).then(|| {
                         div()
+                            .flex_1()
                             .min_w_0()
                             .text_color(p.green_text)
-                            .child(line.value.clone())
+                            .child(val_text)
                     }))
-                    .children(slash.then(|| {
+                    .children((line.value.is_empty() && slash).then(|| {
                         div()
                             .flex_shrink_0()
                             .text_color(p.text_secondary)

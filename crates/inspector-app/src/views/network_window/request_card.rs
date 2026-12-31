@@ -894,4 +894,19 @@ mod tests {
         .expect("cache-only completed request must warn about application headers");
         assert!(cache_notice.contains("缓存"));
     }
+
+    #[test]
+    fn format_curl_compact_value_attaches_trailing_slash_inline_without_orphan_line() {
+        use super::super::response_view::format_curl_compact_value;
+
+        assert_eq!(
+            format_curl_compact_value("'X-AK: very-long-token'", true),
+            "'X-AK: very-long-token' \\"
+        );
+        assert_eq!(
+            format_curl_compact_value("'X-AK: very-long-token'", false),
+            "'X-AK: very-long-token'"
+        );
+        assert_eq!(format_curl_compact_value("", true), "");
+    }
 }

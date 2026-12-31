@@ -370,38 +370,39 @@ pub fn render(
                                 .text_color(p.text_tertiary)
                                 .child("提示：连机调试前请在手机「开发者选项」中开启「USB 调试」，首次连接点击「允许 USB 调试」授权。"),
                         )
-                        .child(
+                        .child({
+                            let recheck_btn = action_btn(
+                                p,
+                                "setup-recheck-btn",
+                                if is_checking {
+                                    "正在检测..."
+                                } else {
+                                    "重新检测"
+                                },
+                                if is_ready {
+                                    GlassBtnKind::Secondary
+                                } else {
+                                    GlassBtnKind::Primary
+                                },
+                                !is_checking,
+                                cx.listener(|this, _, window, cx| {
+                                    this.run_adb_health_check(
+                                        window,
+                                        cx,
+                                        this.session.adb_gate_blocked,
+                                    );
+                                }),
+                            );
+                            let recheck_slot = if is_ready {
+                                div().flex_shrink_0().child(recheck_btn)
+                            } else {
+                                div().flex_1().child(recheck_btn.w_full())
+                            };
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
-                                    div().flex_1().child(
-                                        action_btn(
-                                            p,
-                                            "setup-recheck-btn",
-                                            if is_checking {
-                                                "正在检测..."
-                                            } else {
-                                                "重新检测"
-                                            },
-                                            if is_ready {
-                                                GlassBtnKind::Secondary
-                                            } else {
-                                                GlassBtnKind::Primary
-                                            },
-                                            !is_checking,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.run_adb_health_check(
-                                                    window,
-                                                    cx,
-                                                    this.session.adb_gate_blocked,
-                                                );
-                                            }),
-                                        )
-                                        .w_full(),
-                                    ),
-                                )
+                                .child(recheck_slot)
                                 .child(action_btn(
                                     p,
                                     "setup-restart-adb",
@@ -417,18 +418,21 @@ pub fn render(
                                     }),
                                 ))
                                 .children(is_ready.then(|| {
-                                    action_btn(
-                                        p,
-                                        "setup-enter-launcher",
-                                        "进入启动页 ↗",
-                                        GlassBtnKind::Primary,
-                                        true,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.close_setup_guide(window, cx);
-                                        }),
+                                    div().flex_1().child(
+                                        action_btn(
+                                            p,
+                                            "setup-enter-launcher",
+                                            "进入启动页 ↗",
+                                            GlassBtnKind::Primary,
+                                            true,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.close_setup_guide(window, cx);
+                                            }),
+                                        )
+                                        .w_full(),
                                     )
-                                })),
-                        ),
+                                }))
+                        }),
                 )
                 .overflow_y_scrollbar()
                 .id("setup-guide-scroll"),

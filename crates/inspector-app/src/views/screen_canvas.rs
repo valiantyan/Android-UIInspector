@@ -583,7 +583,9 @@ impl Render for ScreenCanvasPanel {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .children(color_picker_active.then(|| {

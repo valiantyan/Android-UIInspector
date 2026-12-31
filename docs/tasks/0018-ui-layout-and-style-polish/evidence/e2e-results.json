@@ -1,0 +1,31 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0018-ui-layout-and-style-polish",
+  "executed_at": "2026-12-31T15:11:13Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "inspector-app 离线单元测试全绿（覆盖 IDE 选中态匹配、cURL 紧凑折行反斜杠附着、启动页滚动留白条件及全部既有单测）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "桌面真机 E2E 2/2 通过：环境体检页主按钮主导布局、实时画面默认与取色态零裁切、属性步进控件等高与双列间距、IDE 下拉菜单展开均实测通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "ADB 命令中心桌面真机 E2E 6/6 全绿回归：加宽目录栏与设备弹窗后所有表单无裁切、目录切换与真机执行全部通过"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "网络请求窗口桌面真机 E2E 全绿通过且 CI=true ./scripts/check-project.sh 全量门禁退出码为 0"
+    }
+  ]
+}

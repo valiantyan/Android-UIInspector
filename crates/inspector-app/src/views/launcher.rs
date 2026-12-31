@@ -357,9 +357,11 @@ pub fn render(
                     }))
                     .into_any_element()
             } else {
-                div()
-                    .max_h(px(220.0))
-                    .pr_2p5()
+                let mut list_box = div().max_h(px(220.0));
+                if launcher_app_list_needs_scroll_gutter(app.session.processes.len()) {
+                    list_box = list_box.pr_2p5();
+                }
+                list_box
                     .flex()
                     .flex_col()
                     .gap_1p5()
@@ -765,4 +767,24 @@ pub fn render(
                 .overflow_y_scrollbar()
                 .id("launcher-scroll"),
         )
+}
+
+/// Reserves right-side scrollbar gutter only when the app list exceeds the 220px viewport cap
+/// (each row ~44px including gap -> 5+ rows scroll; 1..=4 rows align flush with sibling controls).
+pub(crate) fn launcher_app_list_needs_scroll_gutter(process_count: usize) -> bool {
+    process_count > 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launcher_app_list_needs_scroll_gutter;
+
+    #[test]
+    fn launcher_app_list_only_reserves_scroll_gutter_when_overflowing() {
+        assert!(!launcher_app_list_needs_scroll_gutter(0));
+        assert!(!launcher_app_list_needs_scroll_gutter(2));
+        assert!(!launcher_app_list_needs_scroll_gutter(4));
+        assert!(launcher_app_list_needs_scroll_gutter(5));
+        assert!(launcher_app_list_needs_scroll_gutter(12));
+    }
 }

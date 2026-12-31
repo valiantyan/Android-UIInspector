@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "inspector-app-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib -- --nocapture; echo 'T0018_AC01_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*is_selected_ide_matches_exact_path_or_app_stem_case_insensitively \\.\\.\\. ok)(?=[\\s\\S]*format_curl_compact_value_attaches_trailing_slash_inline_without_orphan_line \\.\\.\\. ok)(?=[\\s\\S]*launcher_app_list_only_reserves_scroll_gutter_when_overflowing \\.\\.\\. ok)(?=[\\s\\S]*T0018_AC01_OK)",
+      "summary": "inspector-app 离线单元测试全绿（覆盖 IDE 选中态匹配、cURL 紧凑折行反斜杠附着、启动页滚动留白条件及全部既有单测）"
+    },
+    {
+      "id": "desktop-ui-layout-polish-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-02"],
+      "test": "tests/ui-layout-polish.e2e.ts",
+      "args": ["--reporter", "list"],
+      "timeout_sec": 240,
+      "pass_pattern": "(?=[\\s\\S]*renders Setup Guide ready-state CTA with primary dominance)(?=[\\s\\S]*keeps Screen Canvas toolbar unclipped in default and eyedropper modes)(?=[\\s\\S]*2 passed)",
+      "summary": "桌面真机 E2E 2/2 通过：环境体检页主按钮主导布局、实时画面默认与取色态零裁切、属性步进控件等高与双列间距、IDE 下拉菜单展开均实测通过"
+    },
+    {
+      "id": "desktop-adb-command-center-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-03"],
+      "test": "tests/adb-command-center.e2e.ts",
+      "args": ["--reporter", "list"],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*renders multi-row push, install, and am_start forms completely unclipped)(?=[\\s\\S]*6 passed)",
+      "summary": "ADB 命令中心桌面真机 E2E 6/6 全绿回归：加宽目录栏与设备弹窗后所有表单无裁切、目录切换与真机执行全部通过"
+    },
+    {
+      "id": "desktop-network-and-check-project",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; AUI_E2E_SKIP_BUILD=1 npx e2e run tests/network-curl-window.e2e.ts --reporter list; CI=true ./scripts/check-project.sh; echo 'T0018_AC04_OK'"
+      ],
+      "timeout_sec": 360,
+      "pass_pattern": "(?=[\\s\\S]*passed)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*T0018_AC04_OK)",
+      "summary": "网络请求窗口桌面真机 E2E 全绿通过且 CI=true ./scripts/check-project.sh 全量门禁退出码为 0"
+    }
+  ]
+}
