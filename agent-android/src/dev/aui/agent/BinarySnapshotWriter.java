@@ -20,8 +20,8 @@ public final class BinarySnapshotWriter {
     static final int SNAP_FLAG_TRUNCATED = 1 << 1;
     static final int SNAP_FLAG_HAS_SCREENSHOT = 1 << 2;
 
-    static final int NODE_FLAG_VISIBLE = 1 << 0;
-    static final int NODE_FLAG_TRANSPARENT_BG = 1 << 1;
+    public static final int NODE_FLAG_VISIBLE = 1 << 0;
+    public static final int NODE_FLAG_TRANSPARENT_BG = 1 << 1;
 
     static final int FIELD_RES_ID = 1 << 0;
     static final int FIELD_SOURCE_LAYOUT = 1 << 1;

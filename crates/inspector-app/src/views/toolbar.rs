@@ -99,6 +99,11 @@ impl Render for ToolbarPanel {
             app.connection_mode(),
             Some(ConnectionMode::ReadOnlyFallback { .. })
         );
+        let supports_auto_sync = app
+            .session
+            .session
+            .as_ref()
+            .is_some_and(|s| s.supports_auto_sync());
         let is_refreshing = app.session.busy_op == BusyOp::RefreshingSnapshot;
         let is_busy = app.is_busy();
         let can_reset_all = is_connected
@@ -297,17 +302,17 @@ impl Render for ToolbarPanel {
             .child(action_btn(
                 p,
                 "btn-auto-sync",
-                if app.session.auto_refresh && !is_read_only {
+                if app.session.auto_refresh && supports_auto_sync {
                     "自动同步: 开"
                 } else {
                     "自动同步: 关"
                 },
-                if app.session.auto_refresh && !is_read_only {
+                if app.session.auto_refresh && supports_auto_sync {
                     GlassBtnKind::TintGreen
                 } else {
                     GlassBtnKind::Secondary
                 },
-                !is_read_only,
+                supports_auto_sync,
                 move |_, _, cx| {
                     app_sync.update(cx, |this, cx| {
                         this.session.auto_refresh = !this.session.auto_refresh;

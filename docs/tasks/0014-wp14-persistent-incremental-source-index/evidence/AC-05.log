@@ -1,0 +1,38 @@
+[e2e-project] step=wp14-device-desktop-e2e-regression mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/desktop-inspector.e2e.ts tests/wp02-desktop-fixes.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp14-device-desktop-e2e-regression-dsrdhxps
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cb46-a047-7c28-bfd7-7a2e3b1d6a8d · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 2.19s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.74s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.72s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.98s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.90s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.70s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 2.01s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 3.16s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 2.01s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 2.32s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.55s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=127ms, 5x refresh=[66,67,114,117,128]ms (median=114ms), filter=125ms, target_pss=91109KB->107968KB, host_rss=119008KB->138976KB (delta=19968KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 2.83s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 26.09s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 2.65s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 2.57s
+stderr | |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 3.53s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 8.75s
+
+ Test Files  2 passed (2)
+      Tests  15 passed (15)
+   Start at  16:45:33
+   Duration  34.99s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=15 passed=15 failed=0 flaky=0 skipped=0 interrupted=0

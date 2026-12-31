@@ -1,0 +1,49 @@
+[e2e-project] step=wp14-offline-correctness-and-fast-200k-cache mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-source -- --nocapture; echo '"'"'WP14_AC02_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/6e9f41b8d0d2a1ad/out/inspector_source-6e9f41b8d0d2a1ad)
+
+running 21 tests
+test config::tests::config_path_override_prefers_cli_flag_then_env_and_ignores_empty ... ok
+test config::tests::legacy_config_without_adb_favorites_deserializes_with_default ... ok
+test config::tests::adb_favorites_roundtrip_and_default_device_scoped_true ... ok
+test config::tests::empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8 ... ok
+test tests::file_declares_package_reads_only_first_4kb_and_code_scanner_extracts_symbols ... ok
+test ide::tests::discovers_intellij_windsurf_trae_and_antigravity_in_priority_order ... ok
+test ide::tests::builds_pure_launch_commands_across_ide_families_and_paths_with_spaces ... ok
+test tests::parallel_xml_id_index_builds_cleanly_for_40_layout_files ... ok
+test tests::persists_theme_mode_roundtrip_and_defaults_to_none ... ok
+test tests::resolves_compose_source_test_tag_owner_fallback_and_multimodule_disambiguation ... ok
+test tests::resolves_custom_view_block_comment_multimodule_and_flavor_config ... ok
+test tests::xml_scanner_indexes_inline_comment_followed_by_id_and_excludes_constraint_refs ... ok
+test ide::tests::run_cli_reaped_does_not_deadlock_on_large_stderr_output ... ok
+test config::tests::concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption ... ok
+test tests::corrupt_truncated_and_version_mismatched_cache_recovers_cleanly_without_panic ... ok
+test tests::validates_source_root_safety_guardrails ... ok
+test tests::resolves_xml_id_menu_and_ignores_comments_test_and_build_dirs ... ok
+test tests::parallel_body_crc32_matches_single_threaded_reference_across_3mib ... ok
+test tests::in_flight_deduplicates_10_concurrent_threads_and_lru_evicts_fifth_root ... ok
+test tests::freshness_dual_verification_uses_git_fast_path_and_dir_mtime_fallback ... ok
+test tests::macos_fsevents_incrementally_updates_create_modify_delete_and_stops_cleanly ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+     Running tests/large_repo_bench.rs (target/debug/build/inspector-source/9cf833ec66c768c7/out/large_repo_bench-9cf833ec66c768c7)
+
+running 2 tests
+test real_disk_200k_enterprise_android_monorepo_benchmark ... ok
+[WP-14 Debug 200K Cache] files=200000 cache=9.61MiB mem=9.61MiB warm_mmap=1.951ms xml_query_avg=0.0015ms total=0.21s
+test debug_fast_200k_binary_cache_and_small_disk_repo_roundtrip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+   Doc-tests inspector_source
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+WP14_AC02_OK
+
+[e2e-project] exit_code=0

@@ -1,0 +1,14 @@
+[e2e-project] step=wp15-device-display-denied-fault mode=command ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo run --locked -p inspector-app --example e2e_release_fallback -- --pkg com.example.inspectordemo.release --force-display-denied'
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.54s
+     Running `target/debug/examples/e2e_release_fallback --pkg com.example.inspectordemo.release --force-display-denied`
+=== WP-15 Shell Helper Release Fallback E2E ===
+[1] Device: PFGM00 · GUKF4DWOYLFU49QW (arm64-v8a · API 31)
+[2] Release Target: com.example.inspectordemo.release (PID 31814, debuggable=false)
+[3] Connected ReadOnlyFallback (shell_helper=true, cold_connect=880.6ms, auto_sync_supported=true)
+[5] WP15_DENIED_FALLBACK_OK: 377.7ms | windows=1 | nodes=42 | shot=380283B (png=true) | backend=denied | reason=Some("Simulated VirtualDisplay permission denied (force_display_denied)")
+[6] WP15_ZOMBIE_CHECK_OK: remaining_shell_helpers=0
+=== E2E PASSED (target PID 31814 alive) ===
+
+[e2e-project] exit_code=0

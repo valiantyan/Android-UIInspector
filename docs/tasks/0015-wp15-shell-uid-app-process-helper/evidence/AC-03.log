@@ -1,0 +1,23 @@
+[e2e-project] step=wp15-device-release-bench mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo run --locked -p inspector-app --example e2e_release_fallback -- --pkg com.example.inspectordemo.release --frames 6'
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.35s
+     Running `target/debug/examples/e2e_release_fallback --pkg com.example.inspectordemo.release --frames 6`
+=== WP-15 Shell Helper Release Fallback E2E ===
+[1] Device: PFGM00 · GUKF4DWOYLFU49QW (arm64-v8a · API 31)
+[2] Release Target: com.example.inspectordemo.release (PID 31814, debuggable=false)
+[3] Connected ReadOnlyFallback (shell_helper=true, cold_connect=887.1ms, auto_sync_supported=true)
+  [Frame 0] 85.7ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+  [Frame 1] 46.6ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+  [Frame 2] 13.4ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+  [Frame 3] 13.3ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+  [Frame 4] 13.0ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+  [Frame 5] 12.8ms | windows=1 | nodes=42 | shot=139648B (jpeg=true) | shell_helper=true | virtual_display=true (surface_control)
+[4] WP15_RELEASE_BENCH: frames=6 cold_connect_ms=887.1 all_p50_ms=13.4 hot_p50_ms=13.3 hot_p95_ms=46.6
+[5] WP15_DENIED_FALLBACK_OK: 304.0ms | windows=1 | nodes=42 | shot=380747B (png=true) | backend=denied | reason=Some("Simulated VirtualDisplay permission denied (force_display_denied)")
+[6] WP15_ZOMBIE_CHECK_OK: remaining_shell_helpers=0
+=== E2E PASSED (target PID 31814 alive) ===
+
+[e2e-project] exit_code=0

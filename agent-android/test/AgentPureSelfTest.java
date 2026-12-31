@@ -3,7 +3,11 @@ package dev.aui.agent;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityWindowInfo;
 import com.sun.net.httpserver.HttpServer;
+import dev.aui.shell.ShellDisplayCapturer;
+import dev.aui.shell.ShellHelperEntry;
+import dev.aui.shell.ShellUiTreeCollector;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -2816,6 +2820,326 @@ public final class AgentPureSelfTest {
         }
     }
 
+    private static final class MockShellNode implements ShellUiTreeCollector.NodeAdapter {
+        final String className;
+        final String resId;
+        final String text;
+        final String contentDesc;
+        final String pkg;
+        final int[] bounds;
+        final boolean visible;
+        final boolean clickable;
+        final boolean longClickable;
+        final boolean enabled;
+        final boolean selected;
+        final boolean focusable;
+        final boolean checked;
+        final List<MockShellNode> children;
+        final AtomicInteger recycleCounter;
+        boolean recycled = false;
+
+        MockShellNode(
+                String className, String resId, String text, String contentDesc, String pkg,
+                int[] bounds, boolean visible, boolean clickable, boolean longClickable,
+                boolean enabled, boolean selected, boolean focusable, boolean checked,
+                List<MockShellNode> children, AtomicInteger recycleCounter
+        ) {
+            this.className = className;
+            this.resId = resId;
+            this.text = text;
+            this.contentDesc = contentDesc;
+            this.pkg = pkg;
+            this.bounds = bounds;
+            this.visible = visible;
+            this.clickable = clickable;
+            this.longClickable = longClickable;
+            this.enabled = enabled;
+            this.selected = selected;
+            this.focusable = focusable;
+            this.checked = checked;
+            this.children = children;
+            this.recycleCounter = recycleCounter;
+        }
+
+        @Override public CharSequence getClassName() { return className; }
+        @Override public String getViewIdResourceName() { return resId; }
+        @Override public CharSequence getText() { return text; }
+        @Override public CharSequence getContentDescription() { return contentDesc; }
+        @Override public CharSequence getPackageName() { return pkg; }
+        @Override public void getBoundsInScreen(int[] outLtrb) { System.arraycopy(bounds, 0, outLtrb, 0, 4); }
+        @Override public boolean isVisibleToUser() { return visible; }
+        @Override public boolean isClickable() { return clickable; }
+        @Override public boolean isLongClickable() { return longClickable; }
+        @Override public boolean isEnabled() { return enabled; }
+        @Override public boolean isSelected() { return selected; }
+        @Override public boolean isFocusable() { return focusable; }
+        @Override public boolean isChecked() { return checked; }
+        @Override public int getChildCount() { return children.size(); }
+        @Override public ShellUiTreeCollector.NodeAdapter getChild(int index) { return children.get(index); }
+        @Override public void recycle() {
+            if (!recycled) {
+                recycled = true;
+                recycleCounter.incrementAndGet();
+            }
+        }
+    }
+
+    private static final class MockShellWindow implements ShellUiTreeCollector.WindowAdapter {
+        final int id;
+        final int type;
+        final int layer;
+        final String title;
+        final int[] bounds;
+        final MockShellNode root;
+        final AtomicInteger recycleCounter;
+        boolean recycled = false;
+
+        MockShellWindow(int id, int type, int layer, String title, int[] bounds, MockShellNode root, AtomicInteger recycleCounter) {
+            this.id = id;
+            this.type = type;
+            this.layer = layer;
+            this.title = title;
+            this.bounds = bounds;
+            this.root = root;
+            this.recycleCounter = recycleCounter;
+        }
+
+        @Override public int getId() { return id; }
+        @Override public int getType() { return type; }
+        @Override public int getLayer() { return layer; }
+        @Override public CharSequence getTitle() { return title; }
+        @Override public void getBoundsInScreen(int[] outLtrb) { System.arraycopy(bounds, 0, outLtrb, 0, 4); }
+        @Override public ShellUiTreeCollector.NodeAdapter getRoot() { return root; }
+        @Override public void recycle() {
+            if (!recycled) {
+                recycled = true;
+                recycleCounter.incrementAndGet();
+            }
+        }
+    }
+
+    private static void testWp15ShellHelperTreeDisplayProtocolAndLifecycle() throws Exception {
+        // 1. Multi-window sorting, system-bar filtering, flags packing, and 100% recycle() guarantee
+        AtomicInteger nodeRecycles = new AtomicInteger(0);
+        AtomicInteger winRecycles = new AtomicInteger(0);
+        MockShellNode btn = new MockShellNode(
+                "android.widget.CheckBox", "com.example.inspectordemo.release:id/cb_agree",
+                "Agree", "Terms box", "com.example.inspectordemo.release",
+                new int[]{40, 200, 440, 300}, true,
+                true, true, false, true, true, true,
+                Collections.emptyList(), nodeRecycles);
+        MockShellNode actRoot = new MockShellNode(
+                "android.widget.FrameLayout", null, null, null, "com.example.inspectordemo.release",
+                new int[]{0, 0, 1080, 2400}, true,
+                false, false, true, false, false, false,
+                Collections.singletonList(btn), nodeRecycles);
+        MockShellNode dlgRoot = new MockShellNode(
+                "android.widget.LinearLayout", "com.example.inspectordemo.release:id/dialog_box",
+                null, "Confirm Dialog", "com.other.overlay",
+                new int[]{100, 600, 980, 1400}, true,
+                false, false, true, false, false, false,
+                Collections.emptyList(), nodeRecycles);
+        MockShellNode sysRoot = new MockShellNode(
+                "android.widget.FrameLayout", null, "12:00", null, "com.android.systemui",
+                new int[]{0, 0, 1080, 80}, true,
+                false, false, true, false, false, false,
+                Collections.emptyList(), nodeRecycles);
+
+        List<ShellUiTreeCollector.WindowAdapter> windows = Arrays.asList(
+                new MockShellWindow(20, AccessibilityWindowInfo.TYPE_APPLICATION, 10, "DialogTitle",
+                        new int[]{100, 600, 980, 1400}, dlgRoot, winRecycles),
+                new MockShellWindow(30, AccessibilityWindowInfo.TYPE_SYSTEM, 100, "StatusBar",
+                        new int[]{0, 0, 1080, 80}, sysRoot, winRecycles),
+                new MockShellWindow(10, AccessibilityWindowInfo.TYPE_APPLICATION, 1, "MainActivity",
+                        new int[]{0, 0, 1080, 2400}, actRoot, winRecycles)
+        );
+
+        ShellUiTreeCollector.CollectedTree collected = ShellUiTreeCollector.collectFromAdapters(
+                windows, "com.example.inspectordemo.release", 4242, 1080, 2400, 3.0f);
+        assertTrue(collected.flatTree.readOnlyMode, "shell tree marks readOnlyMode=true");
+        assertEq(2, collected.flatTree.windows.size(), "system chrome filtered out when app windows exist");
+        // Sorted ascending by layer: layer=1 Activity first, layer=10 Dialog second (topmost)
+        assertEq(BinarySnapshotWriter.WIN_ACTIVITY, collected.flatTree.windows.get(0).kind, "layer 1 is Activity");
+        assertEq(BinarySnapshotWriter.WIN_DIALOG, collected.flatTree.windows.get(1).kind, "layer 10 smaller bounds is Dialog");
+        assertEq(3, collected.flatTree.nodes.size(), "3 nodes collected across Activity + Dialog");
+        assertEq("cb_agree", collected.flatTree.nodes.get(1).resIdName, "resId stripped after slash");
+        assertEq(0x3F, collected.nodeFlags[1] & 0xFF, "all 6 interaction flags packed cleanly");
+        assertEq("003f00", ShellUiTreeCollector.bytesToHex(collected.nodeFlags), "hex flags encoding");
+        // Every window (including skipped StatusBar) and every visited node MUST be recycled
+        assertEq(3, winRecycles.get(), "all 3 WindowAdapters recycled including filtered system window");
+        assertEq(3, nodeRecycles.get(), "all 3 visited NodeAdapters recycled cleanly");
+
+        // 2. EventDebouncer rate-limiting
+        ShellUiTreeCollector.EventDebouncer deb = new ShellUiTreeCollector.EventDebouncer(250L);
+        assertEq("window_state_changed", deb.recordAndCheckImmediate("window_state_changed", 1000L), "first event emits");
+        assertEq(null, deb.recordAndCheckImmediate("window_content_changed", 1050L), "burst within interval suppressed");
+        assertEq(null, deb.flushIfDue(1200L), "not due before minIntervalMs");
+        assertEq("window_content_changed", deb.flushIfDue(1260L), "trailing event flushes once due");
+        assertEq(null, deb.flushIfDue(1600L), "no duplicate flush after drain");
+
+        // 3. ShellDisplayCapturer scaling, all-black detection, row-stride compaction, and OEM fallback policy
+        int[] sz = ShellDisplayCapturer.computeCaptureSize(1080, 2400);
+        assertEq(864, sz[0], "1080x2400 scaled width aligned to 4px");
+        assertEq(1920, sz[1], "1080x2400 scaled height capped at 1920");
+
+        int w = 32, h = 32, stride = 32 * 4 + 16; // padded GPU row stride
+        byte[] allBlack = new byte[stride * h];
+        // Alpha=0xFF, RGB=0x000000 everywhere -> all-black frame MUST be detected!
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                allBlack[y * stride + x * 4 + 3] = (byte) 0xFF;
+            }
+        }
+        assertTrue(ShellDisplayCapturer.isAllBlackRgba(allBlack, w, h, stride, 4), "pure black RGBA detected");
+
+        // Dark-theme UI (#0B1220) must NOT be falsely flagged as black
+        byte[] darkUi = Arrays.copyOf(allBlack, allBlack.length);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int off = y * stride + x * 4;
+                darkUi[off] = 0x0B;
+                darkUi[off + 1] = 0x12;
+                darkUi[off + 2] = 0x20;
+            }
+        }
+        assertFalse(ShellDisplayCapturer.isAllBlackRgba(darkUi, w, h, stride, 4), "dark-theme UI not flagged black");
+
+        // Single non-black pixel on center scanline prevents false black detection
+        byte[] sparse = Arrays.copyOf(allBlack, allBlack.length);
+        sparse[(h / 2) * stride + 5 * 4] = 0x40;
+        assertFalse(ShellDisplayCapturer.isAllBlackRgba(sparse, w, h, stride, 4), "single lit pixel not black");
+
+        // Row compaction removes padding bytes faithfully
+        byte[] compacted = ShellDisplayCapturer.compactRgbaRows(darkUi, w, h, stride, 4, null);
+        assertEq(w * h * 4, compacted.length, "compacted tight RGBA length");
+        assertEq((byte) 0x0B, compacted[(h - 1) * w * 4], "last row R preserved after stride compaction");
+        assertEq((byte) 0x20, compacted[(h - 1) * w * 4 + 2], "last row B preserved after stride compaction");
+
+        // Capture policy: valid JPEG, SecurityException denial, NoSuchMethodError, empty frame, forceDisplayDenied
+        byte[] validJpeg = new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x01, 0x02};
+        ShellDisplayCapturer.CaptureOutcome okRes = ShellDisplayCapturer.runCapturePolicy(
+                new ShellDisplayCapturer.CaptureProvider() {
+                    @Override public String backendName() { return "surface_control"; }
+                    @Override public byte[] acquireLatestJpeg() { return validJpeg; }
+                }, false);
+        assertTrue(okRes.ok, "valid JPEG succeeds");
+        assertEq("surface_control", okRes.backend, "backend preserved");
+
+        ShellDisplayCapturer.CaptureOutcome forcedRes = ShellDisplayCapturer.runCapturePolicy(
+                new ShellDisplayCapturer.CaptureProvider() {
+                    @Override public String backendName() { return "surface_control"; }
+                    @Override public byte[] acquireLatestJpeg() { return validJpeg; }
+                }, true);
+        assertFalse(forcedRes.ok, "forceDisplayDenied triggers fallback");
+        assertEq("denied", forcedRes.backend, "forced denial marks backend denied");
+
+        ShellDisplayCapturer.CaptureOutcome secRes = ShellDisplayCapturer.runCapturePolicy(
+                new ShellDisplayCapturer.CaptureProvider() {
+                    @Override public String backendName() { return "virtual_display"; }
+                    @Override public byte[] acquireLatestJpeg() { throw new SecurityException("OEM blocked"); }
+                }, false);
+        assertFalse(secRes.ok, "SecurityException falls back without throwing");
+        assertTrue(secRes.fallbackReason.contains("SecurityException"), "reason records SecurityException");
+
+        ShellDisplayCapturer.CaptureOutcome emptyRes = ShellDisplayCapturer.runCapturePolicy(
+                new ShellDisplayCapturer.CaptureProvider() {
+                    @Override public String backendName() { return "virtual_display"; }
+                    @Override public byte[] acquireLatestJpeg() { return new byte[0]; }
+                }, false);
+        assertFalse(emptyRes.ok, "empty JPEG falls back cleanly");
+
+        // 4. LifecycleGuard single-client preemption & idle/connect timeouts
+        ShellHelperEntry.LifecycleGuard guard = new ShellHelperEntry.LifecycleGuard(1000L, 5000L, 10000L);
+        assertFalse(guard.shouldExit(5500L), "before connect timeout stays alive");
+        assertTrue(guard.shouldExit(6000L), "unconnected helper exits at connect timeout");
+
+        ShellHelperEntry.LifecycleGuard guard2 = new ShellHelperEntry.LifecycleGuard(1000L, 5000L, 10000L);
+        long tok1 = guard2.onClientAccepted(1500L);
+        long tok2 = guard2.onClientAccepted(2000L);
+        assertFalse(guard2.onClientDisconnected(tok1), "preempted client #1 disconnect must NOT stop helper");
+        assertFalse(guard2.isShutdown(), "helper stays alive for active client #2");
+        guard2.recordActivity(9000L);
+        assertFalse(guard2.shouldExit(15000L), "recent activity extends idle timeout");
+        assertTrue(guard2.shouldExit(19500L), "idle timeout triggers clean exit");
+        assertTrue(guard2.onClientDisconnected(tok2), "active client #2 disconnect triggers clean exit");
+        assertTrue(guard2.isShutdown(), "guard marked shutdown after active disconnect");
+        assertEq("deadbeef", ShellHelperEntry.extractDexHash("/data/local/tmp/aui_agent_deadbeef.dex"), "extractDexHash");
+
+        // 5. Full Wire v2 ShellHelperEntry.serveClient protocol roundtrip (Ping, Snapshot ok, Snapshot denied, AutoSync, Shutdown)
+        ByteArrayOutputStream reqStream = new ByteArrayOutputStream();
+        WireV2Codec.writeV2Frame(reqStream, WireV2Codec.FLAG_HIGH_PRIO, WireV2Codec.MSG_JSON_REQ, 1,
+                "{\"cmd\":\"Ping\"}".getBytes(StandardCharsets.UTF_8), 0, 14);
+        byte[] snapReq1 = "{\"cmd\":\"GetShellSnapshot\",\"package_name\":\"com.example.inspectordemo.release\",\"pid\":4242,\"include_screenshot\":true,\"force_display_denied\":false}".getBytes(StandardCharsets.UTF_8);
+        WireV2Codec.writeV2Frame(reqStream, 0, WireV2Codec.MSG_JSON_REQ, 2, snapReq1, 0, snapReq1.length);
+        byte[] snapReq2 = "{\"cmd\":\"GetShellSnapshot\",\"package_name\":\"com.example.inspectordemo.release\",\"pid\":4242,\"include_screenshot\":true,\"force_display_denied\":true}".getBytes(StandardCharsets.UTF_8);
+        WireV2Codec.writeV2Frame(reqStream, 0, WireV2Codec.MSG_JSON_REQ, 3, snapReq2, 0, snapReq2.length);
+        byte[] autoReq = "{\"cmd\":\"SetAutoSync\",\"enabled\":true}".getBytes(StandardCharsets.UTF_8);
+        WireV2Codec.writeV2Frame(reqStream, WireV2Codec.FLAG_HIGH_PRIO, WireV2Codec.MSG_JSON_REQ, 4, autoReq, 0, autoReq.length);
+        byte[] shutReq = "{\"cmd\":\"Shutdown\"}".getBytes(StandardCharsets.UTF_8);
+        WireV2Codec.writeV2Frame(reqStream, WireV2Codec.FLAG_HIGH_PRIO, WireV2Codec.MSG_JSON_REQ, 5, shutReq, 0, shutReq.length);
+
+        ByteArrayOutputStream respStream = new ByteArrayOutputStream();
+        ShellHelperEntry.LifecycleGuard srvGuard = new ShellHelperEntry.LifecycleGuard(0L, 5000L, 60000L);
+        long srvTok = srvGuard.onClientAccepted(10L);
+        ShellHelperEntry.SessionBackend mockBackend = new ShellHelperEntry.SessionBackend() {
+            @Override public String probeHash() { return "cafebabe"; }
+            @Override public boolean isDisplayReady() { return true; }
+            @Override public String displayBackend() { return "surface_control"; }
+            @Override public String displayError() { return null; }
+            @Override public ShellUiTreeCollector.CollectedTree collectTree(String pkg, int pid) { return collected; }
+            @Override public ShellDisplayCapturer.CaptureOutcome captureScreenshot(boolean forceDenied) {
+                if (forceDenied) {
+                    return ShellDisplayCapturer.CaptureOutcome.fallback("denied", "SecurityException: forced");
+                }
+                return ShellDisplayCapturer.CaptureOutcome.ok("surface_control", validJpeg);
+            }
+            @Override public void setAutoSync(boolean enabled, ShellUiTreeCollector.PageChangeSink sink) {
+                if (enabled && sink != null) {
+                    sink.onPageChanged("window_state_changed");
+                }
+            }
+        };
+        ShellHelperEntry.serveClient(
+                new ByteArrayInputStream(reqStream.toByteArray()),
+                respStream,
+                mockBackend,
+                null,
+                srvGuard,
+                srvTok);
+        assertTrue(srvGuard.isShutdown(), "Shutdown cmd marks LifecycleGuard shutdown");
+
+        ByteArrayInputStream respIn = new ByteArrayInputStream(respStream.toByteArray());
+        // Resp 1: Pong
+        WireV2Codec.Frame r1 = WireV2Codec.readV2Frame(respIn);
+        assertEq(WireV2Codec.MSG_JSON_RESP, r1.msgType, "Pong frame type");
+        assertTrue(new String(r1.payload, StandardCharsets.UTF_8).contains("\"role\":\"shell_helper\""), "Pong role");
+        // Resp 2: Snapshot ok (tree + meta(has_followup) + jpeg)
+        WireV2Codec.Frame r2a = WireV2Codec.readV2Frame(respIn);
+        WireV2Codec.Frame r2b = WireV2Codec.readV2Frame(respIn);
+        WireV2Codec.Frame r2c = WireV2Codec.readV2Frame(respIn);
+        assertEq(WireV2Codec.MSG_SNAPSHOT_BIN, r2a.msgType, "snap1 binary tree");
+        assertEq(WireV2Codec.MSG_JSON_RESP, r2b.msgType, "snap1 meta json");
+        assertTrue((r2b.flags & WireV2Codec.FLAG_HAS_FOLLOWUP) != 0, "snap1 meta flags screenshot followup");
+        assertEq(WireV2Codec.MSG_SCREENSHOT_BIN, r2c.msgType, "snap1 jpeg frame");
+        assertEq(validJpeg.length, r2c.payload.length, "snap1 jpeg bytes");
+        // Resp 3: Snapshot force_display_denied (tree + meta(no followup, status=fallback))
+        WireV2Codec.Frame r3a = WireV2Codec.readV2Frame(respIn);
+        WireV2Codec.Frame r3b = WireV2Codec.readV2Frame(respIn);
+        assertEq(WireV2Codec.MSG_SNAPSHOT_BIN, r3a.msgType, "snap2 binary tree");
+        assertEq(WireV2Codec.MSG_JSON_RESP, r3b.msgType, "snap2 meta json");
+        assertEq(0, r3b.flags & WireV2Codec.FLAG_HAS_FOLLOWUP, "denied snap omits screenshot frame");
+        String meta3 = new String(r3b.payload, StandardCharsets.UTF_8);
+        assertTrue(meta3.contains("\"screenshot_status\":\"fallback\""), "denied meta reports fallback");
+        // Resp 4: SetAutoSync triggers push PageChanged + ResetDone ack
+        WireV2Codec.Frame r4a = WireV2Codec.readV2Frame(respIn);
+        WireV2Codec.Frame r4b = WireV2Codec.readV2Frame(respIn);
+        assertEq(WireV2Codec.MSG_PUSH_EVENT, r4a.msgType, "PageChanged push frame");
+        assertEq(WireV2Codec.MSG_JSON_RESP, r4b.msgType, "SetAutoSync ack frame");
+        // Resp 5: Shutdown ack
+        WireV2Codec.Frame r5 = WireV2Codec.readV2Frame(respIn);
+        assertEq(WireV2Codec.MSG_JSON_RESP, r5.msgType, "Shutdown ack frame");
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testFastJsonWriterDeepNestingAndExposedBaos();
@@ -2834,6 +3158,7 @@ public final class AgentPureSelfTest {
                 args.length > 3 && !args[3].isEmpty() ? Path.of(args[3]) : null);
         testWp13ReflectCacheCircuitBreakerStreamingTeeAndFixture(
                 args.length > 4 && !args[4].isEmpty() ? Path.of(args[4]) : null);
+        testWp15ShellHelperTreeDisplayProtocolAndLifecycle();
         testViewInspectorPureFunctions();
         testNodeRegistryWeakGcAndReallocation();
         testPropertyMutatorGuardsAndFullResetPaths();

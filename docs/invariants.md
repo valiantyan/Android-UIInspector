@@ -19,10 +19,13 @@
 - 只读边界不可破坏：控件 ID（`res_id`）及不可变 Compose 私有状态必须明确标记 `editable = false` 并提供只读说明。
 
 ## 4. 纯 ADB 只读降级安全
-- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（`screencap` + `uiautomator`），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
+- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（API 26+ 优先复用单一 `aui_agent.dex` 以 `uid=2000 (shell)` 独立运行 `app_process` Helper 提供 `< 100 ms` `UiAutomation` 多窗口树 + `VirtualDisplay`/`SurfaceControl` JPEG 85 与防抖只读刷新，详见 [`docs/adr/0009-shell-uid-app-process-readonly-fallback.md`](./adr/0009-shell-uid-app-process-readonly-fallback.md)），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
+- **双层无感回退与零僵尸进程**：`shell` Helper 严禁侵入目标 App 进程或依赖 Root，严禁删除 `fallback.rs` 既有 `uiautomator dump` + `screencap -p` 兜底路径；当 `VirtualDisplay`/`SurfaceControl` 遭遇 OEM `SecurityException`、不支持方法、超时或全黑帧时，必须保留高速 `UiAutomation` 树并无感回退至 `screencap | gzip -1` / `screencap -p`；当 Helper 无法启动或异常崩溃时，必须无感回退至传统 `uiautomator dump` + `screencap -p`；会话关闭或超时后 Helper 必须释放 `UiAutomation`、`VirtualDisplay`/`ImageReader` 与套接字并立即退出，严禁残留僵尸 `app_process` 或 FD 泄漏。
 
-## 5. 源码跳转与配置向后兼容
-- 源码索引必须跳过 `build/`、`.git/` 等构建/忽略目录（依赖 `ignore::WalkBuilder`），防止误跳转到生成的中间文件。
+## 5. 源码跳转、持久化索引与配置向后兼容
+- 源码索引与增量更新（含 FSEvents 与目录重扫）必须跳过 `build/`、`.git/`、`src/test/`、`src/androidTest/` 等构建/忽略目录，防止误跳转到生成的中间文件。
+- 持久化二进制索引缓存（`idx-<hash>-v1.bin`）必须通过原子临时文件 + `rename` 落盘，且 `mmap` 加载时必须严格校验魔数、版本、头尾 CRC32 与全量段边界；任何损坏、截断或版本漂移须安全丢弃并无感重建，绝不 panic 或 UB。
+- 源码索引内存池严格有界（`LruCache(4)` + `in_flight` 并发去重），切目录、淘汰或 Drop 时须同步停止并释放 macOS FSEvents 监听流（`Stop -> Invalidate -> serial queue barrier -> Release`），严禁泄漏线程或文件描述符；所有冷扫、磁盘缓存读写、新鲜度校验与 FSEvents 增量更新必须在后台线程执行，严禁阻塞 GPUI 主线程。
 - `SourceConfig` 的 JSON 序列化字段必须带 `#[serde(default)]`，保证未来新增字段不破坏用户既有 `config.json`。
 
 ## 6. 渲染流畅度与内存安全（宿主 + 端侧）

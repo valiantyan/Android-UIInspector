@@ -1,0 +1,17 @@
+[e2e-project] step=wp15-agent-dex-and-host-jvm-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; ./scripts/build-agent.sh; dex_count=$(ls -1 assets/agent/*.dex | wc -l | tr -d '"'"' '"'"'); test "$dex_count" -eq 1; JAVA_BIN="${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}/bin"; if [ ! -x "$JAVA_BIN/java" ]; then JAVA_BIN="$(dirname "$(command -v java)")"; fi; SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"; AJAR="$SDK/platforms/android-35/android.jar"; if [ ! -f "$AJAR" ]; then AJAR="$(ls -d "$SDK"/platforms/android-*/android.jar | sort -V | tail -n 1)"; fi; TDIR=target/agent-test-classes; SDIR=target/agent-test-shim-classes; rm -rf "$TDIR" "$SDIR"; mkdir -p "$TDIR" "$SDIR"; JAVA_SRCS=(); while IFS= read -r -d '"'"''"'"' f; do JAVA_SRCS+=("$f"); done < <(find agent-android/src agent-android/test -name '"'"'*.java'"'"' ! -path '"'"'agent-android/test/org/*'"'"' -print0); SHIM_SRCS=(); while IFS= read -r -d '"'"''"'"' f; do SHIM_SRCS+=("$f"); done < <(find agent-android/test/org -name '"'"'*.java'"'"' -print0); "$JAVA_BIN/javac" --release 11 -Xlint:unchecked -Werror -cp "$AJAR" -d "$TDIR" "${JAVA_SRCS[@]}"; "$JAVA_BIN/javac" --release 11 -Xlint:unchecked -Werror -d "$SDIR" "${SHIM_SRCS[@]}"; "$JAVA_BIN/java" -cp "$SDIR:$TDIR:$AJAR" dev.aui.agent.AgentPureSelfTest; echo "WP15_AC01_OK dex_count=$dex_count"'
+[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)...
+[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex...
+注: 某些输入文件使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+-rw-r--r--@ 1 yanhao  staff   288K 12月 31 17:07 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/aui_agent.dex
+-rwxr-xr-x@ 1 yanhao  staff    14K 12月 31 17:07 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_arm64-v8a.so
+-rwxr-xr-x@ 1 yanhao  staff   9.3K 12月 31 17:07 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_armeabi-v7a.so
+-rwxr-xr-x@ 1 yanhao  staff    10K 12月 31 17:07 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_x86_64.so
+注: 某些输入文件使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+AgentPureSelfTest passed (551 assertions)
+WP15_AC01_OK dex_count=1
+
+[e2e-project] exit_code=0

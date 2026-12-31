@@ -17,6 +17,94 @@ public class JSONObject {
 
     public JSONObject() {}
 
+    public JSONObject(String json) throws JSONException {
+        if (json == null) {
+            throw new JSONException("Null JSON string");
+        }
+        String s = json.trim();
+        if (s.length() < 2 || s.charAt(0) != '{' || s.charAt(s.length() - 1) != '}') {
+            throw new JSONException("Not a JSON object: " + json);
+        }
+        int[] pos = new int[]{1};
+        int end = s.length() - 1;
+        while (pos[0] < end) {
+            skipWs(s, pos, end);
+            if (pos[0] >= end) break;
+            String key = parseString(s, pos, end);
+            skipWs(s, pos, end);
+            if (pos[0] >= end || s.charAt(pos[0]) != ':') {
+                throw new JSONException("Expected ':' after key " + key);
+            }
+            pos[0]++;
+            skipWs(s, pos, end);
+            Object val = parseValue(s, pos, end);
+            entries.put(key, val);
+            skipWs(s, pos, end);
+            if (pos[0] < end) {
+                if (s.charAt(pos[0]) == ',') {
+                    pos[0]++;
+                } else {
+                    throw new JSONException("Expected ',' at index " + pos[0]);
+                }
+            }
+        }
+    }
+
+    private static void skipWs(String s, int[] pos, int end) {
+        while (pos[0] < end && Character.isWhitespace(s.charAt(pos[0]))) {
+            pos[0]++;
+        }
+    }
+
+    private static String parseString(String s, int[] pos, int end) throws JSONException {
+        if (pos[0] >= end || s.charAt(pos[0]) != '"') {
+            throw new JSONException("Expected '\"' at index " + pos[0]);
+        }
+        pos[0]++;
+        StringBuilder sb = new StringBuilder();
+        while (pos[0] < end) {
+            char c = s.charAt(pos[0]++);
+            if (c == '"') return sb.toString();
+            if (c == '\\' && pos[0] < end) {
+                char esc = s.charAt(pos[0]++);
+                switch (esc) {
+                    case '"': case '\\': case '/': sb.append(esc); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    default: sb.append(esc); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        throw new JSONException("Unterminated string");
+    }
+
+    private static Object parseValue(String s, int[] pos, int end) throws JSONException {
+        if (pos[0] >= end) throw new JSONException("Unexpected end of JSON");
+        char c = s.charAt(pos[0]);
+        if (c == '"') return parseString(s, pos, end);
+        if (s.startsWith("true", pos[0])) { pos[0] += 4; return Boolean.TRUE; }
+        if (s.startsWith("false", pos[0])) { pos[0] += 5; return Boolean.FALSE; }
+        if (s.startsWith("null", pos[0])) { pos[0] += 4; return NULL; }
+        int start = pos[0];
+        while (pos[0] < end && ",}".indexOf(s.charAt(pos[0])) < 0 && !Character.isWhitespace(s.charAt(pos[0]))) {
+            pos[0]++;
+        }
+        String tok = s.substring(start, pos[0]);
+        try {
+            if (tok.indexOf('.') >= 0 || tok.indexOf('e') >= 0 || tok.indexOf('E') >= 0) {
+                return Double.valueOf(tok);
+            }
+            return Long.valueOf(tok);
+        } catch (NumberFormatException e) {
+            throw new JSONException("Invalid JSON token: " + tok);
+        }
+    }
+
     public JSONObject put(String name, boolean value) throws JSONException {
         return put(name, Boolean.valueOf(value));
     }
@@ -62,8 +150,12 @@ public class JSONObject {
     }
 
     public int optInt(String name) {
+        return optInt(name, 0);
+    }
+
+    public int optInt(String name, int fallback) {
         Object v = opt(name);
-        return (v instanceof Number) ? ((Number) v).intValue() : 0;
+        return (v instanceof Number) ? ((Number) v).intValue() : fallback;
     }
 
     public double optDouble(String name) {

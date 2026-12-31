@@ -13,9 +13,9 @@ pub use frame::{
     MSG_NET_BODY_CHUNK_BIN, MSG_NET_EVENT_BIN, MSG_NET_HISTORY_BIN, MSG_PUSH_EVENT,
     MSG_SCREENSHOT_BIN, MSG_SCREENSHOT_DIRTY_BIN, MSG_SNAPSHOT_BIN, MUX_BULK_CHUNK_SIZE,
     ReassembledFrame, WIRE_V2_HEADER_LEN, WIRE_V2_MAGIC, WireV2Header, compress_zlib_if_smaller,
-    decode_json_payload, decode_v2_json_payload, decompress_zlib_bounded, read_frame,
-    read_json_frame, read_v2_frame, write_compressed_json_frame, write_frame, write_json_frame,
-    write_v2_cancel, write_v2_frame,
+    decode_json_payload, decode_v2_json_payload, decompress_gzip_bounded, decompress_zlib_bounded,
+    encode_rgba_to_png, read_frame, read_json_frame, read_v2_frame, write_compressed_json_frame,
+    write_frame, write_json_frame, write_v2_cancel, write_v2_frame,
 };
 pub use network::{
     CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage,

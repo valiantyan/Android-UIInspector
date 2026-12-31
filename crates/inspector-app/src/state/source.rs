@@ -4,11 +4,11 @@ use gpui::{Context, PathPromptOptions, Window};
 use inspector_adb::LogLevel;
 use inspector_protocol::{NodeRef, NodeSourceInfo, NodeSourceRef, Snapshot};
 use inspector_source::{
-    SourceIndex, SourceLocation, is_framework_class, normalize_fqcn, open_in_ide,
+    SourceLocation, evict_source_index, get_or_load_source_index, is_framework_class,
+    normalize_fqcn, open_in_ide, rebuild_source_index as rebuild_cached_source_index,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceRootStatus {
@@ -237,13 +237,34 @@ impl InspectorApp {
     pub fn rebuild_source_index(&mut self, cx: &mut Context<Self>) {
         self.refresh_source_root_validity(true, cx);
         if let Some(root) = self.current_project_root() {
-            self.config.source_index = None;
-            self.config.source_index_building_root = None;
-            self.prewarm_source_index(root.clone(), cx);
             self.set_status(
                 StatusLevel::Info,
                 format!("正在重建源码索引: {}", root.display()),
             );
+            self.config.source_index = None;
+            self.config.source_index_building_root = Some(root.clone());
+            let target_root = root.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { rebuild_cached_source_index(&target_root) });
+            cx.spawn(async move |this, cx| {
+                let built = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.config.source_index_building_root.as_ref() == Some(&root) {
+                        this.config.source_index_building_root = None;
+                    }
+                    if this.current_project_root().as_deref() == Some(root.as_path()) {
+                        let files = built.file_count();
+                        this.config.source_index = Some(built);
+                        this.set_status(
+                            StatusLevel::Success,
+                            format!("源码索引重建完成（{files} 个文件）"),
+                        );
+                        this.notify_panels(PanelMask::STATUS, cx);
+                    }
+                });
+            })
+            .detach();
             self.notify_panels(PanelMask::STATUS, cx);
         }
     }
@@ -293,9 +314,17 @@ impl InspectorApp {
 
     pub fn clear_project_root(&mut self, cx: &mut Context<Self>) {
         if let Some(pkg) = self.current_package_name() {
-            self.config.source_config.package_roots.remove(&pkg);
+            let old_root = self.config.source_config.package_roots.remove(&pkg);
             self.config.source_root_cache.clear();
             self.config.source_index = None;
+            self.config.source_index_building_root = None;
+            if let Some(root) = old_root {
+                cx.background_executor()
+                    .spawn(async move {
+                        evict_source_index(&root);
+                    })
+                    .detach();
+            }
             self.save_source_config(cx);
             self.set_status(StatusLevel::Info, format!("已清除 {pkg} 的源码目录关联"));
             self.notify_panels(PanelMask::ALL, cx);
@@ -345,7 +374,7 @@ impl InspectorApp {
         let target_root = root.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { Arc::new(SourceIndex::build(&target_root)) });
+            .spawn(async move { get_or_load_source_index(&target_root) });
         cx.spawn(async move |this, cx| {
             let built = task.await;
             let _ = this.update(cx, |this, _| {
@@ -424,7 +453,7 @@ impl InspectorApp {
             if !root.is_dir() {
                 return Err(root);
             }
-            let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
+            let idx = cached.unwrap_or_else(|| get_or_load_source_index(&root));
             let loc = idx.resolve_class_fqcn(&clean, &label_owned);
             let launch_res = match (&loc, &ide_path) {
                 (Some(l), Some(ide)) => Some(open_in_ide(ide, l)),
@@ -514,7 +543,7 @@ impl InspectorApp {
             if !root.is_dir() {
                 return Err(root);
             }
-            let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
+            let idx = cached.unwrap_or_else(|| get_or_load_source_index(&root));
             let anc_refs: Vec<NodeSourceRef<'_>> =
                 ancestors.iter().map(NodeSourceRef::from).collect();
             let loc = idx

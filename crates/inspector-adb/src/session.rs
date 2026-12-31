@@ -2,13 +2,13 @@ use crate::WakeCallback;
 use crate::adb_client;
 use crate::agent_assets::{AGENT_DEX, LOADER_ARM64, LOADER_ARMV7, loader_for_abi, short_hash};
 use crate::discovery::{DeviceInfo, ProcessInfo};
-use crate::fallback::capture_fallback_snapshot;
 use crate::probe_deploy::{
     SingleShellAbiMode, agent_poll_backoff_ms, build_run_as_prefix,
     build_single_shell_deploy_and_attach_cmd, dex_filename, format_attach_agent_invocation,
     loader_filename, parse_need_push_abi, push_probe_pair_for_abi, validate_package_name,
     validate_process_name,
 };
+use crate::shell_helper::{FallbackController, ShellSnapshotTelemetry};
 use crate::transport_v1::LegacyV1Client;
 use crate::transport_v2::{MuxClient, NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
 use inspector_protocol::{
@@ -397,11 +397,7 @@ fn connect_and_ping_direct(
 
 enum SessionInner {
     Agent(AgentClient),
-    Fallback {
-        serial: String,
-        package_name: String,
-        pid: u32,
-    },
+    Fallback(Box<FallbackController>),
 }
 
 pub struct InspectorSession {
@@ -416,18 +412,21 @@ impl InspectorSession {
         device: &DeviceInfo,
         proc: &ProcessInfo,
         reason: String,
+        wake: Option<WakeCallback>,
     ) -> (Self, mpsc::Receiver<SessionEvent>) {
-        let (_tx, rx) = mpsc::channel();
+        let (controller, rx) = FallbackController::connect(
+            device.serial.clone(),
+            device.sdk_int,
+            proc.package_name.clone(),
+            proc.pid,
+            wake,
+        );
         (
             Self {
                 mode: ConnectionMode::ReadOnlyFallback { reason },
                 probe_handshake: None,
                 probe_mismatch: None,
-                inner: SessionInner::Fallback {
-                    serial: device.serial.clone(),
-                    package_name: proc.package_name.clone(),
-                    pid: proc.pid,
-                },
+                inner: SessionInner::Fallback(Box::new(controller)),
             },
             rx,
         )
@@ -467,11 +466,12 @@ impl InspectorSession {
                     "Android API {} 低于 8.0 (API 26)，不支持 JVMTI 探针，已自动降级为只读模式",
                     device.sdk_int
                 ),
+                wake,
             );
             return Ok((s, rx, AttachPhaseBreakdown::default()));
         }
         if proc.debuggable {
-            match AgentClient::attach(device, proc, wake) {
+            match AgentClient::attach(device, proc, wake.clone()) {
                 Ok((client, rx, handshake, breakdown)) => {
                     let expected_hash = short_hash(AGENT_DEX);
                     let probe_mismatch =
@@ -492,6 +492,7 @@ impl InspectorSession {
                         device,
                         proc,
                         format!("自动挂载失败已降级只读: {err}"),
+                        wake,
                     );
                     return Ok((s, rx, AttachPhaseBreakdown::default()));
                 }
@@ -502,6 +503,7 @@ impl InspectorSession {
             device,
             proc,
             "非 Debug 包，已自动启用纯 ADB 只读模式".to_string(),
+            wake,
         );
         Ok((s, rx, AttachPhaseBreakdown::default()))
     }
@@ -533,6 +535,39 @@ impl InspectorSession {
         matches!(&self.inner, SessionInner::Agent(c) if c.is_v2())
     }
 
+    pub fn is_shell_helper_active(&self) -> bool {
+        matches!(&self.inner, SessionInner::Fallback(fb) if fb.is_helper_active())
+    }
+
+    pub fn supports_auto_sync(&self) -> bool {
+        matches!(&self.inner, SessionInner::Agent(_)) || self.is_shell_helper_active()
+    }
+
+    pub fn last_shell_telemetry(&self) -> Option<ShellSnapshotTelemetry> {
+        match &self.inner {
+            SessionInner::Fallback(fb) => Some(fb.last_telemetry()),
+            SessionInner::Agent(_) => None,
+        }
+    }
+
+    /// Fetches a Read-Only Fallback snapshot with deterministic `force_display_denied` fault
+    /// injection for automated OEM VirtualDisplay denial verification.
+    pub fn fetch_fallback_snapshot_with_fault_injection(
+        &self,
+        include_screenshot: bool,
+        force_display_denied: bool,
+    ) -> io::Result<(Snapshot, Vec<u8>, ShellSnapshotTelemetry)> {
+        match &self.inner {
+            SessionInner::Fallback(fb) => {
+                fb.fetch_snapshot(include_screenshot, force_display_denied)
+            }
+            SessionInner::Agent(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fault injection is only valid on ReadOnlyFallback sessions",
+            )),
+        }
+    }
+
     /// Sends a 12-byte high-priority `CancelReq(req_id)` on Wire v2 sessions without closing
     /// the socket (no-op on legacy v1 or fallback sessions).
     pub fn cancel_request(&self, req_id: u32) {
@@ -549,7 +584,7 @@ impl InspectorSession {
                 let props = self.fetch_node_properties(node_id)?;
                 Ok(NodePropsHandle::immediate(props))
             }
-            SessionInner::Fallback { .. } => Ok(NodePropsHandle::immediate(Vec::new())),
+            SessionInner::Fallback(_) => Ok(NodePropsHandle::immediate(Vec::new())),
         }
     }
 
@@ -625,25 +660,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback {
-                serial,
-                package_name,
-                pid,
-            } => {
-                let (snapshot, png) = capture_fallback_snapshot(serial, package_name, *pid)?;
-                let screenshot_rx = (!png.is_empty()).then(|| {
-                    let (tx, rx) = mpsc::channel();
-                    let _ = tx.send(Ok(ScreenshotUpdate::Full(png)));
-                    rx
-                });
-                Ok(ProgressiveSnapshot {
-                    snapshot,
-                    used_delta: false,
-                    wire_bytes: 0,
-                    req_id: 0,
-                    screenshot_rx,
-                })
-            }
+            SessionInner::Fallback(fb) => fb.fetch_snapshot_progressive(include_screenshot),
         }
     }
 
@@ -690,7 +707,7 @@ impl InspectorSession {
                 let _ = self.set_property(node_id, key, value)?;
                 self.fetch_snapshot_progressive(Some(node_id), include_screenshot)
             }
-            SessionInner::Fallback { .. } => Err(io::Error::new(
+            SessionInner::Fallback(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "纯 ADB 只读模式下不支持内存热修改属性",
             )),
@@ -712,7 +729,7 @@ impl InspectorSession {
                 let (_, bytes) = self.fetch_snapshot_with_options(None, true)?;
                 Ok(ScreenshotUpdate::Full(bytes))
             }
-            SessionInner::Fallback { .. } => Ok(ScreenshotUpdate::Unchanged),
+            SessionInner::Fallback(_) => Ok(ScreenshotUpdate::Unchanged),
         }
     }
 
@@ -770,7 +787,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok(Vec::new()),
+            SessionInner::Fallback(_) => Ok(Vec::new()),
         }
     }
 
@@ -809,7 +826,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Err(io::Error::new(
+            SessionInner::Fallback(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "纯 ADB 只读模式下不支持内存热修改属性",
             )),
@@ -829,7 +846,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok(0),
+            SessionInner::Fallback(_) => Ok(0),
         }
     }
 
@@ -843,7 +860,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok(0),
+            SessionInner::Fallback(_) => Ok(0),
         }
     }
 
@@ -857,7 +874,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok(0),
+            SessionInner::Fallback(_) => Ok(0),
         }
     }
 
@@ -878,7 +895,7 @@ impl InspectorSession {
                 let (msg, _) = client.request(&AgentRequest::SetAutoSync { enabled })?;
                 Self::expect_control_ok(msg)
             }
-            SessionInner::Fallback { .. } => Ok(()),
+            SessionInner::Fallback(fb) => fb.set_auto_sync(enabled),
         }
     }
 
@@ -888,7 +905,7 @@ impl InspectorSession {
                 let (msg, _) = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
                 Self::expect_control_ok(msg)
             }
-            SessionInner::Fallback { .. } => Ok(()),
+            SessionInner::Fallback(_) => Ok(()),
         }
     }
 
@@ -908,7 +925,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok((Vec::new(), false, 0)),
+            SessionInner::Fallback(_) => Ok((Vec::new(), false, 0)),
         }
     }
 
@@ -930,7 +947,7 @@ impl InspectorSession {
                     other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
                 }
             }
-            SessionInner::Fallback { .. } => Ok((Vec::new(), false, 0)),
+            SessionInner::Fallback(_) => Ok((Vec::new(), false, 0)),
         }
     }
 
@@ -940,14 +957,15 @@ impl InspectorSession {
                 let (msg, _) = client.request(&AgentRequest::ClearNetworkHistory)?;
                 Self::expect_control_ok(msg)
             }
-            SessionInner::Fallback { .. } => Ok(()),
+            SessionInner::Fallback(_) => Ok(()),
         }
     }
 
-    /// Synchronously shuts down the direct ADB socket tunnel (0ms, no `adb forward` cleanup).
+    /// Synchronously shuts down the direct ADB socket tunnel or `shell` Helper (0ms, no `adb forward` cleanup).
     pub fn close_sync(&self) {
-        if let SessionInner::Agent(client) = &self.inner {
-            client.close_sync();
+        match &self.inner {
+            SessionInner::Agent(client) => client.close_sync(),
+            SessionInner::Fallback(fb) => fb.close_sync(),
         }
     }
 }

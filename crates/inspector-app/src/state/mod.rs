@@ -228,7 +228,7 @@ impl InspectorApp {
         let Some(session) = self.session.session.clone() else {
             return;
         };
-        if !matches!(session.mode(), ConnectionMode::AgentAttached) {
+        if !session.supports_auto_sync() {
             return;
         }
         let enabled = self.session.auto_refresh;

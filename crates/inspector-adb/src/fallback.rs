@@ -2,7 +2,7 @@ use crate::adb_client;
 use crate::discovery::run_adb_timeout;
 use inspector_protocol::{
     NO_IDX, NodeBuildInput, NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot,
-    SnapshotBuilder, WindowKind,
+    SnapshotBuilder, WindowKind, decompress_gzip_bounded, encode_rgba_to_png,
 };
 use std::collections::HashMap;
 use std::io;
@@ -10,7 +10,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-const READONLY_REASON: &str = "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
+pub(crate) const READONLY_REASON: &str =
+    "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
+
+const MAX_RAW_SCREENCAP_BYTES: usize = 64 * 1024 * 1024;
 
 fn density_cache() -> &'static Mutex<HashMap<String, f32>> {
     static CACHE: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
@@ -24,6 +27,60 @@ pub fn capture_screencap_png(serial: &str) -> io::Result<Vec<u8>> {
             Duration::from_secs(12),
         )
     })
+}
+
+/// Decodes raw Android `screencap` output (`12B` or `16B` LE header + RGBA_8888 pixels) into a
+/// standard PNG buffer. Used after `screencap | gzip -1` to avoid ~940ms on-device PNG encoding.
+pub(crate) fn decode_raw_screencap_to_png(raw: &[u8]) -> io::Result<Vec<u8>> {
+    if raw.len() < 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "raw screencap buffer shorter than header",
+        ));
+    }
+    let width = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let height = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let format = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    // Android PIXEL_FORMAT_RGBA_8888 == 1
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || format != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported raw screencap header: {width}x{height} fmt={format}"),
+        ));
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "screencap size overflow"))?;
+    let header_len = if raw.len() == pixel_bytes + 16 {
+        16
+    } else if raw.len() == pixel_bytes + 12 {
+        12
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "raw screencap length mismatch: got {} bytes for {width}x{height}",
+                raw.len()
+            ),
+        ));
+    };
+    encode_rgba_to_png(width, height, &raw[header_len..header_len + pixel_bytes])
+}
+
+/// Fast screencap fallback used when `VirtualDisplay` is denied or outputs black frames:
+/// prefers `screencap | gzip -1` (~250ms vs ~980ms for `screencap -p`) and transparently falls
+/// back to `capture_screencap_png` if gzip or raw header decoding fails.
+pub fn capture_screencap_fast(serial: &str) -> io::Result<Vec<u8>> {
+    if let Ok(gz) =
+        adb_client::device_exec_out(serial, "screencap | gzip -1", Duration::from_secs(10))
+        && gz.starts_with(&[0x1F, 0x8B])
+        && let Ok(raw) = decompress_gzip_bounded(&gz, MAX_RAW_SCREENCAP_BYTES)
+        && let Ok(png) = decode_raw_screencap_to_png(&raw)
+    {
+        return Ok(png);
+    }
+    capture_screencap_png(serial)
 }
 
 pub fn capture_fallback_snapshot(
@@ -343,7 +400,12 @@ fn push_xml_node(
     builder.finish_node(idx);
 }
 
-fn ro_prop(key: &str, label: &str, group: PropertyGroup, value: PropertyValue) -> PropertyItem {
+pub(crate) fn ro_prop(
+    key: &str,
+    label: &str,
+    group: PropertyGroup,
+    value: PropertyValue,
+) -> PropertyItem {
     PropertyItem {
         key: key.to_string(),
         label: label.to_string(),
@@ -565,5 +627,37 @@ mod tests {
         assert_eq!(prop_val("content_desc").as_deref(), Some("Terms checkbox"));
         assert_eq!(prop_val("package").as_deref(), Some("com.demo.release"));
         assert!(cb.properties().iter().all(|p| !p.editable));
+    }
+
+    #[test]
+    fn decodes_raw_screencap_12b_and_16b_headers_into_valid_png_and_rejects_corrupt_inputs() {
+        // 16-byte API 28+ raw screencap header (2x2 RGBA_8888)
+        let mut raw16 = Vec::new();
+        raw16.extend_from_slice(&2u32.to_le_bytes());
+        raw16.extend_from_slice(&2u32.to_le_bytes());
+        raw16.extend_from_slice(&1u32.to_le_bytes()); // RGBA_8888
+        raw16.extend_from_slice(&1u32.to_le_bytes()); // sRGB colorspace
+        raw16.extend_from_slice(&[
+            0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x11, 0x22,
+            0x33, 0xFF,
+        ]);
+        let png16 = decode_raw_screencap_to_png(&raw16).unwrap();
+        assert_eq!(parse_png_dimensions(&png16), Some((2, 2)));
+
+        // 12-byte pre-API 28 raw screencap header (2x2 RGBA_8888)
+        let mut raw12 = Vec::new();
+        raw12.extend_from_slice(&2u32.to_le_bytes());
+        raw12.extend_from_slice(&2u32.to_le_bytes());
+        raw12.extend_from_slice(&1u32.to_le_bytes());
+        raw12.extend_from_slice(&raw16[16..]);
+        let png12 = decode_raw_screencap_to_png(&raw12).unwrap();
+        assert_eq!(parse_png_dimensions(&png12), Some((2, 2)));
+        assert_eq!(png16, png12);
+
+        // Reject unsupported format (RGBX / RGB565) and truncated buffer
+        let mut bad_fmt = raw16.clone();
+        bad_fmt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        assert!(decode_raw_screencap_to_png(&bad_fmt).is_err());
+        assert!(decode_raw_screencap_to_png(&raw16[..20]).is_err());
     }
 }

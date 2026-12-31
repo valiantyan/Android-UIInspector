@@ -2624,8 +2624,11 @@ dependencies = [
 name = "inspector-source"
 version = "3.4.1"
 dependencies = [
+ "crc32fast",
  "ignore",
  "inspector-protocol",
+ "libc",
+ "memchr",
  "serde",
  "serde_json",
 ]

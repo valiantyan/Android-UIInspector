@@ -1,5 +1,5 @@
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
+use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -287,6 +287,77 @@ pub fn decompress_zlib_bounded(payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(inflated)
 }
 
+pub fn decompress_gzip_bounded(payload: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+    let cap = max_bytes.min(MAX_FRAME_LEN);
+    let mut decoder = GzDecoder::new(payload).take((cap + 1) as u64);
+    let mut inflated = Vec::with_capacity((payload.len() * 4).min(INITIAL_FRAME_CAP));
+    decoder.read_to_end(&mut inflated)?;
+    if inflated.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("decompressed gzip payload exceeds {cap} byte limit"),
+        ));
+    }
+    Ok(inflated)
+}
+
+/// Encodes tightly-packed RGBA8888 pixels into a valid fast-compressed PNG (zero extra crates).
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG row overflow"))?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG size overflow"))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid RGBA buffer for {width}x{height} PNG: got {} bytes, expected {expected}",
+                rgba.len()
+            ),
+        ));
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+    }
+
+    let mut idat_enc = ZlibEncoder::new(Vec::with_capacity(expected / 8), Compression::fast());
+    for y in 0..height as usize {
+        idat_enc.write_all(&[0u8])?;
+        idat_enc.write_all(&rgba[y * row_bytes..(y + 1) * row_bytes])?;
+    }
+    let idat = idat_enc.finish()?;
+
+    let mut out = Vec::with_capacity(64 + idat.len());
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    write_chunk(&mut out, b"IDAT", &idat);
+    write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 pub fn compress_zlib_if_smaller(payload: &[u8], threshold: usize) -> Option<Vec<u8>> {
     if payload.len() < threshold {
         return None;
@@ -498,5 +569,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(r.active_count(), 0);
+    }
+
+    #[test]
+    fn gzip_bounded_decompress_and_rgba_png_encode_roundtrip() {
+        use flate2::write::GzEncoder;
+
+        let raw = b"hello shell helper gzip fallback payload".repeat(64);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let out = decompress_gzip_bounded(&gz, raw.len()).unwrap();
+        assert_eq!(out, raw);
+        let bomb = decompress_gzip_bounded(&gz, raw.len() - 1).unwrap_err();
+        assert_eq!(bomb.kind(), io::ErrorKind::InvalidData);
+
+        let rgba = [0x10u8, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF];
+        let png = encode_rgba_to_png(2, 1, &rgba).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 1);
+        assert!(encode_rgba_to_png(2, 1, &rgba[..4]).is_err());
     }
 }
