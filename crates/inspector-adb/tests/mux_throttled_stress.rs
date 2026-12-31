@@ -15,7 +15,7 @@ use inspector_protocol::{
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +24,7 @@ struct OutboundMsg {
     flags: u8,
     msg_type: u16,
     req_id: u32,
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
     offset: usize,
     enqueued_bulk_chunks: usize,
 }
@@ -36,23 +36,25 @@ struct MuxOutbox {
     closed: bool,
 }
 
-/// Single-buffer framed writer throttled accurately to `bytes_per_sec` via `Instant` leaky-bucket
-/// pacing. Avoids `thread::sleep(2.35ms)` because macOS 26 virtualized CI runners coalesce short
-/// `nanosleep` calls to ~10-12ms, distorting a 2.35ms 32KB USB chunk into an 11ms stall.
+/// Single-buffer framed writer throttled accurately to `bytes_per_sec` via cooperative
+/// `Instant` leaky-bucket pacing (`thread::yield_now()` avoids both macOS 26 ~10-12ms `nanosleep`
+/// coalescing and un-yielding 100%-CPU spin starvation on 3-vCPU CI runners).
 struct ThrottledFrameWriter {
     sock: TcpStream,
     bytes_per_sec: f64,
     next_ready: Instant,
     scratch: Vec<u8>,
+    max_overshoot_us: Arc<AtomicU64>,
 }
 
 impl ThrottledFrameWriter {
-    fn new(sock: TcpStream, bytes_per_sec: f64) -> Self {
+    fn new(sock: TcpStream, bytes_per_sec: f64, max_overshoot_us: Arc<AtomicU64>) -> Self {
         Self {
             sock,
             bytes_per_sec,
             next_ready: Instant::now(),
             scratch: Vec::with_capacity(MUX_BULK_CHUNK_SIZE + 16),
+            max_overshoot_us,
         }
     }
 
@@ -74,8 +76,11 @@ impl ThrottledFrameWriter {
         let target = self.next_ready.max(now) + wire_time;
         self.next_ready = target;
         while Instant::now() < target {
-            std::hint::spin_loop();
+            thread::yield_now();
         }
+        let overshoot_us = Instant::now().saturating_duration_since(target).as_micros() as u64;
+        self.max_overshoot_us
+            .fetch_max(overshoot_us, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -96,6 +101,8 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
     let cancels_srv = cancels_received.clone();
     let max_bulk_ahead = Arc::new(AtomicUsize::new(0));
     let max_bulk_ahead_srv = max_bulk_ahead.clone();
+    let max_overshoot_us = Arc::new(AtomicU64::new(0));
+    let max_overshoot_srv = max_overshoot_us.clone();
 
     let server = thread::spawn(move || {
         let (sock, _) = listener.accept().unwrap();
@@ -109,9 +116,10 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
         let bulk_chunks_emitted = Arc::new(AtomicUsize::new(0));
         let bulk_chunks_w = bulk_chunks_emitted.clone();
         let bulk_chunks_r = bulk_chunks_emitted.clone();
+        let bulk_shot_payload: Arc<[u8]> = vec![0xABu8; 256 * 1024].into();
 
         let writer_thread = thread::spawn(move || {
-            let mut writer = ThrottledFrameWriter::new(sock, USB_BYTES_PER_SEC);
+            let mut writer = ThrottledFrameWriter::new(sock, USB_BYTES_PER_SEC, max_overshoot_srv);
             let (lock, cv) = &*outbox_w;
             loop {
                 let next = {
@@ -224,7 +232,7 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
                         flags: FLAG_HIGH_PRIO,
                         msg_type: MSG_JSON_RESP,
                         req_id: frame.req_id,
-                        payload: bytes,
+                        payload: bytes.into(),
                         offset: 0,
                         enqueued_bulk_chunks: bulk_chunks_r.load(Ordering::Acquire),
                     });
@@ -307,7 +315,7 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
                             flags: tree_flags,
                             msg_type,
                             req_id: frame.req_id,
-                            payload: tree_bytes,
+                            payload: tree_bytes.into(),
                             offset: 0,
                             enqueued_bulk_chunks: 0,
                         });
@@ -316,7 +324,7 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
                                 flags: 0,
                                 msg_type: MSG_SCREENSHOT_BIN,
                                 req_id: frame.req_id,
-                                payload: vec![0xABu8; 256 * 1024],
+                                payload: bulk_shot_payload.clone(),
                                 offset: 0,
                                 enqueued_bulk_chunks: 0,
                             });
@@ -437,11 +445,13 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
 
     prop_latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let p50 = prop_latencies_ms[prop_latencies_ms.len() / 2];
+    let p95 = prop_latencies_ms[(prop_latencies_ms.len() * 95).div_ceil(100) - 1];
     let p99 = prop_latencies_ms[(prop_latencies_ms.len() * 99).div_ceil(100) - 1];
     let max = *prop_latencies_ms.last().unwrap();
     let max_ahead = max_bulk_ahead.load(Ordering::Acquire);
+    let overshoot_ms = max_overshoot_us.load(Ordering::Relaxed) as f64 / 1000.0;
     println!(
-        "[WP-12 Mux 13.6MB/s] GetNodeProperties under heavy Bulk: p50={p50:.2}ms, p99={p99:.2}ms, max={max:.2}ms, max_bulk_ahead={max_ahead}, cancels={}",
+        "[WP-12 Mux 13.6MB/s] GetNodeProperties under heavy Bulk: p50={p50:.2}ms, p95={p95:.2}ms, p99={p99:.2}ms, max={max:.2}ms, max_bulk_ahead={max_ahead}, writer_overshoot_max={overshoot_ms:.2}ms, bulk={total_bulk}, cancels={}",
         cancels_received.lock().unwrap().len()
     );
 

@@ -158,10 +158,39 @@ struct MuxOutbox {
     closed: bool,
 }
 
+struct InflightSlot {
+    tx: mpsc::Sender<InflightEvent>,
+    shot_tx: Option<mpsc::Sender<io::Result<ScreenshotUpdate>>>,
+}
+
+impl InflightSlot {
+    fn send_screenshot(self, res: io::Result<ScreenshotUpdate>) {
+        if let Some(stx) = self.shot_tx {
+            let _ = stx.send(res);
+        } else {
+            match res {
+                Ok(u) => {
+                    let _ = self.tx.send(InflightEvent::Screenshot(u));
+                }
+                Err(e) => {
+                    let _ = self.tx.send(InflightEvent::Error(e.to_string()));
+                }
+            }
+        }
+    }
+
+    fn send_error(self, err: String) {
+        if let Some(stx) = self.shot_tx {
+            let _ = stx.send(Err(io::Error::other(err.clone())));
+        }
+        let _ = self.tx.send(InflightEvent::Error(err));
+    }
+}
+
 #[doc(hidden)]
 pub struct MuxClient {
     next_req_id: AtomicU32,
-    inflight: Arc<Mutex<HashMap<u32, mpsc::Sender<InflightEvent>>>>,
+    inflight: Arc<Mutex<HashMap<u32, InflightSlot>>>,
     cancelled_reqs: Arc<Mutex<HashSet<u32>>>,
     outbox: Arc<(Mutex<MuxOutbox>, Condvar)>,
     last_snapshot: Mutex<Option<Arc<Snapshot>>>,
@@ -181,8 +210,7 @@ impl MuxClient {
         let reader_sock = stream.try_clone()?;
         let shutdown_handle = stream.try_clone()?;
 
-        let inflight: Arc<Mutex<HashMap<u32, mpsc::Sender<InflightEvent>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let inflight: Arc<Mutex<HashMap<u32, InflightSlot>>> = Arc::new(Mutex::new(HashMap::new()));
         let cancelled_reqs: Arc<Mutex<HashSet<u32>>> = Arc::new(Mutex::new(HashSet::new()));
         let outbox = Arc::new((Mutex::new(MuxOutbox::default()), Condvar::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -331,23 +359,22 @@ impl MuxClient {
                                 }
                             }
                             MSG_JSON_RESP => {
-                                let sender = inflight_r
+                                let slot = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id));
-                                if let Some(tx) = sender {
+                                if let Some(slot) = slot {
                                     match decode_v2_json_payload::<AgentMessage>(
                                         frame.flags,
                                         &frame.payload,
                                     ) {
                                         Ok(msg) => {
-                                            let _ =
-                                                tx.send(InflightEvent::JsonMessage(Box::new(msg)));
+                                            let _ = slot
+                                                .tx
+                                                .send(InflightEvent::JsonMessage(Box::new(msg)));
                                         }
                                         Err(e) => {
-                                            let _ = tx.send(InflightEvent::Error(format!(
-                                                "JSON decode error: {e}"
-                                            )));
+                                            slot.send_error(format!("JSON decode error: {e}"));
                                         }
                                     }
                                 }
@@ -357,9 +384,9 @@ impl MuxClient {
                                     (frame.flags & inspector_protocol::FLAG_HAS_FOLLOWUP) != 0;
                                 let sender = inflight_r.lock().ok().and_then(|mut m| {
                                     if has_followup {
-                                        m.get(&frame.req_id).cloned()
+                                        m.get(&frame.req_id).map(|s| s.tx.clone())
                                     } else {
-                                        m.remove(&frame.req_id)
+                                        m.remove(&frame.req_id).map(|s| s.tx)
                                     }
                                 });
                                 if let Some(tx) = sender {
@@ -395,9 +422,9 @@ impl MuxClient {
                                 let has_more = (frame.flags & FLAG_HAS_FOLLOWUP) != 0;
                                 let sender = inflight_r.lock().ok().and_then(|mut m| {
                                     if has_more {
-                                        m.get(&frame.req_id).cloned()
+                                        m.get(&frame.req_id).map(|s| s.tx.clone())
                                     } else {
-                                        m.remove(&frame.req_id)
+                                        m.remove(&frame.req_id).map(|s| s.tx)
                                     }
                                 });
                                 if let Some(tx) = sender {
@@ -405,57 +432,51 @@ impl MuxClient {
                                 }
                             }
                             MSG_SCREENSHOT_BIN => {
-                                let sender = inflight_r
+                                let slot = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id));
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(InflightEvent::Screenshot(
-                                        ScreenshotUpdate::Full(frame.payload),
-                                    ));
+                                if let Some(slot) = slot {
+                                    slot.send_screenshot(Ok(ScreenshotUpdate::Full(frame.payload)));
                                 }
                             }
                             MSG_SCREENSHOT_DIRTY_BIN => {
-                                let sender = inflight_r
+                                let slot = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id));
-                                if let Some(tx) = sender {
+                                if let Some(slot) = slot {
                                     match decode_dirty_rect_bin(&frame.payload) {
                                         Ok(patch) => {
-                                            let _ = tx.send(InflightEvent::Screenshot(
-                                                ScreenshotUpdate::DirtyRect(patch),
-                                            ));
+                                            slot.send_screenshot(Ok(ScreenshotUpdate::DirtyRect(
+                                                patch,
+                                            )));
                                         }
                                         Err(e) => {
-                                            let _ = tx.send(InflightEvent::Error(format!(
+                                            slot.send_screenshot(Err(io::Error::other(format!(
                                                 "Dirty rect decode error: {e}"
-                                            )));
+                                            ))));
                                         }
                                     }
                                 }
                             }
                             MSG_FRAME_UNCHANGED => {
-                                let sender = inflight_r
+                                let slot = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id));
-                                if let Some(tx) = sender {
-                                    let _ = tx.send(InflightEvent::Screenshot(
-                                        ScreenshotUpdate::Unchanged,
-                                    ));
+                                if let Some(slot) = slot {
+                                    slot.send_screenshot(Ok(ScreenshotUpdate::Unchanged));
                                 }
                             }
                             MSG_CANCEL_REQ => {
                                 reassembler.discard_req(frame.req_id);
-                                if let Some(tx) = inflight_r
+                                if let Some(slot) = inflight_r
                                     .lock()
                                     .ok()
                                     .and_then(|mut m| m.remove(&frame.req_id))
                                 {
-                                    let _ = tx.send(InflightEvent::Error(
-                                        "Request cancelled by peer".into(),
-                                    ));
+                                    slot.send_error("Request cancelled by peer".into());
                                 }
                             }
                             _ => {}
@@ -471,8 +492,8 @@ impl MuxClient {
                         }
                     }
                     if let Ok(mut map) = inflight_r.lock() {
-                        for (_, tx) in map.drain() {
-                            let _ = tx.send(InflightEvent::Error(disconnect_reason.clone()));
+                        for (_, slot) in map.drain() {
+                            slot.send_error(disconnect_reason.clone());
                         }
                     }
                     emit_event(SessionEvent::Disconnected {
@@ -559,6 +580,15 @@ impl MuxClient {
         req: &AgentRequest,
         high_prio: bool,
     ) -> io::Result<(u32, mpsc::Receiver<InflightEvent>)> {
+        self.send_request_with_shot(req, high_prio, None)
+    }
+
+    fn send_request_with_shot(
+        &self,
+        req: &AgentRequest,
+        high_prio: bool,
+        shot_tx: Option<mpsc::Sender<io::Result<ScreenshotUpdate>>>,
+    ) -> io::Result<(u32, mpsc::Receiver<InflightEvent>)> {
         let payload =
             serde_json::to_vec(req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let req_id = self.alloc_req_id();
@@ -574,7 +604,7 @@ impl MuxClient {
                     "Wire v2 connection closed",
                 ));
             }
-            map.insert(req_id, tx);
+            map.insert(req_id, InflightSlot { tx, shot_tx });
         }
         let flags = if high_prio { FLAG_HIGH_PRIO } else { 0 };
         if let Err(e) = self.enqueue(
@@ -665,6 +695,7 @@ impl MuxClient {
         &self,
         req_id: u32,
         rx: mpsc::Receiver<InflightEvent>,
+        shot_rx: Option<mpsc::Receiver<io::Result<ScreenshotUpdate>>>,
         base: Option<Arc<Snapshot>>,
         timeout: Duration,
     ) -> io::Result<ProgressiveSnapshot> {
@@ -711,25 +742,7 @@ impl MuxClient {
                 }
 
                 let screenshot_rx = if has_followup || bin_has_shot {
-                    let (shot_tx, shot_rx) = mpsc::channel();
-                    thread::Builder::new()
-                        .name(format!("aui-shot-wait-{req_id}"))
-                        .spawn(move || match rx.recv_timeout(Duration::from_secs(8)) {
-                            Ok(InflightEvent::Screenshot(update)) => {
-                                let _ = shot_tx.send(Ok(update));
-                            }
-                            Ok(InflightEvent::Error(e)) => {
-                                let _ = shot_tx.send(Err(io::Error::other(e)));
-                            }
-                            Ok(_) => {
-                                let _ = shot_tx.send(Ok(ScreenshotUpdate::Full(Vec::new())));
-                            }
-                            Err(_) => {
-                                let _ = shot_tx.send(Ok(ScreenshotUpdate::Full(Vec::new())));
-                            }
-                        })
-                        .ok();
-                    Some(shot_rx)
+                    shot_rx
                 } else {
                     None
                 };
@@ -780,8 +793,14 @@ impl MuxClient {
             property_node_id,
             base_snapshot_gen: base_gen,
         };
-        let (req_id, rx) = self.send_request(&req, false)?;
-        match self.decode_progressive_tree_response(req_id, rx, base, timeout) {
+        let (shot_tx, shot_rx) = if include_screenshot {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (req_id, rx) = self.send_request_with_shot(&req, false, shot_tx)?;
+        match self.decode_progressive_tree_response(req_id, rx, shot_rx, base, timeout) {
             Ok(prog) => Ok(prog),
             Err(e) if allow_delta && e.kind() == io::ErrorKind::InvalidData => {
                 // Baseline drift recovery: request a clean full binary snapshot once
@@ -794,8 +813,14 @@ impl MuxClient {
                     property_node_id,
                     base_snapshot_gen: None,
                 };
-                let (rid2, rx2) = self.send_request(&full_req, false)?;
-                self.decode_progressive_tree_response(rid2, rx2, None, timeout)
+                let (shot_tx2, shot_rx2) = if include_screenshot {
+                    let (tx, rx) = mpsc::channel();
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                let (rid2, rx2) = self.send_request_with_shot(&full_req, false, shot_tx2)?;
+                self.decode_progressive_tree_response(rid2, rx2, shot_rx2, None, timeout)
             }
             Err(e) => Err(e),
         }
@@ -820,8 +845,14 @@ impl MuxClient {
             prefer_dirty_rect,
             base_snapshot_gen: base_gen,
         };
-        let (req_id, rx) = self.send_request(&req, true)?;
-        self.decode_progressive_tree_response(req_id, rx, base, timeout)
+        let (shot_tx, shot_rx) = if include_screenshot {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let (req_id, rx) = self.send_request_with_shot(&req, true, shot_tx)?;
+        self.decode_progressive_tree_response(req_id, rx, shot_rx, base, timeout)
     }
 
     pub(crate) fn fetch_dirty_screenshot(
