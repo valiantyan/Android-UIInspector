@@ -235,6 +235,37 @@ pub struct PendingAdbExecution {
     pub danger_reason: Option<String>,
 }
 
+pub fn adb_form_params_max_height(viewport_height_px: f32) -> f32 {
+    if !viewport_height_px.is_finite() || viewport_height_px <= 0.0 {
+        return 240.0;
+    }
+    (viewport_height_px - 370.0).clamp(116.0, 280.0)
+}
+
+/// Returns an informational console hint printed right after spawning commands that may pause
+/// silently awaiting an on-device confirmation prompt (such as OEM USB install interceptors).
+pub fn pre_run_hint(args: &[String]) -> Option<&'static str> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(tok, "-s" | "-t" | "-H" | "-P" | "-L" | "--one-device") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match tok {
+            "install" | "install-multiple" | "install-multi-package" => Some(
+                "[system] 正在推送并安装 APK，如设备弹出 USB 安装或授权确认框，请在手机端确认…",
+            ),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub fn extract_saved_binary_path(line: &str) -> Option<PathBuf> {
     if line.starts_with("✓ 已保存二进制输出") {
         let (_, path_part) = line.rsplit_once("）：")?;
@@ -287,16 +318,17 @@ pub fn build_form_execution(
     };
     let display_cmd = format_command_preview(&args);
     let raw_args = strip_leading_serial(&args);
+    let target_serial = if args.first().is_some_and(|a| a == "-s") {
+        serial
+    } else {
+        None
+    };
     Ok(PendingAdbExecution {
         title: spec.title.to_string(),
         args,
         raw_args,
         display_cmd,
-        target_serial: if spec.scope == TargetScope::Host {
-            None
-        } else {
-            serial
-        },
+        target_serial,
         binary_save_dir,
         refreshes_devices: spec.refreshes_devices,
         danger_reason: (spec.danger == DangerLevel::Destructive).then(|| spec.summary.to_string()),
@@ -817,5 +849,41 @@ mod tests {
         let (none, widest_none) = buf.filtered_rows("nonexistent_token");
         assert!(none.is_empty());
         assert_eq!(widest_none, None);
+    }
+
+    #[test]
+    fn adb_form_params_max_height_adapts_across_min_default_and_large_viewports() {
+        // Default 720px window must leave enough room for multi-row forms (push/install/am_start)
+        assert_eq!(adb_form_params_max_height(720.0), 280.0);
+        // Min 480px window must stay >= 116px (push/install unclipped) while preserving console
+        assert_eq!(adb_form_params_max_height(480.0), 116.0);
+        // Mid 600px window scales linearly between bounds
+        assert_eq!(adb_form_params_max_height(600.0), 230.0);
+        // Large/invalid viewports clamp safely
+        assert_eq!(adb_form_params_max_height(1200.0), 280.0);
+        assert_eq!(adb_form_params_max_height(0.0), 240.0);
+        assert_eq!(adb_form_params_max_height(f32::NAN), 240.0);
+    }
+
+    #[test]
+    fn pre_run_hint_emits_device_confirm_guidance_for_install_commands_only() {
+        for cmd in ["install", "install-multiple", "install-multi-package"] {
+            let args = vec!["-s".into(), "DEV1".into(), cmd.into(), "/tmp/a.apk".into()];
+            let hint = pre_run_hint(&args).expect("expected install hint");
+            assert!(hint.contains("手机端确认"));
+        }
+        assert!(pre_run_hint(&["-s".into(), "DEV1".into(), "push".into()]).is_none());
+        assert!(pre_run_hint(&["devices".into(), "-l".into()]).is_none());
+    }
+
+    #[test]
+    fn build_form_execution_clears_target_serial_for_reconnect_offline() {
+        let reconnect = inspector_adb::find_command("reconnect").unwrap();
+        let mut vals = inspector_adb::default_params_for(reconnect, None);
+        vals.insert("mode".into(), "offline".into());
+        let exec = build_form_execution(reconnect, &vals, &[], Some("DEV1".into())).unwrap();
+        assert_eq!(exec.args, vec!["reconnect", "offline"]);
+        assert_eq!(exec.target_serial, None);
+        assert_eq!(exec.display_cmd, "adb reconnect offline");
     }
 }

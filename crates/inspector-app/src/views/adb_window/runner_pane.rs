@@ -1,4 +1,5 @@
 use super::{AdbWindowView, AppContextSnapshot, BottomTab};
+use crate::state::adb_commands::adb_form_params_max_height;
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::theme::{
     GlassBtnKind, GlassPalette, GlassRadius, GlassType, MONO_FONT, glass_chip,
@@ -21,6 +22,7 @@ impl AdbWindowView {
     pub(super) fn render_runner_pane(
         &mut self,
         snap: &AppContextSnapshot,
+        viewport_height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -32,7 +34,7 @@ impl AdbWindowView {
             .flex_col()
             .gap_1p5()
             .child(self.render_raw_cli_card(snap, cx))
-            .child(self.render_form_card(snap, cx))
+            .child(self.render_form_card(snap, viewport_height, cx))
             .child(self.render_console_card(snap, cx))
             .into_any_element()
     }
@@ -97,7 +99,13 @@ impl AdbWindowView {
             .into_any_element()
     }
 
-    fn render_form_card(&self, snap: &AppContextSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_form_card(
+        &self,
+        snap: &AppContextSnapshot,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let params_max_h = adb_form_params_max_height(viewport_height);
         let p = snap.p;
         let spec = self.current_spec();
         let serial = self.effective_serial(snap);
@@ -366,21 +374,31 @@ impl AdbWindowView {
             )
             .children((!flags_row.is_empty() || !field_rows.is_empty()).then(|| {
                 div()
-                    .max_h(px(80.0))
-                    .pr_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .children(
-                        (!flags_row.is_empty())
-                            .then(|| div().flex().flex_wrap().gap_1().children(flags_row)),
+                    .id("adb-form-params-viewport")
+                    .role(Role::Region)
+                    .accessibility_id("adb-form-params-viewport")
+                    .aria_label("命令参数表单")
+                    .w_full()
+                    .child(
+                        div()
+                            .max_h(px(params_max_h))
+                            .pr_2()
+                            .py_0p5()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(
+                                (!flags_row.is_empty())
+                                    .then(|| div().flex().flex_wrap().gap_1().children(flags_row)),
+                            )
+                            .children(
+                                (!field_rows.is_empty()).then(|| {
+                                    div().flex().flex_col().gap_1p5().children(field_rows)
+                                }),
+                            )
+                            .overflow_y_scrollbar()
+                            .id("adb-form-params-scroll"),
                     )
-                    .children(
-                        (!field_rows.is_empty())
-                            .then(|| div().flex().flex_col().gap_1p5().children(field_rows)),
-                    )
-                    .overflow_y_scrollbar()
-                    .id("adb-form-params-scroll")
             }))
             .child(
                 div()
@@ -391,7 +409,6 @@ impl AdbWindowView {
                     .border_1()
                     .border_color(p.border_hairline)
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -403,6 +420,8 @@ impl AdbWindowView {
                             .aria_label(preview_text.clone())
                             .flex_1()
                             .min_w(px(0.0))
+                            .max_h(px(54.0))
+                            .overflow_hidden()
                             .text_size(px(GlassType::BODY))
                             .font_family(MONO_FONT)
                             .text_color(if built.is_ok() {
@@ -414,6 +433,7 @@ impl AdbWindowView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
@@ -543,7 +563,7 @@ impl AdbWindowView {
             .gap_2()
             .child(
                 div()
-                    .w(px(110.0))
+                    .w(px(136.0))
                     .flex_shrink_0()
                     .truncate()
                     .text_xs()
@@ -829,7 +849,7 @@ impl AdbWindowView {
         panel_frame(p)
             .h_auto()
             .flex_1()
-            .min_h(px(96.0))
+            .min_h(px(108.0))
             .min_w(px(0.0))
             .overflow_hidden()
             .p_2()
