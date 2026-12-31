@@ -1,0 +1,36 @@
+[e2e-project] step=wp16-native-ui-unit-tests mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib views::ui -- --nocapture; cargo test --locked -p inspector-app --lib views::theme::tests -- --nocapture; echo '"'"'WP16_AC02_OK'"'"''
+warning: inspector-adb@3.4.1: Android agent probe source `agent-android/src/dev/aui/shell/ShellUiTreeCollector.java` is newer than embedded assets in `assets/agent/`. Run `./scripts/build-agent.sh --if-needed` to refresh embedded probes.
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.32s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/bd35d2b625fa4a65/out/inspector_app-bd35d2b625fa4a65)
+
+running 9 tests
+test views::ui::scrollbar::tests::thumb_geometry_hides_without_overflow_and_clamps_size_and_position ... ok
+test views::ui::scrollbar::tests::thumb_drag_inverse_mapping_roundtrips_and_guards_zero_travel ... ok
+test views::ui::text_input::tests::word_navigation_double_click_selection_and_newline_sanitization ... ok
+test views::ui::text_input::tests::mixed_cjk_ascii_and_emoji_utf8_utf16_cursor_and_selection_never_panic ... ok
+test views::ui::text_input::tests::undo_redo_stack_is_bounded_and_clears_redo_on_new_edit ... ok
+test views::ui::text_input::tests::chinese_pinyin_ime_composition_commit_unmark_and_single_step_undo ... ok
+test views::ui::resizable::tests::handle_drag_clamps_both_panes_to_min_max_and_preserves_total_width ... ok
+test views::ui::text_input::tests::key_command_supports_copy_cut_paste_undo_redo_enter_blur_and_escape_propagation ... ok
+test views::ui::resizable::tests::workspace_split_distributes_widths_at_default_narrow_and_zero_containers ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.00s
+
+warning: inspector-adb@3.4.1: Android agent probe source `agent-android/src/dev/aui/shell/ShellUiTreeCollector.java` is newer than embedded assets in `assets/agent/`. Run `./scripts/build-agent.sh --if-needed` to refresh embedded probes.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/bd35d2b625fa4a65/out/inspector_app-bd35d2b625fa4a65)
+
+running 4 tests
+test views::theme::tests::theme_mode_resolves_explicit_override_and_os_fallback ... ok
+test views::theme::tests::palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders ... ok
+test views::theme::tests::glass_shadow_groups_drop_inset_specular_and_emit_exactly_one_outer_shadow ... ok
+test views::theme::tests::dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.00s
+
+WP16_AC02_OK
+
+[e2e-project] exit_code=0

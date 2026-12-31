@@ -3,12 +3,12 @@ use crate::state::{InspectorApp, PanelMask};
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::property_row::render_property_row;
 use crate::views::theme::{GlassBtnKind, GlassType, glass_subcard};
+use crate::views::ui::ScrollableElement as _;
 use crate::views::{action_btn, panel_frame, spacing_grid};
 use gpui::{
     Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Role,
     StatefulInteractiveElement, Styled, Window, div, px, rgba,
 };
-use gpui_component::scroll::ScrollableElement as _;
 use inspector_protocol::{PropertyGroup, PropertyItem};
 use inspector_source::is_framework_class;
 

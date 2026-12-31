@@ -4,11 +4,11 @@ use crate::views::theme::{
     GlassBtnKind, GlassPalette, GlassType, MONO_FONT, glass_hero_card, glass_subcard,
     theme_toggle_pill, unified_titlebar,
 };
+use crate::views::ui::ScrollableElement as _;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::AdbHealthReport;
 
 const PLATFORM_TOOLS_URL: &str = "https://developer.android.com/tools/releases/platform-tools";

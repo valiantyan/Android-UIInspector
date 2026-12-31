@@ -2,7 +2,6 @@ use super::{InspectorApp, PanelMask, StatusLevel};
 use crate::platform;
 use crate::views::adb_window::AdbWindowView;
 use gpui::{AppContext as _, Context};
-use gpui_component::Root;
 use inspector_adb::{
     AdbCommandHandle, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DangerLevel, DeviceInfo,
     LogLevel, OutputLine, TargetScope, build_command_args, format_command_preview,
@@ -512,6 +511,7 @@ impl InspectorApp {
 
         let app_for_close = app_entity.clone();
         let opening = cx.open_window(options, move |window, cx| {
+            platform::install_accessibility_hit_test_forwarder(window);
             let close_target = app_for_close.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 if platform::hide_window(window) {
@@ -529,8 +529,7 @@ impl InspectorApp {
                 }
             });
             window.activate_window();
-            let view = cx.new(|cx| AdbWindowView::new(app_entity.clone(), window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
+            cx.new(|cx| AdbWindowView::new(app_entity.clone(), window, cx))
         });
 
         let app_for_store = cx.entity();

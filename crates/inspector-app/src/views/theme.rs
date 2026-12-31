@@ -1,9 +1,9 @@
 use gpui::{
-    App, Background, BoxShadow, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    WindowAppearance, WindowControlArea, div, linear_color_stop, linear_gradient, point, px, rgba,
+    App, Background, BoxShadow, ClickEvent, Div, FontWeight, Global, InteractiveElement,
+    IntoElement, ParentElement, Rgba, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, WindowAppearance, WindowControlArea, div, linear_color_stop, linear_gradient,
+    point, px, rgba,
 };
-use gpui_component::{Theme, ThemeMode};
 
 /// Unified monospace font family token across all code, log, URL, and CLI surfaces.
 #[cfg(target_os = "macos")]
@@ -577,44 +577,26 @@ impl GlassPalette {
     }
 }
 
-/// Synchronizes `gpui-component` global theme tokens (inputs, scrollbars, resize handles,
-/// transparent `Root` backdrop) with our Apple Liquid Glass palette.
-pub fn apply_gpui_theme(mode: GlassThemeMode, cx: &mut App) {
-    let gpui_mode = if mode.is_dark() {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    Theme::change(gpui_mode, None, cx);
+/// Native GPUI global holding the active Apple Liquid Glass theme mode for lightweight UI
+/// primitives (inputs, scrollbars, resize handles) across all three windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeState {
+    pub mode: GlassThemeMode,
+}
 
-    let p = mode.palette();
-    Theme::update(cx, |theme| {
-        // Keep Root transparent so macOS NSVisualEffectView behind-window blur stays visible.
-        theme.colors.background = Hsla::from(rgba(0x00000000));
-        theme.colors.foreground = p.text_primary.into();
-        theme.colors.muted_foreground = p.text_secondary.into();
-        theme.colors.border = p.border_hairline.into();
-        theme.colors.input = p.border_strong.into();
-        theme.colors.ring = p.accent.into();
-        theme.colors.primary = p.accent.into();
-        theme.colors.primary_foreground = p.text_on_accent.into();
-        theme.colors.caret = p.accent.into();
-        theme.colors.selection = p.accent_soft_bg.into();
-        theme.colors.drag_border = p.accent.into();
-        theme.colors.scrollbar = Hsla::from(rgba(0x00000000));
-        theme.colors.scrollbar_thumb = if p.is_dark {
-            rgba(0xffffff3d).into()
-        } else {
-            rgba(0x0f172a33).into()
-        };
-        theme.colors.scrollbar_thumb_hover = if p.is_dark {
-            rgba(0xffffff66).into()
-        } else {
-            rgba(0x0f172a54).into()
-        };
-        theme.radius = px(GlassRadius::MD);
-        theme.radius_lg = px(GlassRadius::LG);
-    });
+impl Global for ThemeState {}
+
+/// Returns the active global theme mode, defaulting to Dark before first initialization.
+pub fn current_theme_mode(cx: &App) -> GlassThemeMode {
+    cx.try_global::<ThemeState>()
+        .map(|s| s.mode)
+        .unwrap_or(GlassThemeMode::Dark)
+}
+
+/// Synchronizes the native global theme state read by lightweight GPUI primitives across Main,
+/// Network, and ADB windows.
+pub fn apply_gpui_theme(mode: GlassThemeMode, cx: &mut App) {
+    cx.set_global(ThemeState { mode });
 }
 
 /// Left padding required on macOS when `appears_transparent: true` to clear native traffic lights.

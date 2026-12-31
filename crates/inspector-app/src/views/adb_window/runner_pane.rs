@@ -3,15 +3,13 @@ use crate::views::glass_chrome::glass_empty_state;
 use crate::views::theme::{
     GlassBtnKind, GlassPalette, GlassRadius, GlassType, MONO_FONT, glass_chip,
 };
+use crate::views::ui::{Input, ScrollableElement as _, ScrollbarAxis};
 use crate::views::{action_btn, panel_frame};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
     ParentElement, Role, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, div, px,
     uniform_list,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::Input;
-use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_adb::{
     DangerLevel, OutputLine, OutputStreamKind, ParamKind, TargetScope, build_command_args,
     format_command_preview, strip_leading_serial,

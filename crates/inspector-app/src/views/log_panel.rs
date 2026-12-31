@@ -2,11 +2,11 @@ use crate::state::{InspectorApp, LogFilter, PanelMask};
 use crate::views::action_btn;
 use crate::views::glass_chrome::glass_segment_item;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType, MONO_FONT, glass_segment_track};
+use crate::views::ui::ScrollableElement as _;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, div, px, uniform_list,
 };
-use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::{AdbLogEntry, LogLevel};
 use std::collections::VecDeque;
 use std::sync::Arc;

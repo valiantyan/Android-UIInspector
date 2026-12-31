@@ -2,7 +2,6 @@ use super::{InspectorApp, NetworkSignal, PanelMask, StatusLevel};
 use crate::platform;
 use crate::views::network_window::NetworkWindowView;
 use gpui::{AppContext as _, Context};
-use gpui_component::Root;
 use inspector_adb::{ConnectionMode, LogLevel};
 use inspector_protocol::{NetworkRecord, NetworkState, RequestHeadersStage};
 use std::collections::{HashMap, VecDeque};
@@ -392,6 +391,7 @@ impl InspectorApp {
 
         let app_for_close = app_entity.clone();
         let opening = cx.open_window(options, move |window, cx| {
+            platform::install_accessibility_hit_test_forwarder(window);
             let close_target = app_for_close.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 if platform::hide_window(window) {
@@ -409,8 +409,7 @@ impl InspectorApp {
                 }
             });
             window.activate_window();
-            let view = cx.new(|cx| NetworkWindowView::new(app_entity.clone(), window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
+            cx.new(|cx| NetworkWindowView::new(app_entity.clone(), window, cx))
         });
 
         let app_for_store = cx.entity();

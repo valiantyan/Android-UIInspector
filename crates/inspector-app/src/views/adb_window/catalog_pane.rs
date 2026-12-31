@@ -2,13 +2,11 @@ use super::{AdbWindowView, AppContextSnapshot, CatalogTab};
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::panel_frame;
 use crate::views::theme::{GlassPalette, GlassType, MONO_FONT};
+use crate::views::ui::{Input, ScrollableElement as _};
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba, Role,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::Input;
-use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::{
     AdbCategory, AdbCommandSpec, DangerLevel, all_commands, featured_commands, find_command,
 };

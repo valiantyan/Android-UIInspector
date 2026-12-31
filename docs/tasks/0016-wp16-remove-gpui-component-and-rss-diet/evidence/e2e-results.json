@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0016-wp16-remove-gpui-component-and-rss-diet",
+  "executed_at": "2026-12-31T10:25:17Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "彻底剥离 gpui-component 1.1.0（源码/Cargo.toml/Cargo.lock 0 引用，Cargo.lock 662->593 净减 69 包且 0 新增），architecture.md 与 ADR-0005 已同步，CI=true ./scripts/check-project.sh (--locked) 全绿且全仓 Rust 文件 < 1,000 行"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "原生 GPUI 原语离线单测全绿：中文拼音 IME 组合态/上屏/取消与单步撤销、UTF-8/UTF-16 混排安全选区、剪贴板与有界 Undo/Redo、Enter/Blur/Change 事件、分栏最小/最大宽度夹紧与零宽保护、滚动条几何及双主题 WCAG AA 全部通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "剥离 gpui-component::Root 改用原生原语后，真实 macOS GPUI Metal 窗口 500 节点工作区四阶段验证通过，非活跃 .cached() 防火墙面板重绘仍精确为 0 / 0.00 ms"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "在线 Android 设备（com.example.inspectordemo / .release）10 套核心桌面 E2E 全部 36/36 通过（0 fail / 0 skip / 0 flaky）"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "Release 基线实测通过：二进制 17.73MB（较 WP-00 31.98MB 降 44.6%），冷启/切屏/20x p95 全面加速，剔除 runtime-shaders 49MB 瞬态池后活跃工作区 footprint 降 35% 且稳态空闲 footprint 41MB/55MB（较 WP-00 降 57%/60%），零触碰宿主机 config.json"
+    }
+  ]
+}

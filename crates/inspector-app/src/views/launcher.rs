@@ -4,13 +4,11 @@ use crate::views::theme::{
     GlassBtnKind, GlassRadius, GlassType, glass_hero_card, glass_subcard, theme_toggle_pill,
     unified_titlebar,
 };
+use crate::views::ui::{Input, ScrollableElement as _};
 use gpui::{
     ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::Input;
-use gpui_component::scroll::ScrollableElement as _;
 
 pub fn render(
     app: &InspectorApp,

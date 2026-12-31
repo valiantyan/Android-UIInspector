@@ -23,15 +23,13 @@ use crate::views::theme::{
     GlassBtnKind, GlassPalette, GlassThemeMode, GlassType, glass_chip, glass_segment_track,
     theme_toggle_pill,
 };
+use crate::views::ui::{Input, InputEvent, InputState, ScrollableElement as _};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
     ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
     UniformListScrollHandle, Window, div, list, px,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{NetworkRecord, format_byte_size};
 use std::collections::{HashMap, HashSet};

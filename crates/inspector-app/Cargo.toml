@@ -12,7 +12,6 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 [dependencies]
 async-channel = "2"
 gpui = "0.3.0"
-gpui-component = "1.1.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 inspector-adb.workspace = true

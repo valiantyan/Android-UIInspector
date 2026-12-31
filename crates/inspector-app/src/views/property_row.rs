@@ -3,12 +3,11 @@ use crate::state::properties::{format_editor_value, is_pixel_dimension_key};
 use crate::views::glass_chrome::{glass_icon_btn, glass_segment_item};
 use crate::views::spacing_grid;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType, glass_segment_track};
+use crate::views::ui::Input;
 use gpui::{
     AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::Input;
 use inspector_protocol::{PropertyItem, PropertyValue};
 
 /// Renders a single property row using Click-to-Edit:
