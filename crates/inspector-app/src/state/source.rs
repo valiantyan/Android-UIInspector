@@ -7,8 +7,86 @@ use inspector_source::{
     SourceIndex, SourceLocation, is_framework_class, normalize_fqcn, open_in_ide,
 };
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceRootStatus {
+    Unconfigured,
+    Checking,
+    Valid,
+    Missing,
+}
+
+/// Pure non-blocking cache for `current_project_root().is_dir()` so GPUI `render()` never performs
+/// synchronous filesystem `stat(2)` calls.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SourceRootValidityCache {
+    checked_root: Option<PathBuf>,
+    valid: bool,
+    epoch: u64,
+}
+
+impl SourceRootValidityCache {
+    pub(crate) fn status_for(&self, root: Option<&Path>) -> SourceRootStatus {
+        let Some(root) = root else {
+            return SourceRootStatus::Unconfigured;
+        };
+        if self.checked_root.as_deref() == Some(root) {
+            if self.valid {
+                SourceRootStatus::Valid
+            } else {
+                SourceRootStatus::Missing
+            }
+        } else {
+            SourceRootStatus::Checking
+        }
+    }
+
+    pub(crate) fn begin_check(
+        &mut self,
+        root: Option<&Path>,
+        force: bool,
+    ) -> Option<(PathBuf, u64)> {
+        let Some(root) = root else {
+            self.clear();
+            return None;
+        };
+        if !force && self.checked_root.as_deref() == Some(root) {
+            return None;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        Some((root.to_path_buf(), self.epoch))
+    }
+
+    pub(crate) fn apply_check_result(&mut self, epoch: u64, root: &Path, is_dir: bool) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        let changed = self.checked_root.as_deref() != Some(root) || self.valid != is_dir;
+        self.checked_root = Some(root.to_path_buf());
+        self.valid = is_dir;
+        changed
+    }
+
+    pub(crate) fn mark_valid(&mut self, root: PathBuf) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.checked_root = Some(root);
+        self.valid = true;
+    }
+
+    pub(crate) fn mark_invalid(&mut self, root: &Path) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.checked_root = Some(root.to_path_buf());
+        self.valid = false;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.checked_root = None;
+        self.valid = false;
+    }
+}
 
 impl InspectorApp {
     pub fn current_package_name(&self) -> Option<String> {
@@ -35,40 +113,124 @@ impl InspectorApp {
         None
     }
 
+    pub fn source_root_status(&self) -> SourceRootStatus {
+        let root = self.current_project_root();
+        self.source_root_cache.status_for(root.as_deref())
+    }
+
     pub fn has_valid_source_root(&self) -> bool {
-        self.current_project_root().is_some_and(|p| p.is_dir())
+        self.source_root_status() == SourceRootStatus::Valid
+    }
+
+    pub fn is_source_root_missing(&self) -> bool {
+        self.source_root_status() == SourceRootStatus::Missing
+    }
+
+    pub fn refresh_source_root_validity(&mut self, force: bool, cx: &mut Context<Self>) {
+        let root = self.current_project_root();
+        let Some((path, epoch)) = self.source_root_cache.begin_check(root.as_deref(), force) else {
+            return;
+        };
+        let path_for_bg = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { path_for_bg.is_dir() });
+        cx.spawn(async move |this, cx| {
+            let is_dir = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.current_project_root().as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                if this
+                    .source_root_cache
+                    .apply_check_result(epoch, &path, is_dir)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_installed_ides_async(&mut self, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { inspector_source::detect_installed_ides() });
+        cx.spawn(async move |this, cx| {
+            let ides = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut changed = this.installed_ides != ides;
+                this.installed_ides = ides;
+                if this.source_config.ide_path.is_none()
+                    && let Some(default_ide) = this.installed_ides.first().cloned()
+                {
+                    this.source_config.ide_path = Some(default_ide);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn set_project_root_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let Some(target_pkg) = self.current_package_name() else {
             return;
         };
-        if let Err(msg) = inspector_source::validate_source_root(&dir) {
-            self.set_status(StatusLevel::Error, msg);
-            cx.notify();
-            return;
-        }
-        self.source_config
-            .package_roots
-            .insert(target_pkg.clone(), dir.clone());
-        self.source_config.push_recent_root(dir.clone());
-        self.source_index = None;
-        self.source_index_building_root = None;
-        self.save_source_config(cx);
-        self.prewarm_source_index(dir.clone(), cx);
+        self.source_root_validate_gen = self.source_root_validate_gen.wrapping_add(1);
+        let req_gen = self.source_root_validate_gen;
         self.set_status(
-            StatusLevel::Success,
-            format!("已为 {target_pkg} 关联源码目录: {}", dir.display()),
+            StatusLevel::Info,
+            format!("正在校验源码目录: {}", dir.display()),
         );
         cx.notify();
+
+        let dir_for_bg = dir.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { inspector_source::validate_source_root(&dir_for_bg) });
+        cx.spawn(async move |this, cx| {
+            let validation = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.source_root_validate_gen != req_gen {
+                    return;
+                }
+                if let Err(msg) = validation {
+                    this.set_status(StatusLevel::Error, msg);
+                    cx.notify();
+                    return;
+                }
+                this.source_config
+                    .package_roots
+                    .insert(target_pkg.clone(), dir.clone());
+                this.source_config.push_recent_root(dir.clone());
+                this.source_root_cache.mark_valid(dir.clone());
+                this.source_index = None;
+                this.source_index_building_root = None;
+                this.save_source_config(cx);
+                this.prewarm_source_index(dir.clone(), cx);
+                this.set_status(
+                    StatusLevel::Success,
+                    format!("已为 {target_pkg} 关联源码目录: {}", dir.display()),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn rebuild_source_index(&mut self, cx: &mut Context<Self>) {
+        self.refresh_source_root_validity(true, cx);
         if let Some(root) = self.current_project_root() {
             self.source_index = None;
             self.source_index_building_root = None;
             self.prewarm_source_index(root.clone(), cx);
-            self.status_text = format!("正在重建源码索引: {}", root.display());
+            self.set_status(
+                StatusLevel::Info,
+                format!("正在重建源码索引: {}", root.display()),
+            );
             cx.notify();
         }
     }
@@ -94,7 +256,7 @@ impl InspectorApp {
 
     pub fn pick_project_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current_package_name().is_none() {
-            self.status_text = "请先选择一个 Debug App 再关联源码目录".into();
+            self.set_status(StatusLevel::Warn, "请先选择一个 Debug App 再关联源码目录");
             cx.notify();
             return;
         };
@@ -119,9 +281,10 @@ impl InspectorApp {
     pub fn clear_project_root(&mut self, cx: &mut Context<Self>) {
         if let Some(pkg) = self.current_package_name() {
             self.source_config.package_roots.remove(&pkg);
+            self.source_root_cache.clear();
             self.source_index = None;
             self.save_source_config(cx);
-            self.status_text = format!("已清除 {pkg} 的源码目录关联");
+            self.set_status(StatusLevel::Info, format!("已清除 {pkg} 的源码目录关联"));
             cx.notify();
         }
     }
@@ -140,9 +303,10 @@ impl InspectorApp {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     this.source_config.ide_path = Some(ide_path);
                     this.save_source_config(cx);
-                    this.status_text = format!(
-                        "代码跳转 IDE 已设为 {}",
-                        this.source_config.ide_display_name()
+                    let ide_name = this.source_config.ide_display_name();
+                    this.set_status(
+                        StatusLevel::Success,
+                        format!("代码跳转 IDE 已设为 {ide_name}"),
                     );
                     cx.notify();
                 });
@@ -220,7 +384,10 @@ impl InspectorApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+        let Some(root) = self
+            .current_project_root()
+            .filter(|_| self.has_valid_source_root())
+        else {
             self.set_status(
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
@@ -234,32 +401,48 @@ impl InspectorApp {
         let ide_path = self.source_config.ide_path.clone();
         let ide_name = self.source_config.ide_display_name();
 
-        self.status_text = format!("正在定位 {label_owned} {clean} ...");
+        self.set_status(
+            StatusLevel::Info,
+            format!("正在定位 {label_owned} {clean} ..."),
+        );
         cx.notify();
 
         let task = cx.background_executor().spawn(async move {
+            if !root.is_dir() {
+                return Err(root);
+            }
             let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
             let loc = idx.resolve_class_fqcn(&clean, &label_owned);
             let launch_res = match (&loc, &ide_path) {
                 (Some(l), Some(ide)) => Some(open_in_ide(ide, l)),
                 _ => None,
             };
-            (idx, loc, launch_res, clean, label_owned, ide_name)
+            Ok((idx, loc, launch_res, clean, label_owned, ide_name))
         });
 
         cx.spawn(async move |this, cx| {
-            let (idx, loc, launch_res, clean, label_owned, ide_name) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
-                    this.source_index = Some(idx);
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Err(missing_root) => {
+                    this.source_root_cache.mark_invalid(&missing_root);
+                    this.set_status(
+                        StatusLevel::Warn,
+                        "关联的源码目录已不存在，请在顶栏「源码 ▾」中重新关联",
+                    );
+                    cx.notify();
                 }
-                this.apply_jump_result(
-                    loc,
-                    launch_res,
-                    &ide_name,
-                    format!("未找到 {label_owned} 类 {clean}"),
-                    cx,
-                );
+                Ok((idx, loc, launch_res, clean, label_owned, ide_name)) => {
+                    if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
+                        this.source_index = Some(idx);
+                    }
+                    this.apply_jump_result(
+                        loc,
+                        launch_res,
+                        &ide_name,
+                        format!("未找到 {label_owned} 类 {clean}"),
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -269,7 +452,10 @@ impl InspectorApp {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
-        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+        let Some(root) = self
+            .current_project_root()
+            .filter(|_| self.has_valid_source_root())
+        else {
             self.set_status(
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
@@ -300,10 +486,13 @@ impl InspectorApp {
             .clone()
             .unwrap_or_else(|| node.simple_name.clone());
 
-        self.status_text = format!("正在定位 {hint_name} 源码...");
+        self.set_status(StatusLevel::Info, format!("正在定位 {hint_name} 源码..."));
         cx.notify();
 
         let task = cx.background_executor().spawn(async move {
+            if !root.is_dir() {
+                return Err(root);
+            }
             let idx = cached.unwrap_or_else(|| Arc::new(SourceIndex::build(&root)));
             let anc_refs: Vec<&UiNode> = ancestors.iter().collect();
             let loc = idx
@@ -317,22 +506,32 @@ impl InspectorApp {
                 (Some(l), Some(ide)) => Some(open_in_ide(ide, l)),
                 _ => None,
             };
-            (idx, loc, launch_res, hint_name, ide_name)
+            Ok((idx, loc, launch_res, hint_name, ide_name))
         });
 
         cx.spawn(async move |this, cx| {
-            let (idx, loc, launch_res, hint_name, ide_name) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
-                    this.source_index = Some(idx);
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Err(missing_root) => {
+                    this.source_root_cache.mark_invalid(&missing_root);
+                    this.set_status(
+                        StatusLevel::Warn,
+                        "关联的源码目录已不存在，请在顶栏「源码 ▾」中重新关联",
+                    );
+                    cx.notify();
                 }
-                this.apply_jump_result(
-                    loc,
-                    launch_res,
-                    &ide_name,
-                    format!("未定位到 {hint_name} 的源码（请确认关联目录正确）"),
-                    cx,
-                );
+                Ok((idx, loc, launch_res, hint_name, ide_name)) => {
+                    if this.current_project_root().as_deref() == Some(idx.root.as_path()) {
+                        this.source_index = Some(idx);
+                    }
+                    this.apply_jump_result(
+                        loc,
+                        launch_res,
+                        &ide_name,
+                        format!("未定位到 {hint_name} 的源码（请确认关联目录正确）"),
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -342,14 +541,14 @@ impl InspectorApp {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
-        let Some(root) = self.current_project_root().filter(|p| p.is_dir()) else {
+        if !self.has_valid_source_root() {
             self.set_status(
                 StatusLevel::Warn,
                 "未关联有效源码目录，无法跳转代码；可在顶栏「源码 ▾」中按需关联",
             );
             cx.notify();
             return;
-        };
+        }
 
         // Prefer non-framework custom class -> enclosing Fragment -> enclosing Window
         let target_fqcn = if !is_framework_class(&node.class_name) {
@@ -361,11 +560,13 @@ impl InspectorApp {
         };
 
         let Some(fqcn) = target_fqcn else {
-            self.status_text = "当前选中节点为系统控件，无对应项目类定义".into();
+            self.set_status(
+                StatusLevel::Warn,
+                "当前选中节点为系统控件，无对应项目类定义",
+            );
             cx.notify();
             return;
         };
-        let _ = root;
         self.jump_to_fqcn(&fqcn, "Class", window, cx);
     }
 
@@ -378,31 +579,40 @@ impl InspectorApp {
         cx: &mut Context<Self>,
     ) {
         let Some(loc) = loc else {
-            self.status_text = not_found_msg;
+            self.set_status(StatusLevel::Warn, not_found_msg);
             cx.notify();
             return;
         };
         match launch_res {
             None => {
-                self.status_text = format!(
-                    "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择（定位路径: {}:{}）",
-                    loc.path.display(),
-                    loc.line
+                self.set_status(
+                    StatusLevel::Warn,
+                    format!(
+                        "尚未选择跳转 IDE，请点击顶部 IDE 按钮选择（定位路径: {}:{}）",
+                        loc.path.display(),
+                        loc.line
+                    ),
                 );
             }
             Some(Ok(())) => {
-                self.status_text = format!(
-                    "已唤起 {ide_name} → {}:{} ({})",
-                    loc.path.file_name().unwrap_or_default().to_string_lossy(),
-                    loc.line,
-                    loc.reason
+                self.set_status(
+                    StatusLevel::Success,
+                    format!(
+                        "已唤起 {ide_name} → {}:{} ({})",
+                        loc.path.file_name().unwrap_or_default().to_string_lossy(),
+                        loc.line,
+                        loc.reason
+                    ),
                 );
             }
             Some(Err(e)) => {
-                self.status_text = format!(
-                    "唤起 IDE 失败: {e}（定位路径: {}:{}）",
-                    loc.path.display(),
-                    loc.line
+                self.set_status(
+                    StatusLevel::Error,
+                    format!(
+                        "唤起 IDE 失败: {e}（定位路径: {}:{}）",
+                        loc.path.display(),
+                        loc.line
+                    ),
                 );
             }
         }
@@ -557,5 +767,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn source_root_cache_avoids_render_stat_and_rejects_stale_async_checks() {
+        let dir = std::env::temp_dir().join(format!("aui_src_cache_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut cache = SourceRootValidityCache::default();
+        assert_eq!(cache.status_for(None), SourceRootStatus::Unconfigured);
+        assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Checking);
+
+        let (p1, g1) = cache.begin_check(Some(&dir), false).expect("starts check");
+        assert_eq!(p1, dir);
+        assert!(cache.apply_check_result(g1, &dir, true));
+        assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Valid);
+        // Non-forced repeat check is a no-op once cached.
+        assert!(cache.begin_check(Some(&dir), false).is_none());
+
+        // Delete dir on disk: cached status MUST NOT re-stat until an explicit async refresh runs.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Valid);
+
+        // Forced refresh detects deletion; stale generation result is ignored.
+        let (_, g2) = cache.begin_check(Some(&dir), true).expect("forced check");
+        assert!(!cache.apply_check_result(g1, &dir, true));
+        assert!(cache.apply_check_result(g2, &dir, dir.is_dir()));
+        assert_eq!(cache.status_for(Some(&dir)), SourceRootStatus::Missing);
+
+        cache.clear();
+        assert_eq!(cache.status_for(None), SourceRootStatus::Unconfigured);
     }
 }

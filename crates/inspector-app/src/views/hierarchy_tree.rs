@@ -334,7 +334,7 @@ pub fn render(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl In
 
     let app_entity = cx.entity();
     let hover_entity = app.canvas_hover.clone();
-    let dirty_nodes = Arc::new(app.dirty_nodes.clone());
+    let dirty_nodes = Arc::clone(&app.dirty_nodes);
     let items_for_list = items.clone();
 
     let tree_list_el: AnyElement = if !query.is_empty() && match_count == 0 {
@@ -1160,5 +1160,140 @@ mod tests {
         let mut icon = mk(9, "ImageView", None, vec![]);
         icon.content_desc = Some("Back Button".into());
         assert!(node_matches(&icon, "back button"));
+    }
+
+    #[test]
+    fn quick_filters_collapse_and_hide_invisible_nodes_accurately() {
+        let mut custom = mk(10, "PriceBadgeView", Some("badge"), vec![]);
+        custom.kind = NodeKind::CustomView;
+        custom.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 40,
+        };
+
+        let mut compose = mk(11, "BuyButton", Some("cta_buy"), vec![]);
+        compose.kind = NodeKind::ComposeNode;
+        compose.bounds = Rect {
+            left: 0,
+            top: 50,
+            right: 200,
+            bottom: 110,
+        };
+
+        let mut zero_w = mk(12, "Divider", Some("line"), vec![]);
+        zero_w.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 20,
+        };
+
+        let mut hidden_custom = mk(13, "HiddenCustom", Some("secret"), vec![]);
+        hidden_custom.kind = NodeKind::CustomView;
+        hidden_custom.visible = false;
+        hidden_custom.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 50,
+            bottom: 50,
+        };
+
+        let mut group = mk(
+            2,
+            "LinearLayout",
+            Some("container"),
+            vec![custom, compose, zero_w, hidden_custom],
+        );
+        group.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        };
+        let mut root = mk(1, "FrameLayout", None, vec![group]);
+        root.bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        };
+
+        // 1. Custom filter + hide_invisible skips hidden_custom (#13)
+        let mut rows = Vec::new();
+        collect_window_rows_filtered(
+            &root,
+            &HashSet::new(),
+            "",
+            true,
+            TreeQuickFilter::Custom,
+            &mut rows,
+        );
+        let custom_ids: Vec<(u64, bool)> = rows
+            .iter()
+            .map(|r| (r.node.node_id, r.is_direct_match))
+            .collect();
+        assert_eq!(custom_ids, vec![(1, false), (2, false), (10, true)]);
+
+        // 2. Compose filter keeps only ComposeNode (#11) + ancestors
+        rows.clear();
+        collect_window_rows_filtered(
+            &root,
+            &HashSet::new(),
+            "",
+            false,
+            TreeQuickFilter::Compose,
+            &mut rows,
+        );
+        let compose_ids: Vec<(u64, bool)> = rows
+            .iter()
+            .map(|r| (r.node.node_id, r.is_direct_match))
+            .collect();
+        assert_eq!(compose_ids, vec![(1, false), (2, false), (11, true)]);
+
+        // 3. ZeroSize filter keeps only width==0 or height==0 (#12) + ancestors
+        rows.clear();
+        collect_window_rows_filtered(
+            &root,
+            &HashSet::new(),
+            "",
+            false,
+            TreeQuickFilter::ZeroSize,
+            &mut rows,
+        );
+        let zero_ids: Vec<(u64, bool)> = rows
+            .iter()
+            .map(|r| (r.node.node_id, r.is_direct_match))
+            .collect();
+        assert_eq!(zero_ids, vec![(1, false), (2, false), (12, true)]);
+
+        // 4. Combined quick filter + query uses AND semantics
+        rows.clear();
+        collect_window_rows_filtered(
+            &root,
+            &HashSet::new(),
+            "cta_buy",
+            false,
+            TreeQuickFilter::Custom,
+            &mut rows,
+        );
+        assert!(rows.is_empty());
+        collect_window_rows_filtered(
+            &root,
+            &HashSet::new(),
+            "cta_buy",
+            false,
+            TreeQuickFilter::Compose,
+            &mut rows,
+        );
+        assert_eq!(rows.last().unwrap().node.node_id, 11);
+
+        // 5. Normal flatten respects collapsed nodes and hide_invisible
+        rows.clear();
+        let collapsed = HashSet::from([2u64]);
+        collect_window_rows_filtered(&root, &collapsed, "", true, TreeQuickFilter::All, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].collapsed && rows[1].has_children);
     }
 }

@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0004-wp03-startup-curl-and-streaming-export",
+  "executed_at": "2026-12-30T13:32:42Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Release 实机基线复测通过（在线模拟器公开包 NowInAndroid 冷/热启、工作区切屏、20×快照与宿主 footprint/RSS 全部落盘且宿主机 config.json 零污染）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "零 DOM 流式 JSON 美化器与零分配 write_curl_to 单元测试全绿（含嵌套/转义/Unicode/畸形回退/2MB 有界预览与 WP-02 字节一致校验）"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Release 模式 2MB POST JSON cURL 有界虚拟化预览主线程构建耗时 < 1 ms、行数/常数 DOM 上界及 >64KB 异步复制判断全绿"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "独立 CountingAlloc 全局分配器 16×2MB 满载流式导出实测 TXT < 256 KiB、Excel < 2 MiB、JSON < 6 MiB，且 .xlsx sheet1.xml 5 列表头/内容、JSON 5 字段与 USERPROFILE 回退全绿"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "全量项目质量门禁（SourceRootValidityCache 非渲染期缓存单测、全量 Rust 单测、Host-JVM 自测、LOC 基线、版本同步、rustfmt、clippy）全部通过"
+    }
+  ]
+}

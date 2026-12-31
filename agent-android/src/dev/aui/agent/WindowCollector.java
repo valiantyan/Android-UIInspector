@@ -14,10 +14,10 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.TextView;
+import android.util.Log;
 
 import org.json.JSONException;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -30,7 +30,12 @@ import java.util.List;
 import java.util.Map;
 
 public final class WindowCollector {
+    private static final String TAG = "AuiAgent";
     private static final int MAX_TOTAL_NODES = 1500;
+    private static volatile int lastTotalViewNodes = 0;
+    private static volatile int lastFastPathHits = 0;
+    private static volatile int lastFastPathVerifyMismatches = 0;
+    private static volatile boolean firstFastPathVerified = false;
     private static final byte[] K_PKG = FastJsonWriter.keyBytes("package_name");
     private static final byte[] K_PID = FastJsonWriter.keyBytes("pid");
     private static final byte[] K_SW = FastJsonWriter.keyBytes("screen_width");
@@ -64,10 +69,17 @@ public final class WindowCollector {
     private static volatile Method currentActivityThreadMethod = null;
     private static volatile Field mActivitiesField = null;
 
-    /** ByteArrayOutputStream exposing its backing buffer to avoid full copies on frame write. */
-    public static final class ExposedBaos extends ByteArrayOutputStream {
+    /**
+     * Lock-free expandable byte buffer exposing its backing array and supporting prefix
+     * reservation so snapshot serialization avoids 80k–420k synchronized ByteArrayOutputStream
+     * monitor ops and eliminates the snapBaos -> frameBaos full-frame copy.
+     */
+    public static final class ExposedBaos {
+        private byte[] buf;
+        private int count;
+
         public ExposedBaos(int initialCapacity) {
-            super(initialCapacity);
+            this.buf = new byte[Math.max(initialCapacity, 64)];
         }
 
         public byte[] buffer() {
@@ -77,6 +89,115 @@ public final class WindowCollector {
         public int length() {
             return count;
         }
+
+        public int capacity() {
+            return buf.length;
+        }
+
+        public void reset() {
+            count = 0;
+        }
+
+        /** Resets the write cursor to {@code reserveBytes} so the caller can prepend a header in-place. */
+        public void resetWithReserve(int reserveBytes) {
+            int n = Math.max(0, reserveBytes);
+            if (n > buf.length) {
+                grow(n);
+            }
+            count = n;
+        }
+
+        /** Resets count to 0 and drops oversized backing arrays above {@code maxRetainedBytes}. */
+        public void shrinkIfOversized(int maxRetainedBytes, int resetCapacity) {
+            count = 0;
+            if (buf.length > maxRetainedBytes) {
+                buf = new byte[Math.max(resetCapacity, 64)];
+            }
+        }
+
+        public void write(int b) {
+            int c = count;
+            if (c >= buf.length) {
+                grow(c + 1);
+            }
+            buf[c] = (byte) b;
+            count = c + 1;
+        }
+
+        public void write(byte[] src, int off, int len) {
+            if (len <= 0) return;
+            int c = count;
+            int next = c + len;
+            if (next > buf.length) {
+                grow(next);
+            }
+            System.arraycopy(src, off, buf, c, len);
+            count = next;
+        }
+
+        public void write(byte[] src) {
+            write(src, 0, src.length);
+        }
+
+        private void grow(int minCap) {
+            int oldCap = buf.length;
+            int newCap = oldCap + (oldCap >> 1);
+            if (newCap < minCap) {
+                newCap = minCap;
+            }
+            buf = Arrays.copyOf(buf, newCap);
+        }
+    }
+
+    public static int getLastTotalViewNodes() {
+        return lastTotalViewNodes;
+    }
+
+    public static int getLastFastPathHits() {
+        return lastFastPathHits;
+    }
+
+    public static int getLastFastPathVerifyMismatches() {
+        return lastFastPathVerifyMismatches;
+    }
+
+    /** Re-arms the one-shot per-session fast-path coordinate parity check on new client connect. */
+    static void resetFastPathVerification() {
+        firstFastPathVerified = false;
+    }
+
+    /** Pure O(1) child origin helper shared with Host-JVM regression tests. */
+    static int[] computeFastChildOrigin(
+            int parentScreenX,
+            int parentScreenY,
+            int parentScrollX,
+            int parentScrollY,
+            int childLeft,
+            int childTop
+    ) {
+        return new int[]{
+                parentScreenX + childLeft - parentScrollX,
+                parentScreenY + childTop - parentScrollY
+        };
+    }
+
+    /** Pure clipped visibility check matching View.getGlobalVisibleRect under identity transforms. */
+    static boolean isClippedRectVisible(
+            int locX,
+            int locY,
+            int width,
+            int height,
+            int clipL,
+            int clipT,
+            int clipR,
+            int clipB
+    ) {
+        if (width <= 0 || height <= 0) return false;
+        int visL = Math.max(locX, clipL);
+        int visT = Math.max(locY, clipT);
+        int visR = Math.min(locX + width, clipR);
+        int visB = Math.min(locY + height, clipB);
+        return visR > visL && visB > visT;
     }
 
     private WindowCollector() {}
@@ -288,7 +409,22 @@ public final class WindowCollector {
             long propertyNodeId,
             ExposedBaos out
     ) throws IOException, JSONException {
-        out.reset();
+        collectSnapshotBodyToBaos(ctx, includeProperties, propertyNodeId, out, 0);
+    }
+
+    /**
+     * Streams Snapshot JSON into {@code out} after reserving {@code reservePrefixBytes} at index 0
+     * so {@link AgentEntry} can prepend the envelope prefix in-place without copying the frame.
+     */
+    public static void collectSnapshotBodyToBaos(
+            WindowContext ctx,
+            boolean includeProperties,
+            long propertyNodeId,
+            ExposedBaos out,
+            int reservePrefixBytes
+    ) throws IOException, JSONException {
+        NodeRegistry.expungeStale();
+        out.resetWithReserve(reservePrefixBytes);
         Application app = ctx.app;
         String pkg = app != null ? app.getPackageName() : "unknown";
         DisplayMetrics dm = app != null
@@ -296,8 +432,11 @@ public final class WindowCollector {
                 : new DisplayMetrics();
 
         int[] scratchLoc = new int[2];
+        int[] verifyLoc = firstFastPathVerified ? null : new int[2];
         Rect scratchRect = new Rect();
         int[] budget = new int[]{MAX_TOTAL_NODES};
+        // [0]=totalViewNodes, [1]=fastPathHits, [2]=verifyMismatches
+        int[] fastPathStats = new int[3];
         long screenArea = (long) ctx.realSize[0] * (long) ctx.realSize[1];
 
         FastJsonWriter w = new FastJsonWriter(out);
@@ -315,10 +454,23 @@ public final class WindowCollector {
             if (budget[0] <= 0) break;
             writeWindowNode(
                     w, root, ctx.decorToActivity, ctx.dialogDecorToClass, ctx.fragmentMap,
-                    budget, includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
+                    budget, includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                    screenArea, fastPathStats);
         }
         w.endArray();
         w.endObject();
+
+        lastTotalViewNodes = fastPathStats[0];
+        lastFastPathHits = fastPathStats[1];
+        if (verifyLoc != null && fastPathStats[0] > 0) {
+            lastFastPathVerifyMismatches = fastPathStats[2];
+            firstFastPathVerified = true;
+            int pct = (fastPathStats[1] * 100) / fastPathStats[0];
+            try {
+                Log.i(TAG, "Snapshot fastPath=" + fastPathStats[1] + "/" + fastPathStats[0]
+                        + " (" + pct + "%) verifyMismatches=" + fastPathStats[2]);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void writeWindowNode(
@@ -331,12 +483,19 @@ public final class WindowCollector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
+            int[] verifyLoc,
             Rect scratchRect,
-            long screenArea
+            long screenArea,
+            int[] fastPathStats
     ) throws IOException, JSONException {
         root.getLocationOnScreen(scratchLoc);
         int left = scratchLoc[0];
         int top = scratchLoc[1];
+        boolean rootClipOk = root.getGlobalVisibleRect(scratchRect);
+        int clipL = rootClipOk ? scratchRect.left : 0;
+        int clipT = rootClipOk ? scratchRect.top : 0;
+        int clipR = rootClipOk ? scratchRect.right : 0;
+        int clipB = rootClipOk ? scratchRect.bottom : 0;
         Activity matchedActivity = decorToActivity.get(root);
         String matchedDialogClass = dialogDecorToClass.get(root);
         String kind = classifyWindowKind(root, matchedActivity, matchedDialogClass);
@@ -355,8 +514,20 @@ public final class WindowCollector {
         w.key(K_ROOT);
         writeViewNode(
                 w, root, fragmentMap, 0, budget, includeProperties, propertyNodeId,
-                scratchLoc, scratchRect, 0, 0, 0, 0, true, true, screenArea);
+                scratchLoc, verifyLoc, scratchRect, left, top, 0, 0, false, true,
+                clipL, clipT, clipR, clipB, screenArea, fastPathStats);
         w.endObject();
+    }
+
+    private static boolean isIdentityTransform(View view) {
+        return view.getTranslationX() == 0f
+                && view.getTranslationY() == 0f
+                && view.getScaleX() == 1f
+                && view.getScaleY() == 1f
+                && view.getRotation() == 0f
+                && view.getRotationX() == 0f
+                && view.getRotationY() == 0f
+                && view.getAnimation() == null;
     }
 
     static void writeViewNode(
@@ -368,6 +539,7 @@ public final class WindowCollector {
             boolean includeProperties,
             long propertyNodeId,
             int[] scratchLoc,
+            int[] verifyLoc,
             Rect scratchRect,
             int parentScreenX,
             int parentScreenY,
@@ -375,26 +547,40 @@ public final class WindowCollector {
             int parentScrollY,
             boolean parentTransformed,
             boolean parentVisible,
-            long screenArea
+            int clipL,
+            int clipT,
+            int clipR,
+            int clipB,
+            long screenArea,
+            int[] fastPathStats
     ) throws IOException, JSONException {
         budget[0]--;
-        boolean hasIdentity = !parentTransformed
-                && depth > 0
-                && view.getTranslationX() == 0f
-                && view.getTranslationY() == 0f
-                && view.getScaleX() == 1f
-                && view.getScaleY() == 1f
-                && view.getRotation() == 0f
-                && view.getRotationX() == 0f
-                && view.getRotationY() == 0f
-                && view.getAnimation() == null;
+        if (fastPathStats != null) {
+            fastPathStats[0]++;
+        }
+        boolean selfIdentity = isIdentityTransform(view);
+        boolean hasIdentity = !parentTransformed && depth > 0 && selfIdentity;
         int locX;
         int locY;
         boolean childTransformed;
-        if (hasIdentity) {
+        if (depth == 0) {
+            // Root origin already fetched once in writeWindowNode; activate O(1) fast path for children
+            locX = parentScreenX;
+            locY = parentScreenY;
+            childTransformed = !selfIdentity;
+        } else if (hasIdentity) {
             locX = parentScreenX + view.getLeft() - parentScrollX;
             locY = parentScreenY + view.getTop() - parentScrollY;
             childTransformed = false;
+            if (fastPathStats != null) {
+                fastPathStats[1]++;
+                if (verifyLoc != null) {
+                    view.getLocationOnScreen(verifyLoc);
+                    if (verifyLoc[0] != locX || verifyLoc[1] != locY) {
+                        fastPathStats[2]++;
+                    }
+                }
+            }
         } else {
             view.getLocationOnScreen(scratchLoc);
             locX = scratchLoc[0];
@@ -412,7 +598,7 @@ public final class WindowCollector {
         int vh = view.getHeight();
         int bw;
         int bh;
-        if (hasIdentity) {
+        if (hasIdentity || (depth == 0 && selfIdentity)) {
             bw = vw;
             bh = vh;
         } else {
@@ -422,15 +608,33 @@ public final class WindowCollector {
             bh = Math.round(vh * Math.abs(sy));
         }
 
+        Rect ownClip = (!childTransformed) ? view.getClipBounds() : null;
         boolean selfVisible = parentVisible
                 && view.getVisibility() == View.VISIBLE
                 && view.getAlpha() > 0f;
-        boolean visible = selfVisible
-                && bw > 0
-                && bh > 0
-                && view.getGlobalVisibleRect(scratchRect)
-                && scratchRect.width() > 0
-                && scratchRect.height() > 0;
+        boolean visible;
+        if (hasIdentity) {
+            int effClipL = clipL;
+            int effClipT = clipT;
+            int effClipR = clipR;
+            int effClipB = clipB;
+            if (ownClip != null) {
+                effClipL = Math.max(effClipL, locX + ownClip.left);
+                effClipT = Math.max(effClipT, locY + ownClip.top);
+                effClipR = Math.min(effClipR, locX + ownClip.right);
+                effClipB = Math.min(effClipB, locY + ownClip.bottom);
+            }
+            visible = selfVisible && isClippedRectVisible(locX, locY, bw, bh, effClipL, effClipT, effClipR, effClipB);
+        } else if (depth == 0) {
+            visible = selfVisible && bw > 0 && bh > 0 && clipR > clipL && clipB > clipT;
+        } else {
+            visible = selfVisible
+                    && bw > 0
+                    && bh > 0
+                    && view.getGlobalVisibleRect(scratchRect)
+                    && scratchRect.width() > 0
+                    && scratchRect.height() > 0;
+        }
 
         int childCount = (view instanceof ViewGroup) ? ((ViewGroup) view).getChildCount() : 0;
         boolean isLeaf = childCount == 0 && !meta.isComposeHost;
@@ -446,8 +650,7 @@ public final class WindowCollector {
         if (view instanceof TextView) {
             CharSequence t = ((TextView) view).getText();
             if (t != null && t.length() > 0) {
-                String s = t.toString();
-                w.key(K_TEXT).value(s.length() > 40 ? s.substring(0, 40) + "…" : s);
+                w.key(K_TEXT).valueTruncated(t, 40);
             }
         }
         CharSequence desc = view.getContentDescription();
@@ -479,12 +682,34 @@ public final class WindowCollector {
                 embeddedInterop = Collections.newSetFromMap(new IdentityHashMap<>());
                 ComposeInspector.writeComposeChildren(
                         w, view, locX, locY, fragmentMap, embeddedInterop, depth, budget,
-                        includeProperties, propertyNodeId, scratchLoc, scratchRect, screenArea);
+                        includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect, screenArea, fastPathStats);
             }
             if (childCount > 0) {
                 ViewGroup vg = (ViewGroup) view;
                 int myScrollX = childTransformed ? 0 : vg.getScrollX();
                 int myScrollY = childTransformed ? 0 : vg.getScrollY();
+                int childClipL = clipL;
+                int childClipT = clipT;
+                int childClipR = clipR;
+                int childClipB = clipB;
+                if (!childTransformed) {
+                    if (vg.getClipChildren()) {
+                        if (locX > childClipL) childClipL = locX;
+                        if (locY > childClipT) childClipT = locY;
+                        if (locX + bw < childClipR) childClipR = locX + bw;
+                        if (locY + bh < childClipB) childClipB = locY + bh;
+                    }
+                    if (ownClip != null) {
+                        int cl = locX + ownClip.left;
+                        int ct = locY + ownClip.top;
+                        int cr = locX + ownClip.right;
+                        int cb = locY + ownClip.bottom;
+                        if (cl > childClipL) childClipL = cl;
+                        if (ct > childClipT) childClipT = ct;
+                        if (cr < childClipR) childClipR = cr;
+                        if (cb < childClipB) childClipB = cb;
+                    }
+                }
                 boolean needsZSort = false;
                 float prevZ = Float.NEGATIVE_INFINITY;
                 for (int i = 0; i < childCount; i++) {
@@ -508,16 +733,18 @@ public final class WindowCollector {
                     for (int i = 0; i < n && budget[0] > 0; i++) {
                         if (embeddedInterop != null && embeddedInterop.contains(sorted[i])) continue;
                         writeViewNode(w, sorted[i], fragmentMap, depth + 1, budget,
-                                includeProperties, propertyNodeId, scratchLoc, scratchRect,
-                                locX, locY, myScrollX, myScrollY, childTransformed, selfVisible, screenArea);
+                                includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                                locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
+                                childClipL, childClipT, childClipR, childClipB, screenArea, fastPathStats);
                     }
                 } else {
                     for (int i = 0; i < childCount && budget[0] > 0; i++) {
                         View child = vg.getChildAt(i);
                         if (child != null && (embeddedInterop == null || !embeddedInterop.contains(child))) {
                             writeViewNode(w, child, fragmentMap, depth + 1, budget,
-                                    includeProperties, propertyNodeId, scratchLoc, scratchRect,
-                                    locX, locY, myScrollX, myScrollY, childTransformed, selfVisible, screenArea);
+                                    includeProperties, propertyNodeId, scratchLoc, verifyLoc, scratchRect,
+                                    locX, locY, myScrollX, myScrollY, childTransformed, selfVisible,
+                                    childClipL, childClipT, childClipR, childClipB, screenArea, fastPathStats);
                         }
                     }
                 }
@@ -619,14 +846,17 @@ public final class WindowCollector {
             Map<View, String> dialogDecorToClass,
             Map<View, Window> dialogDecorToWindow
     ) {
-        for (Activity act : decorToActivity.values()) {
-            collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
-        }
+        // Scan only Activities backing currently visible window roots (skip stopped backstack Activities)
+        IdentityHashMap<Activity, Boolean> scanned = new IdentityHashMap<>();
         for (View root : roots) {
             if (root == null) continue;
-            Activity act = unwrapActivity(root.getContext());
-            if (act != null && !decorToActivity.containsValue(act)) {
+            Activity act = decorToActivity.get(root);
+            if (act != null && scanned.put(act, Boolean.TRUE) == null) {
                 collectFragmentsForActivity(act, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
+            }
+            Activity ctxAct = unwrapActivity(root.getContext());
+            if (ctxAct != null && scanned.put(ctxAct, Boolean.TRUE) == null) {
+                collectFragmentsForActivity(ctxAct, fragmentMap, dialogDecorToClass, dialogDecorToWindow);
             }
         }
     }

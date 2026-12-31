@@ -162,15 +162,21 @@ public final class ScreenCapturer {
     }
 
     public static final class PendingCopy {
+        private static final int STATE_PENDING = 0;
+        private static final int STATE_FINISHED = 1;
+        private static final int STATE_TIMED_OUT = 2;
+
         final Bitmap bitmap;
         final CountDownLatch latch;
         final AtomicInteger result;
+        final AtomicInteger state;
         final long startNanos;
 
-        PendingCopy(Bitmap bitmap, CountDownLatch latch, AtomicInteger result, long startNanos) {
+        PendingCopy(Bitmap bitmap, CountDownLatch latch, AtomicInteger result, AtomicInteger state, long startNanos) {
             this.bitmap = bitmap;
             this.latch = latch;
             this.result = result;
+            this.state = state;
             this.startNanos = startNanos;
         }
 
@@ -181,9 +187,24 @@ public final class ScreenCapturer {
                 if (latch.await(remainingMs, TimeUnit.MILLISECONDS)) {
                     return result.get();
                 }
-                return COPY_TIMED_OUT;
+                if (state.compareAndSet(STATE_PENDING, STATE_TIMED_OUT)) {
+                    return COPY_TIMED_OUT;
+                }
+                // Callback raced and completed right as timeout expired; caller retains ownership
+                return result.get();
             } catch (Throwable ignored) {
+                if (state.compareAndSet(STATE_PENDING, STATE_TIMED_OUT)) {
+                    return COPY_TIMED_OUT;
+                }
                 return COPY_UNAVAILABLE;
+            }
+        }
+
+        void abandon() {
+            if (!state.compareAndSet(STATE_PENDING, STATE_TIMED_OUT)) {
+                if (!bitmap.isRecycled()) {
+                    bitmap.recycle();
+                }
             }
         }
     }
@@ -192,6 +213,40 @@ public final class ScreenCapturer {
         int dstW = Math.max(1, Math.round(target.width * plan.scale));
         int dstH = Math.max(1, Math.round(target.height * plan.scale));
         return target.left == 0 && target.top == 0 && dstW == plan.outW && dstH == plan.outH;
+    }
+
+    private static PendingCopy dispatchPixelCopy(WindowTarget target, Bitmap dstBitmap) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return null;
+        }
+        if (target.window == null && (target.surface == null || !target.surface.isValid())) {
+            return null;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
+        AtomicInteger state = new AtomicInteger(PendingCopy.STATE_PENDING);
+        try {
+            Handler handler = getPixelCopyHandler();
+            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
+                copyResult.set(result);
+                boolean callerStillWaiting = state.compareAndSet(
+                        PendingCopy.STATE_PENDING, PendingCopy.STATE_FINISHED);
+                latch.countDown();
+                if (!callerStillWaiting && !dstBitmap.isRecycled()) {
+                    // Caller already timed out/abandoned; recycle late Bitmap safely off-main-thread
+                    dstBitmap.recycle();
+                }
+            };
+            long startNanos = System.nanoTime();
+            if (target.window != null) {
+                PixelCopy.request(target.window, dstBitmap, listener, handler);
+            } else {
+                PixelCopy.request(target.surface, dstBitmap, listener, handler);
+            }
+            return new PendingCopy(dstBitmap, latch, copyResult, state, startNanos);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     /**
@@ -210,28 +265,14 @@ public final class ScreenCapturer {
             return null;
         }
         Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
-        try {
-            Handler handler = getPixelCopyHandler();
-            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
-                copyResult.set(result);
-                latch.countDown();
-            };
-            long startNanos = System.nanoTime();
-            if (primary.window != null) {
-                PixelCopy.request(primary.window, direct, listener, handler);
-            } else {
-                PixelCopy.request(primary.surface, direct, listener, handler);
-            }
-            return new PendingCopy(direct, latch, copyResult, startNanos);
-        } catch (Throwable ignored) {
+        PendingCopy pending = dispatchPixelCopy(primary, direct);
+        if (pending == null) {
             returnPooledBitmap(direct);
-            return null;
         }
+        return pending;
     }
 
-    /** Executes remaining PixelCopy & overlay compositing off the main thread without copying primary. */
+    /** Executes remaining PixelCopy (dispatched in parallel) & overlay compositing off the main thread. */
     public static byte[] executePlanOffMainThread(CapturePlan plan, PendingCopy pendingPrimary) {
         Bitmap composite;
         int startIndex = 0;
@@ -245,21 +286,33 @@ public final class ScreenCapturer {
                     return compressAndReturn(composite);
                 }
             } else if (status == COPY_TIMED_OUT) {
-                // Never reuse or recycle while an async PixelCopy may still write to it
+                // Async callback will recycle pendingPrimary.bitmap once PixelCopy settles
                 return null;
             } else {
+                // Do not retry PixelCopy on primary after a non-timeout failure; use software draw directly
                 composite = pendingPrimary.bitmap;
                 composite.eraseColor(Color.BLACK);
+                Canvas primaryCanvas = new Canvas(composite);
+                if (!drawRootSoftwareFallback(composite, primaryCanvas, plan.targets.get(0), plan.scale)) {
+                    return null;
+                }
+                startIndex = 1;
+                if (plan.targets.size() == 1) {
+                    return compressAndReturn(composite);
+                }
             }
         } else if (plan.targets.size() == 1 && isFullCanvasTarget(plan.targets.get(0), plan)) {
             WindowTarget target = plan.targets.get(0);
             Bitmap direct = acquirePooledBitmap(plan.outW, plan.outH);
-            int status = tryPixelCopyInto(target, direct);
-            if (status == PixelCopy.SUCCESS) {
-                return compressAndReturn(direct);
-            }
-            if (status == COPY_TIMED_OUT) {
-                return null;
+            PendingCopy pending = dispatchPixelCopy(target, direct);
+            if (pending != null) {
+                int status = pending.awaitStatus();
+                if (status == PixelCopy.SUCCESS) {
+                    return compressAndReturn(direct);
+                }
+                if (status == COPY_TIMED_OUT) {
+                    return null;
+                }
             }
             direct.eraseColor(Color.BLACK);
             Canvas canvas = new Canvas(direct);
@@ -272,29 +325,58 @@ public final class ScreenCapturer {
             composite.eraseColor(Color.BLACK);
         }
 
+        int remaining = plan.targets.size() - startIndex;
+        PendingCopy[] overlayCopies = new PendingCopy[Math.max(0, remaining)];
+        int[] overlayLefts = new int[Math.max(0, remaining)];
+        int[] overlayTops = new int[Math.max(0, remaining)];
+
+        // Dispatch all remaining window PixelCopy calls concurrently before awaiting any latch
+        for (int idx = 0; idx < remaining; idx++) {
+            WindowTarget target = plan.targets.get(startIndex + idx);
+            int dstW = Math.max(1, Math.round(target.width * plan.scale));
+            int dstH = Math.max(1, Math.round(target.height * plan.scale));
+            overlayLefts[idx] = Math.round(target.left * plan.scale);
+            overlayTops[idx] = Math.round(target.top * plan.scale);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    && (target.window != null || (target.surface != null && target.surface.isValid()))) {
+                Bitmap winBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
+                PendingCopy pending = dispatchPixelCopy(target, winBmp);
+                if (pending != null) {
+                    overlayCopies[idx] = pending;
+                } else {
+                    winBmp.recycle();
+                }
+            }
+        }
+
         Canvas canvas = new Canvas(composite);
         boolean anyDrawTimedOut = false;
 
-        for (int i = startIndex; i < plan.targets.size(); i++) {
-            WindowTarget target = plan.targets.get(i);
-            int dstW = Math.max(1, Math.round(target.width * plan.scale));
-            int dstH = Math.max(1, Math.round(target.height * plan.scale));
-            int dstLeft = Math.round(target.left * plan.scale);
-            int dstTop = Math.round(target.top * plan.scale);
-
-            Bitmap winBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888);
-            int status = tryPixelCopyInto(target, winBmp);
-            if (status == PixelCopy.SUCCESS) {
-                canvas.drawBitmap(winBmp, dstLeft, dstTop, null);
-                winBmp.recycle();
-            } else {
+        for (int idx = 0; idx < remaining; idx++) {
+            WindowTarget target = plan.targets.get(startIndex + idx);
+            PendingCopy pending = overlayCopies[idx];
+            overlayCopies[idx] = null;
+            if (pending != null) {
+                int status = pending.awaitStatus();
+                if (status == PixelCopy.SUCCESS) {
+                    canvas.drawBitmap(pending.bitmap, overlayLefts[idx], overlayTops[idx], null);
+                    pending.bitmap.recycle();
+                    continue;
+                }
                 if (status != COPY_TIMED_OUT) {
-                    winBmp.recycle();
+                    pending.bitmap.recycle();
                 }
-                if (!drawRootSoftwareFallback(composite, canvas, target, plan.scale)) {
-                    anyDrawTimedOut = true;
-                    break;
+            }
+            if (!drawRootSoftwareFallback(composite, canvas, target, plan.scale)) {
+                anyDrawTimedOut = true;
+                for (int j = idx + 1; j < remaining; j++) {
+                    if (overlayCopies[j] != null) {
+                        overlayCopies[j].abandon();
+                        overlayCopies[j] = null;
+                    }
                 }
+                break;
             }
         }
 
@@ -318,37 +400,6 @@ public final class ScreenCapturer {
 
     private static final int COPY_TIMED_OUT = -1001;
     private static final int COPY_UNAVAILABLE = -1002;
-
-    private static int tryPixelCopyInto(WindowTarget target, Bitmap bmp) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return COPY_UNAVAILABLE;
-        }
-        if (target.window == null && (target.surface == null || !target.surface.isValid())) {
-            return COPY_UNAVAILABLE;
-        }
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicInteger copyResult = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
-        boolean completed = false;
-        try {
-            Handler handler = getPixelCopyHandler();
-            PixelCopy.OnPixelCopyFinishedListener listener = result -> {
-                copyResult.set(result);
-                latch.countDown();
-            };
-            if (target.window != null) {
-                PixelCopy.request(target.window, bmp, listener, handler);
-            } else {
-                PixelCopy.request(target.surface, bmp, listener, handler);
-            }
-            completed = latch.await(PIXEL_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            if (completed) {
-                return copyResult.get();
-            }
-            return COPY_TIMED_OUT;
-        } catch (Throwable ignored) {
-            return COPY_UNAVAILABLE;
-        }
-    }
 
     /** Returns false if the main-thread draw timed out and the caller must abandon `composite`. */
     private static boolean drawRootSoftwareFallback(

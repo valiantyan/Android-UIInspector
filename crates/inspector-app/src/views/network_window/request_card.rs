@@ -1,16 +1,14 @@
 use super::NetworkWindowView;
 use super::json_tree::format_timestamp_hms;
 use super::response_view::{MONO_FONT, render_curl_syntax_block, render_response_drawer};
-use super::store::{CachedResponseBody, DisplayRow};
+use super::store::{CachedCurlPreview, CachedResponseBody, DisplayRow, should_copy_curl_async};
 use crate::views::theme::GlassPalette;
 use gpui::{
-    AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba, Role,
-    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, ClipboardItem, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Rgba, Role, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, div, prelude::FluentBuilder as _, px,
 };
-use inspector_protocol::{
-    CurlDisplayLine, NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size,
-};
+use inspector_protocol::{NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size};
 use std::sync::Arc;
 
 pub(super) fn pre_wire_headers_notice(rec: &NetworkRecord) -> Option<&'static str> {
@@ -33,11 +31,79 @@ pub(super) struct CardRenderCtx<'a> {
     pub(super) match_count: usize,
     pub(super) active_row_idx: Option<usize>,
     pub(super) pinned_request_id: Option<u64>,
-    pub(super) curl_lines: Option<&'a Arc<Vec<CurlDisplayLine>>>,
+    pub(super) curl_preview: Option<&'a CachedCurlPreview>,
+    pub(super) curl_handle: Option<UniformListScrollHandle>,
     pub(super) cached_resp: Option<&'a CachedResponseBody>,
     pub(super) resp_handle: Option<UniformListScrollHandle>,
     pub(super) headers_open: bool,
     pub(super) view_entity: Entity<NetworkWindowView>,
+}
+
+impl NetworkWindowView {
+    pub(super) fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.store
+            .set_toast(format!("✓ 已复制{label}到剪贴板"), false);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.store.toggle_curl(request_id) {
+            self.curl_scroll_handles.remove(&request_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if !self.store.toggle_response(request_id) {
+            self.resp_scroll_handles.remove(&request_id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_headers(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.store.toggle_headers(id);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_json_node(&mut self, id: u64, path: String, cx: &mut Context<Self>) {
+        self.store.toggle_json_node(id, path);
+        cx.notify();
+    }
+
+    pub(super) fn expand_all_json(
+        &mut self,
+        id: u64,
+        rec: &Arc<NetworkRecord>,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.expand_all_json(id, rec);
+        cx.notify();
+    }
+
+    pub(super) fn collapse_all_json(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.store.collapse_all_json(id);
+        cx.notify();
+    }
+
+    pub(super) fn copy_curl(&mut self, rec: Arc<NetworkRecord>, cx: &mut Context<Self>) {
+        if should_copy_curl_async(&rec) {
+            self.store.set_toast("正在后台生成完整 cURL...", false);
+            cx.notify();
+            let task = cx
+                .background_executor()
+                .spawn(async move { rec.format_curl() });
+            cx.spawn(async move |this, cx| {
+                let curl_text = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.copy_text(curl_text, " cURL ", cx);
+                });
+            })
+            .detach();
+        } else {
+            self.copy_text(rec.format_curl(), " cURL ", cx);
+        }
+    }
 }
 
 fn method_badge_style(p: GlassPalette, method: &str) -> (Rgba, Rgba, Rgba) {
@@ -136,7 +202,7 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
     let rec = &ctx.row.rec;
     let is_match = ctx.row.is_match;
     let req_id = rec.request_id;
-    let is_curl_open = ctx.curl_lines.is_some();
+    let is_curl_open = ctx.curl_preview.is_some();
     let is_resp_open = ctx.cached_resp.is_some();
     let is_pinned = ctx.pinned_request_id == Some(req_id);
     let is_active_match = ctx.active_row_idx == Some(ctx.row_idx);
@@ -211,7 +277,7 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
     });
 
     let pre_wire_notice = pre_wire_headers_notice(rec);
-    let curl_body = if let Some(lines) = ctx.curl_lines {
+    let curl_body = if let Some(preview) = ctx.curl_preview {
         let header_count_label = if pre_wire_notice.is_some() {
             format!("{req_header_count} 应用层头")
         } else {
@@ -256,7 +322,13 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                     .text_color(p.amber_text)
                     .child(notice)
             }))
-            .child(render_curl_syntax_block(p, lines, req_id, is_match))
+            .child(render_curl_syntax_block(
+                p,
+                preview,
+                ctx.curl_handle,
+                req_id,
+                is_match,
+            ))
             .into_any_element()
     } else {
         let hint = if req_header_count > 0 {
@@ -524,9 +596,9 @@ pub(super) fn render_request_card(ctx: CardRenderCtx<'_>) -> AnyElement {
                                                 .cursor_pointer()
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
-                                                    let curl_text = rec_for_copy_curl.format_curl();
+                                                    let rec_ref = rec_for_copy_curl.clone();
                                                     view_copy_curl.update(cx, |this, cx| {
-                                                        this.copy_text(curl_text, " cURL ", cx);
+                                                        this.copy_curl(rec_ref, cx);
                                                     });
                                                 })
                                                 .child("复制 cURL"),

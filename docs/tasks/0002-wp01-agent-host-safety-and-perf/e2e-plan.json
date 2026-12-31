@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "native-elf-and-agent-build",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "python3",
+        "-c",
+        "import glob, os, subprocess; subprocess.run(['./scripts/build-agent.sh'], check=True); sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or os.path.expanduser('~/Library/Android/sdk'); ndk = sorted(glob.glob(os.path.join(sdk, 'ndk', '*')))[-1]; tc = glob.glob(os.path.join(ndk, 'toolchains/llvm/prebuilt/*/bin'))[0]; readelf = os.path.join(tc, 'llvm-readelf'); objdump = os.path.join(tc, 'llvm-objdump'); biz = {'Agent_OnAttach','load_and_start','init_jvmti','spin_lock','spin_unlock','native_find_instances_of_class','native_get_static_object_field','tag_instance_callback','register_native_bridge','get_app_class_loader','zero_bytes','check_and_clear_exception'}; sos = sorted(glob.glob('assets/agent/libaui_loader_*.so')); assert len(sos) == 3, sos\nfor so in sos:\n ph = subprocess.check_output([readelf, '-l', so], text=True)\n loads = [l.strip() for l in ph.splitlines() if l.strip().startswith('LOAD')]\n assert loads and all(l.split()[-1] == '0x4000' for l in loads), f'{so}: {loads}'\n assert 'Agent_OnAttach' in subprocess.check_output([readelf, '--dyn-syms', so], text=True)\n dis = subprocess.check_output([objdump, '-d', so], text=True)\n fn = None\n plts = []\n for line in dis.splitlines():\n  if line.endswith('>:') and '<' in line: fn = line.split('<',1)[1].split('>',1)[0]\n  elif fn in biz and '@plt' in line: plts.append((fn, line.strip()))\n assert not plts, f'{so} biz @plt: {plts}'\n print(f'OK {so}: PT_LOAD={len(loads)} align=0x4000 Agent_OnAttach=exported biz_@plt=0')\nprint('ALL 3 NATIVE LOADERS PASSED: 16KB align + Agent_OnAttach + ZERO business-function @plt!')"
+      ],
+      "pass_pattern": "ALL 3 NATIVE LOADERS PASSED: 16KB align \\+ Agent_OnAttach \\+ ZERO business-function @plt!",
+      "summary": "三架构 JVMTI 加载器与 aui_agent.dex 构建通过，ELF 检验全部满足 PT_LOAD 16KB 对齐、导出 Agent_OnAttach 与业务函数零 @plt"
+    },
+    {
+      "id": "host-jvm-and-contracts",
+      "mode": "command",
+      "ac_ids": ["AC-01", "AC-02"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_patterns": {
+        "AC-01": "AgentPureSelfTest passed \\([1-9]\\d* assertions\\)[\\s\\S]*java_okhttp_network_contract_fixture_deserializes_with_header_stages \\.\\.\\. ok[\\s\\S]*All checks passed",
+        "AC-02": "AgentPureSelfTest passed \\([1-9]\\d* assertions\\)[\\s\\S]*java_fast_json_writer_contract_fixture_deserializes \\.\\.\\. ok[\\s\\S]*All checks passed"
+      },
+      "summaries": {
+        "AC-01": "Host-JVM 自测通过网络宿主零伤害全项校验（SSE <5ms、50MB 未知长度上传拒绝、URL.equals、UrlConnectionHook 隐式建连/204/404/释放缓冲、CJK 精确计费、满 2MB UTF-8 截断、截断 gzip/deflate 与 16 MiB 队列上限）",
+        "AC-02": "Host-JVM 自测通过树采集与序列化快赢全项校验（150 层深树 FastJsonWriter、无锁 ExposedBaos 前缀预留与缩容、TextView charAt 截断、O(1) 坐标与裁剪算法、ComposeBindings 直读 MutableVector.content[] 与去全树 modifier.toString()）"
+      }
+    },
+    {
+      "id": "protocol-and-adb-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "cargo",
+        "test",
+        "-p",
+        "inspector-protocol",
+        "-p",
+        "inspector-adb",
+        "--lib",
+        "--",
+        "--nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*pong_handshake_is_backward_compatible_and_reset_property_roundtrips \\.\\.\\. ok)(?=[\\s\\S]*check_probe_mismatch_detects_version_and_hash_drift \\.\\.\\. ok)(?=[\\s\\S]*control_commands_surface_agent_error_and_reset_property_roundtrips \\.\\.\\. ok)(?=[\\s\\S]*logcat_filter_includes_aui_agent_net_and_classifies_v_time_lines \\.\\.\\. ok)",
+      "summary": "Rust 协议与 ADB 单测全绿（Pong 向后兼容与失配检测、ResetProperty 往返编解码、控制命令 AgentMessage::Error 校验与 AuiAgentNet:V logcat 过滤）"
+    },
+    {
+      "id": "probe-emulator-e2e",
+      "mode": "probe",
+      "ac_ids": ["AC-05"],
+      "args": [
+        "--pkg",
+        "com.google.samples.apps.nowinandroid.demo.debug",
+        "--reconnect-stress",
+        "50"
+      ],
+      "pass_pattern": "Pong handshake \\(v1, hash=[0-9a-f]{8}\\) \\+ single-client preemption verified[\\s\\S]*Native ResetProperty single-property restore verified[\\s\\S]*WindowCollector fastPath=\\d+/\\d+ \\((?:[89]\\d|100)%\\), verifyMismatches=0[\\s\\S]*AuiAgentNet logcat tag visibility verified[\\s\\S]*50x reconnects: fd \\d+ -> \\d+ \\(delta=[+-]?\\d+\\), pss \\d+KB -> \\d+KB",
+      "summary": "在线模拟器公开包 NowInAndroid 跑通探针 E2E（Pong 握手与单客户端抢占、ResetProperty 原生单属性还原、fastPath>=80% 且 verifyMismatches=0、50× 重连零 FD 泄漏与 AuiAgentNet 日志可见）"
+    }
+  ]
+}

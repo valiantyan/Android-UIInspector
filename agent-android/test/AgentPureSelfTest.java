@@ -1,10 +1,25 @@
 package dev.aui.agent;
 
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +30,12 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.Deflater;
+import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -253,6 +274,790 @@ public final class AgentPureSelfTest {
         assertEq(limit - 1, trunc.text.length(), "UTF-8 boundary trimmed cleanly");
         assertFalse(trunc.text.endsWith("\uFFFD"), "no trailing replacement char");
         assertEq((long) huge.length, trunc.totalBytes, "totalBytes preserved");
+    }
+
+    private static byte[] deflateBytes(byte[] raw, boolean nowrap) {
+        Deflater def = new Deflater(Deflater.DEFAULT_COMPRESSION, nowrap);
+        try {
+            def.setInput(raw);
+            def.finish();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            while (!def.finished()) {
+                int n = def.deflate(buf);
+                if (n <= 0) break;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } finally {
+            def.end();
+        }
+    }
+
+    private static void testFastJsonWriterDeepNestingAndExposedBaos() {
+        // 1. 150-level nested objects + arrays must not throw ArrayIndexOutOfBoundsException
+        WindowCollector.ExposedBaos baos = new WindowCollector.ExposedBaos(64);
+        FastJsonWriter w = new FastJsonWriter(baos);
+        int depth = 150;
+        for (int i = 0; i < depth; i++) {
+            w.beginObject().key("a").value(i).key("next");
+        }
+        w.beginArray().value(1).value(2).endArray();
+        for (int i = 0; i < depth; i++) {
+            w.endObject();
+        }
+        String deepJson = toUtf8(baos);
+        assertTrue(deepJson.contains("\"a\":149,\"next\":[1,2]"), "150-level deep JSON valid with commas");
+        assertTrue(deepJson.endsWith("}}}"), "150-level deep JSON closed cleanly");
+
+        // 2. ExposedBaos prefix reservation & >2MB shrink
+        WindowCollector.ExposedBaos big = new WindowCollector.ExposedBaos(64);
+        byte[] prefix = "{\"msg\":\"Snapshot\",\"snapshot\":".getBytes(StandardCharsets.UTF_8);
+        big.resetWithReserve(prefix.length);
+        byte[] payload = new byte[3 * 1024 * 1024];
+        Arrays.fill(payload, (byte) 'x');
+        big.write(payload, 0, payload.length);
+        System.arraycopy(prefix, 0, big.buffer(), 0, prefix.length);
+        big.write('}');
+        assertTrue(big.capacity() > 2 * 1024 * 1024, "grew above 2MB");
+        assertEq((byte) '{', big.buffer()[0], "prefix written in place at offset 0");
+        assertEq((byte) '}', big.buffer()[big.length() - 1], "closing brace written");
+        big.shrinkIfOversized(2 * 1024 * 1024, 32 * 1024);
+        assertEq(0, big.length(), "shrink resets length to 0");
+        assertEq(32 * 1024, big.capacity(), "shrink drops oversized backing array");
+
+        // 3. FastJsonWriter.valueTruncated streams via charAt without calling toString()
+        CharSequence noToStringCs = new CharSequence() {
+            private final String backing = "012345678901234567890123456789012345678\uD83D\uDE80TAIL";
+            @Override public int length() { return backing.length(); }
+            @Override public char charAt(int index) { return backing.charAt(index); }
+            @Override public CharSequence subSequence(int start, int end) { throw new AssertionError("subSequence forbidden"); }
+            @Override public String toString() { throw new AssertionError("toString forbidden on TextView preview"); }
+        };
+        WindowCollector.ExposedBaos truncBaos = new WindowCollector.ExposedBaos(128);
+        new FastJsonWriter(truncBaos).beginObject().key("t").valueTruncated(noToStringCs, 40).endObject();
+        String truncJson = toUtf8(truncBaos);
+        // Surrogate at index 39-40 must not be split -> 39 ASCII digits + ellipsis
+        assertEq("{\"t\":\"012345678901234567890123456789012345678\u2026\"}", truncJson,
+                "valueTruncated avoids toString() and surrogate split");
+    }
+
+    private static void testWindowCollectorFastPathPureMath() {
+        int[] origin = WindowCollector.computeFastChildOrigin(100, 200, 15, 500, 24, 540);
+        assertEq(109, origin[0], "O(1) fastPath X with scroll");
+        assertEq(240, origin[1], "O(1) fastPath Y with scroll");
+        assertTrue(WindowCollector.isClippedRectVisible(10, 150, 200, 80, 0, 120, 1080, 2400),
+                "visible inside parent clip");
+        assertFalse(WindowCollector.isClippedRectVisible(10, 20, 200, 80, 0, 120, 1080, 2400),
+                "scrolled above parent clip is invisible");
+        assertFalse(WindowCollector.isClippedRectVisible(10, 150, 0, 80, 0, 120, 1080, 2400),
+                "zero-width node is invisible");
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeMutableVector {
+        Object[] content;
+        int size;
+
+        FakeMutableVector(Object[] content, int size) {
+            this.content = content;
+            this.size = size;
+        }
+
+        public List<Object> asMutableList() {
+            throw new AssertionError("ComposeInspector must read MutableVector.content[] directly without asMutableList()");
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeThrowingModifier {
+        @Override
+        public String toString() {
+            throw new AssertionError("modifier.toString() must not be invoked during skeleton snapshot");
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeCustomModifierElement {
+        private final boolean allowToString;
+
+        FakeCustomModifierElement(boolean allowToString) {
+            this.allowToString = allowToString;
+        }
+
+        @Override
+        public String toString() {
+            if (!allowToString) {
+                throw new AssertionError("custom mod.toString() must not run when buildSummary=false");
+            }
+            return "SampleModifier(SampleCard.kt:88)";
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeModifierInfo {
+        private final Object mod;
+
+        FakeModifierInfo(Object mod) {
+            this.mod = mod;
+        }
+
+        public Object getModifier() {
+            return mod;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeComposeLayoutNodeWithVector {
+        private final FakeMutableVector children;
+        private final List<FakeModifierInfo> modInfos;
+
+        FakeComposeLayoutNodeWithVector(FakeMutableVector children, List<FakeModifierInfo> modInfos) {
+            this.children = children;
+            this.modInfos = modInfos;
+        }
+
+        public FakeMutableVector getZSortedChildren() {
+            return children;
+        }
+
+        public List<FakeModifierInfo> getModifierInfo() {
+            return modInfos;
+        }
+
+        public Object getModifier() {
+            return new FakeThrowingModifier();
+        }
+    }
+
+    private static void testComposeBindingsDirectVectorAndNoModifierToString() {
+        Object c1 = new Object();
+        Object c2 = new Object();
+        // Backing array has trailing stale slot beyond size=2
+        FakeMutableVector vec = new FakeMutableVector(new Object[]{c1, c2, new Object()}, 2);
+        FakeComposeLayoutNodeWithVector skelNode = new FakeComposeLayoutNodeWithVector(
+                vec,
+                Collections.singletonList(new FakeModifierInfo(new FakeCustomModifierElement(false)))
+        );
+        ComposeInspector.ComposeBindings b = ComposeInspector.bindingsFor(FakeComposeLayoutNodeWithVector.class);
+        ComposeInspector.ChildSeq seq = ComposeInspector.extractChildren(skelNode, b);
+        assertEq(2, seq.size, "MutableVector.content[] direct read respects size");
+        assertTrue(seq.get(0) == c1 && seq.get(1) == c2, "MutableVector.content[] returns exact children");
+
+        // Skeleton pass (buildSummary=false) must NOT call modifier.toString() or mod.toString()
+        ComposeNodeNamer.ModifierHints skelHints = ComposeNodeNamer.inspectModifiers(skelNode, b, false);
+        assertEq(null, skelHints.sourceHint, "skeleton pass skips mod.toString()");
+
+        // Selected-node detail pass (buildSummary=true) still extracts custom modifier source hint & summary
+        FakeComposeLayoutNodeWithVector detailNode = new FakeComposeLayoutNodeWithVector(
+                vec,
+                Collections.singletonList(new FakeModifierInfo(new FakeCustomModifierElement(true)))
+        );
+        ComposeNodeNamer.ModifierHints detailHints = ComposeNodeNamer.inspectModifiers(detailNode, b, true);
+        assertEq("SampleCard.kt:88", detailHints.sourceHint, "detail pass extracts custom modifier .kt:line");
+        assertTrue(detailHints.summary != null && detailHints.summary.contains("FakeCustomModifier"),
+                "detail pass builds modifier summary");
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeSseResponseBody {
+        public long contentLength() { return -1L; }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeSseResponse {
+        public Object peekBody(long byteCount) throws InterruptedException {
+            Thread.sleep(500);
+            throw new AssertionError("peekBody must NEVER be called for SSE/NDJSON streaming responses");
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeUnknownLengthUploadBody {
+        final AtomicBoolean writeCalled = new AtomicBoolean(false);
+        public long contentLength() { return -1L; }
+        public boolean isOneShot() { return false; }
+        public void writeTo(Object sink) {
+            writeCalled.set(true);
+            // Would allocate 50MB if mistakenly invoked
+            byte[] huge = new byte[50 * 1024 * 1024];
+            if (huge.length < 0) throw new IllegalStateException();
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeOneShotBody {
+        final AtomicBoolean writeCalled = new AtomicBoolean(false);
+        public long contentLength() { return 64L; }
+        public boolean isOneShot() { return true; }
+        public void writeTo(Object sink) { writeCalled.set(true); }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeNoOneShotMethodBody {
+        final AtomicBoolean writeCalled = new AtomicBoolean(false);
+        public long contentLength() { return 64L; }
+        public void writeTo(Object sink) { writeCalled.set(true); }
+    }
+
+    private static void testNetworkHostSafetyAndExactAccounting() throws Exception {
+        // 1. Streaming content-types excluded from buffering
+        assertTrue(NetworkCaptureManager.isBinaryContentType("text/event-stream"), "SSE excluded");
+        assertTrue(NetworkCaptureManager.isBinaryContentType("text/event-stream; charset=utf-8"), "SSE with charset excluded");
+        assertTrue(NetworkCaptureManager.isBinaryContentType("application/x-ndjson"), "NDJSON excluded");
+        assertTrue(NetworkCaptureManager.isBinaryContentType("application/stream+json"), "stream+json excluded");
+
+        // 2. SSE response passes through in <5ms without invoking peekBody
+        // Warm up OkHttpHook and test-fixture class loading before timing so CI cold <clinit> does not skew latency.
+        FakeSseResponse fakeSseResp = new FakeSseResponse();
+        FakeSseResponseBody fakeSseBody = new FakeSseResponseBody();
+        OkHttpHook.peekResponseBodySafe(fakeSseResp, fakeSseBody, "text/event-stream; charset=utf-8", null);
+        long t0 = System.nanoTime();
+        NetworkCaptureManager.DecodedBody sseBody = OkHttpHook.peekResponseBodySafe(
+                fakeSseResp,
+                fakeSseBody,
+                "text/event-stream; charset=utf-8",
+                null
+        );
+        long sseElapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        assertTrue(sseElapsedMs < 5L, "SSE response bypasses peekBody in <5ms (actual=" + sseElapsedMs + "ms)");
+        assertTrue(sseBody != null && sseBody.binary && sseBody.text == null, "SSE marked non-buffered");
+
+        // 3. 50MB unknown-length upload refused without calling writeTo (zero huge allocation)
+        Runtime rt = Runtime.getRuntime();
+        long memBefore = rt.totalMemory() - rt.freeMemory();
+        FakeUnknownLengthUploadBody unknownBody = new FakeUnknownLengthUploadBody();
+        NetworkCaptureManager.DecodedBody unknownRes = OkHttpHook.extractRequestBodySafe(
+                unknownBody, "application/json", AgentPureSelfTest.class.getClassLoader());
+        long memAfter = rt.totalMemory() - rt.freeMemory();
+        assertFalse(unknownBody.writeCalled.get(), "unknown-length upload must NOT invoke writeTo");
+        assertTrue(unknownRes != null && unknownRes.truncated && unknownRes.text == null,
+                "unknown-length upload marked truncated without buffering");
+        assertTrue(memAfter - memBefore <= 3L * 1024L * 1024L,
+                "50MB unknown-length upload probe alloc <= 3MB");
+
+        // 4. One-shot & missing isOneShot() refused without calling writeTo
+        FakeOneShotBody oneShot = new FakeOneShotBody();
+        OkHttpHook.extractRequestBodySafe(oneShot, "application/json", AgentPureSelfTest.class.getClassLoader());
+        assertFalse(oneShot.writeCalled.get(), "isOneShot=true must NOT invoke writeTo");
+        FakeNoOneShotMethodBody noOneShot = new FakeNoOneShotMethodBody();
+        OkHttpHook.extractRequestBodySafe(noOneShot, "application/json", AgentPureSelfTest.class.getClassLoader());
+        assertFalse(noOneShot.writeCalled.get(), "missing isOneShot() must NOT invoke writeTo");
+
+        // 5. Full 2MB exact-length truncated UTF-8 trims incomplete trailing multi-byte sequence
+        int limit = NetworkCaptureManager.MAX_TEXT_BODY_BYTES;
+        byte[] exactBuf = new byte[limit];
+        Arrays.fill(exactBuf, (byte) 'a');
+        byte[] cjk = "中".getBytes(StandardCharsets.UTF_8);
+        exactBuf[limit - 2] = cjk[0];
+        exactBuf[limit - 1] = cjk[1]; // incomplete 2-of-3 bytes at exact 2MB cut
+        NetworkCaptureManager.DecodedBody exactTrunc = NetworkCaptureManager.decodeBody(
+                exactBuf, limit + 100L, true, "text/plain; charset=utf-8", null);
+        assertTrue(exactTrunc.truncated, "exact 2MB alreadyTruncated preserved");
+        assertEq(limit - 2, exactTrunc.text.length(), "exact 2MB trims 2-of-3 trailing UTF-8 bytes");
+        assertFalse(exactTrunc.text.endsWith("\uFFFD"), "exact 2MB no trailing replacement char");
+
+        // 6. Truncated gzip retains already-decompressed prefix instead of dropping it
+        StringBuilder bigJson = new StringBuilder("{\"items\":[");
+        for (int i = 0; i < 600; i++) {
+            if (i > 0) bigJson.append(',');
+            bigJson.append("\"row_").append(i).append("_你好\"");
+        }
+        bigJson.append("]}");
+        byte[] fullGzip = gzip(bigJson.toString().getBytes(StandardCharsets.UTF_8));
+        byte[] truncatedGzip = Arrays.copyOf(fullGzip, fullGzip.length - 16);
+        NetworkCaptureManager.DecodedBody partialGz = NetworkCaptureManager.decodeBody(
+                truncatedGzip, fullGzip.length, true, "application/json", "gzip");
+        assertTrue(partialGz.truncated, "truncated gzip sets truncated=true");
+        assertTrue(partialGz.text != null && partialGz.text.startsWith("{\"items\":[\"row_0_你好\""),
+                "truncated gzip retains decompressed prefix");
+
+        // 7. Deflate decompression (both zlib-wrapped RFC 1950 and raw RFC 1951)
+        String deflateSrc = "{\"compression\":\"deflate_世界\"}";
+        byte[] rawSrcBytes = deflateSrc.getBytes(StandardCharsets.UTF_8);
+        NetworkCaptureManager.DecodedBody zlibDeflate = NetworkCaptureManager.decodeBody(
+                deflateBytes(rawSrcBytes, false), rawSrcBytes.length, false, "application/json", "deflate");
+        assertEq(deflateSrc, zlibDeflate.text, "RFC 1950 zlib deflate decoded");
+        NetworkCaptureManager.DecodedBody rawDeflate = NetworkCaptureManager.decodeBody(
+                deflateBytes(rawSrcBytes, true), rawSrcBytes.length, false, "application/json", "deflate");
+        assertEq(deflateSrc, rawDeflate.text, "RFC 1951 raw deflate decoded");
+
+        // 8. CJK exact byte accounting in NetworkCaptureManager (encoded.length vs 3x under-counted char length)
+        NetworkCaptureManager.clearHistory();
+        StringBuilder cjkSb = new StringBuilder(10_000);
+        for (int i = 0; i < 10_000; i++) cjkSb.append('中');
+        String cjkBody = cjkSb.toString();
+        AtomicReference<byte[]> pushedEnvelope = new AtomicReference<>();
+        NetworkCaptureManager.Listener testListener = pushedEnvelope::set;
+        NetworkCaptureManager.setListener(testListener);
+        try {
+            org.json.JSONObject rec = NetworkCaptureManager.buildRecordJson(
+                    501L, 1700000000000L, 10L, "Completed", "OkHttp", "POST", "https://example.com/cjk",
+                    Collections.emptyList(), OkHttpHook.HEADER_STAGE_WIRE,
+                    new NetworkCaptureManager.DecodedBody(cjkBody, cjkBody.getBytes(StandardCharsets.UTF_8).length, false, false),
+                    "text/plain", 200, "OK", Collections.emptyList(), null, null, null);
+            NetworkCaptureManager.emitRecord(rec, 501L, cjkBody.length());
+            long retained = NetworkCaptureManager.totalRetainedBytes();
+            assertTrue(retained >= 30_000L, "CJK retained byte accounting >= 30KB UTF-8 (actual=" + retained + ")");
+            byte[] env = pushedEnvelope.get();
+            assertTrue(env != null && new String(env, StandardCharsets.UTF_8).startsWith("{\"msg\":\"NetworkEvent\",\"record\":{"),
+                    "listener receives pre-encoded NetworkEvent UTF-8 envelope bytes");
+        } finally {
+            NetworkCaptureManager.clearListener(testListener);
+            NetworkCaptureManager.clearHistory();
+        }
+
+        // 9. PendingNetQueue enforces 16 MiB byte cap
+        AgentEntry.PendingNetQueue pq = new AgentEntry.PendingNetQueue(
+                AgentEntry.MAX_PENDING_NET_EVENTS, AgentEntry.MAX_PENDING_NET_BYTES);
+        byte[] oneMb = new byte[1024 * 1024];
+        for (int i = 0; i < 20; i++) {
+            assertTrue(pq.offer(oneMb), "1MB offer succeeds with eviction");
+        }
+        assertTrue(pq.totalBytes() <= AgentEntry.MAX_PENDING_NET_BYTES, "PendingNetQueue bounded <= 16 MiB");
+        assertEq(16, pq.size(), "PendingNetQueue retains latest 16 x 1MB entries");
+        assertFalse(pq.offer(new byte[17 * 1024 * 1024]), "PendingNetQueue rejects single entry > 16 MiB");
+    }
+
+    private static void testUrlConnectionHookDefaultPortAndLoopback() throws Exception {
+        // 1. DelegatingStreamHandler.getDefaultPort() fixes URL.equals for default ports
+        //    Test both fallback (no overridden getDefaultPort -> https=443 / http=80) and reflection delegation (custom port)
+        URLStreamHandler bareHandler = new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(URL u) {
+                return null;
+            }
+        };
+        URLStreamHandler httpsHandler = UrlConnectionHook.wrapHandlerForTest("https", bareHandler);
+        URL uHttpsExplicit = new URL("https", "a.com", 443, "/x", httpsHandler);
+        URL uHttpsDefault = new URL("https", "a.com", -1, "/x", httpsHandler);
+        assertTrue(uHttpsExplicit.equals(uHttpsDefault),
+                "URL(\"https://a.com:443/x\").equals(URL(\"https://a.com/x\")) must be true");
+        assertEq(uHttpsExplicit.hashCode(), uHttpsDefault.hashCode(), "HTTPS default-port URL hashCode equal");
+
+        URLStreamHandler httpHandler = UrlConnectionHook.wrapHandlerForTest("http", bareHandler);
+        URL uHttpExplicit = new URL("http", "a.com", 80, "/x", httpHandler);
+        URL uHttpDefault = new URL("http", "a.com", -1, "/x", httpHandler);
+        assertTrue(uHttpExplicit.equals(uHttpDefault),
+                "URL(\"http://a.com:80/x\").equals(URL(\"http://a.com/x\")) must be true");
+
+        URLStreamHandler customPortDelegate = new URLStreamHandler() {
+            @Override protected URLConnection openConnection(URL u) { return null; }
+            @Override protected int getDefaultPort() { return 8443; }
+        };
+        URLStreamHandler delegatedHandler = UrlConnectionHook.wrapHandlerForTest("https", customPortDelegate);
+        URL uDelegatedExplicit = new URL("https", "a.com", 8443, "/x", delegatedHandler);
+        URL uDelegatedDefault = new URL("https", "a.com", -1, "/x", delegatedHandler);
+        assertTrue(uDelegatedExplicit.equals(uDelegatedDefault),
+                "DelegatingStreamHandler delegates custom getDefaultPort() via reflection");
+
+        // 2. Real loopback HttpServer verifying implicit getHeaderFields, 204/HEAD/404 completion, Application stage & buffer release
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ok", ex -> {
+            byte[] reqBytes = ex.getRequestBody().readAllBytes();
+            byte[] resp = ("echo:" + new String(reqBytes, StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
+            ex.sendResponseHeaders(200, resp.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(resp);
+            }
+        });
+        server.createContext("/nocontent", ex -> {
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        server.createContext("/head", ex -> {
+            ex.getResponseHeaders().add("X-Head", "1");
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
+        });
+        server.createContext("/err404", ex -> {
+            byte[] body = "{\"error\":\"not_found\"}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(404, body.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.createContext("/query", ex -> {
+            String q = ex.getRequestURI().getRawQuery();
+            String clientHdr = ex.getRequestHeaders().getFirst("X-Client");
+            byte[] body = ("{\"q\":\"" + q + "\",\"client\":\"" + clientHdr + "\"}").getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
+            ex.getResponseHeaders().add("X-Resp-Tag", "query-ok");
+            ex.sendResponseHeaders(200, body.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.createContext("/chunked-gzip", ex -> {
+            byte[] gz;
+            try {
+                gz = gzip("{\"chunked\":true,\"msg\":\"hello-chunked\"}".getBytes(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                throw new IOException(e);
+            }
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.getResponseHeaders().add("Content-Encoding", "gzip");
+            // responseLength == 0 triggers HTTP/1.1 Transfer-Encoding: chunked in JDK HttpServer
+            ex.sendResponseHeaders(200, 0);
+            try (OutputStream os = ex.getResponseBody()) {
+                int mid = gz.length / 2;
+                os.write(gz, 0, mid);
+                os.flush();
+                os.write(gz, mid, gz.length - mid);
+            }
+        });
+        server.createContext("/notmodified", ex -> {
+            ex.getResponseHeaders().add("ETag", "\"v1\"");
+            ex.sendResponseHeaders(304, -1);
+            ex.close();
+        });
+        server.createContext("/err500", ex -> {
+            byte[] body = "{\"error\":\"internal_boom\"}".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.getResponseHeaders().add("X-Err-Id", "e500");
+            ex.sendResponseHeaders(500, body.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+        NetworkCaptureManager.clearHistory();
+        try {
+            // a) POST /ok: request + response bodies captured, stage == Application, buffers cleared after completion
+            HttpURLConnection cOk = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/ok").openConnection());
+            cOk.setRequestMethod("POST");
+            cOk.setDoOutput(true);
+            cOk.setRequestProperty("Content-Type", "text/plain");
+            try (OutputStream os = cOk.getOutputStream()) {
+                os.write("ping".getBytes(StandardCharsets.UTF_8));
+            }
+            InputStream is = cOk.getInputStream();
+            String respText = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            is.close();
+            assertEq("echo:ping", respText, "HttpURLConnection POST echo");
+            // Verify TeeInputStream.buf and Tracker.reqBodyBuf are released (null) after completion
+            Field teeBufF = is.getClass().getDeclaredField("buf");
+            teeBufF.setAccessible(true);
+            assertEq(null, teeBufF.get(is), "TeeInputStream.buf cleared after finish");
+            Field trackerF = cOk.getClass().getDeclaredField("tracker");
+            trackerF.setAccessible(true);
+            Object tracker = trackerF.get(cOk);
+            Field reqBufF = tracker.getClass().getDeclaredField("reqBodyBuf");
+            reqBufF.setAccessible(true);
+            assertEq(null, reqBufF.get(tracker), "Tracker.reqBodyBuf cleared after completion");
+
+            // b) 204 No Content via getHeaderFields() implicit connect (never calling getInputStream or disconnect)
+            HttpURLConnection c204 = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/nocontent").openConnection());
+            assertTrue(c204.getHeaderFields() != null, "getHeaderFields implicit connect");
+
+            // c) HEAD request via getResponseCode() only
+            HttpURLConnection cHead = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/head").openConnection());
+            cHead.setRequestMethod("HEAD");
+            assertEq(200, cHead.getResponseCode(), "HEAD response code 200");
+
+            // d) 404 without calling getErrorStream() or disconnect() must NOT stay Pending
+            HttpURLConnection c404Skip = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/err404").openConnection());
+            boolean threw404 = false;
+            try {
+                c404Skip.getInputStream();
+            } catch (IOException expected) {
+                threw404 = true;
+            }
+            assertTrue(threw404, "404 throws IOException on getInputStream");
+
+            // e) 404 reading getErrorStream() updates record with error body
+            HttpURLConnection c404Read = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/err404").openConnection());
+            assertEq(404, c404Read.getResponseCode(), "404 status code");
+            try (InputStream errIs = c404Read.getErrorStream()) {
+                assertEq("{\"error\":\"not_found\"}",
+                        new String(errIs.readAllBytes(), StandardCharsets.UTF_8), "404 error stream body");
+            }
+
+            // f) GET with query string & request/response headers
+            HttpURLConnection cGet = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/query?a=1&b=2").openConnection());
+            cGet.setRequestMethod("GET");
+            cGet.setRequestProperty("X-Client", "aui-test");
+            cGet.setRequestProperty("Accept", "application/json");
+            assertEq(200, cGet.getResponseCode(), "GET /query 200");
+            try (InputStream getIs = cGet.getInputStream()) {
+                assertEq("{\"q\":\"a=1&b=2\",\"client\":\"aui-test\"}",
+                        new String(getIs.readAllBytes(), StandardCharsets.UTF_8), "GET /query response");
+            }
+
+            // g) Chunked + gzip response: caller reads raw gzip intact while capture decodes JSON text
+            HttpURLConnection cChunk = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/chunked-gzip").openConnection());
+            assertEq(200, cChunk.getResponseCode(), "GET /chunked-gzip 200");
+            byte[] rawGzResp;
+            try (InputStream chunkIs = cChunk.getInputStream()) {
+                rawGzResp = chunkIs.readAllBytes();
+            }
+            try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(rawGzResp))) {
+                assertEq("{\"chunked\":true,\"msg\":\"hello-chunked\"}",
+                        new String(gis.readAllBytes(), StandardCharsets.UTF_8),
+                        "caller receives intact raw gzip stream on chunked response");
+            }
+
+            // h) 304 Not Modified (empty body -> Completed)
+            HttpURLConnection c304 = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/notmodified").openConnection());
+            assertEq(304, c304.getResponseCode(), "304 Not Modified status");
+
+            // i) 500 Internal Server Error + custom response header + error stream body
+            HttpURLConnection c500 = UrlConnectionHook.wrapConnectionForTest(
+                    (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/err500").openConnection());
+            assertEq(500, c500.getResponseCode(), "500 status");
+            try (InputStream err500 = c500.getErrorStream()) {
+                assertEq("{\"error\":\"internal_boom\"}",
+                        new String(err500.readAllBytes(), StandardCharsets.UTF_8), "500 error body");
+            }
+
+            WindowCollector.ExposedBaos histBaos = new WindowCollector.ExposedBaos(4096);
+            NetworkCaptureManager.writeHistoryResponseToBaos(histBaos);
+            String hist = toUtf8(histBaos);
+            assertEq(9, NetworkCaptureManager.historySize(), "all 9 UrlConnection requests recorded");
+            assertFalse(hist.contains("\"state\":\"Pending\""),
+                    "none of 200/204/304/HEAD/404/500/chunked requests stuck in Pending");
+            assertTrue(hist.contains("\"request_headers_stage\":\"Application\""),
+                    "UrlConnectionHook emits Application request_headers_stage");
+            assertTrue(hist.contains("\"status_code\":204"), "implicit getHeaderFields 204 recorded");
+            assertTrue(hist.contains("\"status_code\":304"), "304 Not Modified recorded");
+            assertTrue(hist.contains("\"status_code\":500"), "500 status recorded");
+            String histLower = hist.toLowerCase(java.util.Locale.US);
+            assertTrue(histLower.contains("\"x-client\"") && hist.contains("aui-test"), "GET request header captured");
+            assertTrue(histLower.contains("\"x-resp-tag\"") && hist.contains("query-ok"), "GET response header captured");
+            assertTrue(histLower.contains("\"x-err-id\"") && hist.contains("e500"), "500 response header captured");
+            assertTrue(hist.contains("hello-chunked"), "chunked gzip response transparently decoded into history");
+            assertTrue(hist.contains("\"method\":\"HEAD\""), "HEAD request recorded as Completed");
+            assertTrue(hist.contains("not_found"), "404 error body captured");
+            assertTrue(hist.contains("internal_boom"), "500 error body captured");
+        } finally {
+            server.stop(0);
+            NetworkCaptureManager.clearHistory();
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeViewPropTarget implements PropertyMutator.ViewAdapter {
+        Object background;
+        float textSizePx;
+        CharSequence text;
+        boolean marginRelative;
+        int marginStart;
+        int marginEnd;
+        int marginLeft;
+        int marginTop;
+        int marginRight;
+        int marginBottom;
+        String tagText;
+
+        public String getTagText() { return tagText; }
+        public void setTagText(String v) { this.tagText = v; }
+
+        @Override public Object getBackground() { return background; }
+        @Override public void setBackground(Object d) { this.background = d; }
+        @Override public void setBackgroundColor(int argb) { this.background = Integer.valueOf(argb); }
+        @Override public float getTextSizePx() { return textSizePx; }
+        @Override public void setTextSizeSp(float sp) { this.textSizePx = sp * 2.75f; }
+        @Override public void setTextSizePx(float px) { this.textSizePx = px; }
+        @Override public CharSequence getText() { return text; }
+        @Override public void setText(CharSequence t) { this.text = t; }
+        @Override public boolean isMarginRelative() { return marginRelative; }
+        @Override public int getMarginStart() { return marginStart; }
+        @Override public int getMarginEnd() { return marginEnd; }
+        @Override public int getMarginLeft() { return marginLeft; }
+        @Override public int getMarginTop() { return marginTop; }
+        @Override public int getMarginRight() { return marginRight; }
+        @Override public int getMarginBottom() { return marginBottom; }
+        @Override public void setMargins(int l, int t, int r, int b) {
+            this.marginLeft = l;
+            this.marginTop = t;
+            this.marginRight = r;
+            this.marginBottom = b;
+            this.marginRelative = false;
+        }
+        @Override public void setTopMargin(int t) { this.marginTop = t; }
+        @Override public void setBottomMargin(int b) { this.marginBottom = b; }
+        @Override public void restoreRelativeMargins(int start, int end) {
+            this.marginRelative = true;
+            this.marginStart = start;
+            this.marginEnd = end;
+        }
+        @Override public void requestLayoutAndInvalidate() {}
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeComposeOwnedLayer {
+        float alpha = 1.0f;
+        float scaleX = 1.0f;
+        public float getAlpha() { return alpha; }
+        public void setAlpha(float v) { this.alpha = v; }
+        public float getScaleX() { return scaleX; }
+        public void setScaleX(float v) { this.scaleX = v; }
+        public void invalidate() {}
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeComposeCoord {
+        private final FakeComposeOwnedLayer layer;
+        FakeComposeCoord(FakeComposeOwnedLayer layer) { this.layer = layer; }
+        public FakeComposeOwnedLayer getLayer() { return layer; }
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeComposeLayerNode {
+        private final FakeComposeCoord coord;
+        FakeComposeLayerNode(FakeComposeOwnedLayer layer) { this.coord = new FakeComposeCoord(layer); }
+        public FakeComposeCoord getOuterCoordinator$ui_release() { return coord; }
+    }
+
+    private static void testFrameIoNodeRegistryAndPropertyMutator() throws Exception {
+        // 1. FrameIo small, compressible, incompressible, slice write & releaseThreadLocals
+        ByteArrayOutputStream wire = new ByteArrayOutputStream();
+        Object lock = new Object();
+        String small = "{\"msg\":\"Pong\",\"protocol_version\":1}";
+        FrameIo.writeJson(wire, lock, small);
+
+        byte[] prefix = "{\"msg\":\"Snapshot\",\"data\":\"".getBytes(StandardCharsets.UTF_8);
+        StringBuilder rep = new StringBuilder();
+        for (int i = 0; i < 3000; i++) rep.append('A');
+        byte[] body = (rep.toString() + "\"}").getBytes(StandardCharsets.UTF_8);
+        byte[] combined = new byte[10 + prefix.length + body.length];
+        System.arraycopy(prefix, 0, combined, 10, prefix.length);
+        System.arraycopy(body, 0, combined, 10 + prefix.length, body.length);
+        FrameIo.writeJsonBytesLocked(wire, combined, 10, prefix.length + body.length);
+
+        // Incompressible >=1KB payload falls back to FRAME_JSON
+        byte[] rand = new byte[1500];
+        new Random(42).nextBytes(rand);
+        FrameIo.writeJsonBytesLocked(wire, rand, 0, rand.length);
+
+        // Release Deflater ThreadLocal cleanly and confirm subsequent write still works
+        FrameIo.releaseThreadLocals();
+        FrameIo.writeJson(wire, lock, small);
+        FrameIo.releaseThreadLocals();
+
+        ByteArrayInputStream bis = new ByteArrayInputStream(wire.toByteArray());
+        FrameIo.Frame f1 = FrameIo.readFrame(bis);
+        assertEq(FrameIo.FRAME_JSON, f1.kind, "small JSON uncompressed");
+        assertEq(small, new String(f1.payload, StandardCharsets.UTF_8), "small JSON roundtrip");
+        FrameIo.Frame f2 = FrameIo.readFrame(bis);
+        assertEq(FrameIo.FRAME_JSON_ZLIB, f2.kind, "compressible slice uses FRAME_JSON_ZLIB");
+        assertTrue(f2.payload.length < prefix.length + body.length, "compressed slice smaller than raw");
+        FrameIo.Frame f3 = FrameIo.readFrame(bis);
+        assertEq(FrameIo.FRAME_JSON, f3.kind, "incompressible >=1KB falls back to FRAME_JSON");
+        FrameIo.Frame f4 = FrameIo.readFrame(bis);
+        assertEq(small, new String(f4.payload, StandardCharsets.UTF_8), "FrameIo works after releaseThreadLocals");
+
+        // 2. AgentEntry.extractProbeHash
+        assertEq("1a2b3c4d", AgentEntry.extractProbeHash("/data/user/0/pkg/code_cache/aui_agent_1a2b3c4d.dex"),
+                "extractProbeHash valid hex");
+        assertEq(null, AgentEntry.extractProbeHash("/data/user/0/pkg/code_cache/aui_agent_nothex!.dex"),
+                "extractProbeHash rejects non-hex");
+        assertEq(null, AgentEntry.extractProbeHash(null), "extractProbeHash handles null");
+
+        // 3. NodeRegistry.runWithTimeout cancellation guard stops late queued work from running
+        AtomicReference<Runnable> queuedTask = new AtomicReference<>();
+        AtomicInteger executedCount = new AtomicInteger(0);
+        boolean timedOut = false;
+        try {
+            NodeRegistry.runWithTimeout(queuedTask::set, () -> {
+                executedCount.incrementAndGet();
+                return "late";
+            }, 15);
+        } catch (IllegalStateException expected) {
+            timedOut = true;
+        }
+        assertTrue(timedOut, "runWithTimeout throws on timeout");
+        assertTrue(queuedTask.get() != null, "runnable was posted");
+        queuedTask.get().run(); // simulate main Looper finally dequeuing the stale task
+        assertEq(0, executedCount.get(), "cancelled timed-out task must NEVER execute");
+
+        // 4. PropertyMutator: validate-before-save, Drawable baseline, raw px textSize, RTL margin, null String, ResetProperty
+        PropertyMutator.resetAll();
+        FakeViewPropTarget target = new FakeViewPropTarget();
+        Object originalDrawable = new Object();
+        target.background = originalDrawable;
+        target.textSizePx = 42.5f;
+        target.text = "Init";
+        target.marginRelative = true;
+        target.marginStart = 16;
+        target.marginEnd = 24;
+        target.marginLeft = 24;
+        target.marginTop = 10;
+        target.marginRight = 16;
+        target.marginBottom = 12;
+        target.tagText = null;
+        long vid = NodeRegistry.idFor(target);
+
+        // Invalid inputs MUST throw without recording dirty baselines
+        boolean badColorThrew = false;
+        try {
+            PropertyMutator.applyProperty(vid, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "not-hex"));
+        } catch (IllegalArgumentException expected) {
+            badColorThrew = true;
+        }
+        assertTrue(badColorThrew, "invalid color rejected");
+        boolean badCustomThrew = false;
+        try {
+            PropertyMutator.applyProperty(vid, "custom:DoesNotExist", new org.json.JSONObject().put("type", "String").put("val", "x"));
+        } catch (NoSuchMethodException expected) {
+            badCustomThrew = true;
+        }
+        assertTrue(badCustomThrew, "missing custom setter rejected");
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "failed edits must NOT pollute ORIGINALS");
+
+        // Mutate bg_color, text_size_sp, margin_top (preserves RTL), margin_left (clears RTL), custom:TagText (null -> "abc")
+        PropertyMutator.applyProperty(vid, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "#FFFF0000"));
+        assertTrue(target.background != originalDrawable, "bg_color overwritten");
+        PropertyMutator.applyProperty(vid, "text_size_sp", new org.json.JSONObject().put("type", "Float").put("val", 20.0));
+        assertEq(55.0f, target.textSizePx, "text_size_sp mutated");
+        PropertyMutator.applyProperty(vid, "margin_top", new org.json.JSONObject().put("type", "Int").put("val", 30));
+        assertTrue(target.marginRelative, "margin_top edit must preserve RTL relative flags");
+        PropertyMutator.applyProperty(vid, "margin_left", new org.json.JSONObject().put("type", "Int").put("val", 50));
+        assertFalse(target.marginRelative, "margin_left edit clears relative flag during live override");
+        PropertyMutator.applyProperty(vid, "custom:TagText", new org.json.JSONObject().put("type", "String").put("val", "abc"));
+        assertEq("abc", target.tagText, "custom String mutated");
+
+        // Single-property restores
+        assertEq(1, PropertyMutator.resetProperty(vid, "bg_color"), "resetProperty bg_color");
+        assertTrue(target.background == originalDrawable, "bg_color single reset restores exact original Drawable");
+        assertEq(1, PropertyMutator.resetProperty(vid, "text_size_sp"), "resetProperty text_size_sp");
+        assertEq(42.5f, target.textSizePx, "text_size_sp single reset restores exact raw px baseline");
+        assertEq(1, PropertyMutator.resetProperty(vid, "margin_left"), "resetProperty margin_left");
+        assertEq(24, target.marginLeft, "margin_left restored");
+        assertTrue(target.marginRelative && target.marginStart == 16 && target.marginEnd == 24,
+                "margin_left single reset restores RTL start/end margins");
+        assertEq(1, PropertyMutator.resetProperty(vid, "custom:TagText"), "resetProperty custom:TagText");
+        assertEq(null, target.tagText, "null String custom prop restores null (not literal \"null\")");
+        assertEq(1, PropertyMutator.resetProperty(vid, "margin_top"), "resetProperty margin_top");
+        assertEq(10, target.marginTop, "margin_top restored");
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "all single-property resets clear dirty state");
+
+        // Compose GraphicsLayer single-property restore
+        FakeComposeOwnedLayer layer = new FakeComposeOwnedLayer();
+        FakeComposeLayerNode cNode = new FakeComposeLayerNode(layer);
+        long cid = NodeRegistry.idFor(cNode);
+        PropertyMutator.applyProperty(cid, "alpha", new org.json.JSONObject().put("type", "Float").put("val", 0.5));
+        PropertyMutator.applyProperty(cid, "scale_x", new org.json.JSONObject().put("type", "Float").put("val", 1.5));
+        assertEq(0.5f, layer.alpha, "compose alpha mutated");
+        assertEq(1.5f, layer.scaleX, "compose scale_x mutated");
+        assertEq(1, PropertyMutator.resetProperty(cid, "alpha"), "compose single resetProperty alpha");
+        assertEq(1.0f, layer.alpha, "compose alpha restored");
+        assertEq(1.5f, layer.scaleX, "compose scale_x untouched by alpha reset");
+        assertEq(1, PropertyMutator.getAliveDirtyNodeIds().length(), "compose node still dirty for scale_x");
+        assertEq(1, PropertyMutator.resetProperty(cid, "scale_x"), "compose single resetProperty scale_x");
+        assertEq(1.0f, layer.scaleX, "compose scale_x restored");
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "compose node clean after both resets");
     }
 
     private static final class FakeSemKey {
@@ -866,10 +1671,579 @@ public final class AgentPureSelfTest {
         NetworkCaptureManager.clearHistory();
     }
 
+    // ---- WP-04 Host-JVM pure-logic test suites ----
+
+    @SuppressWarnings("unused")
+    private static final class FakeConstraintLp {
+        int startToStart = 0;
+        int topToBottom = 0x7f0a0012;
+        int leftToLeft = -1;
+        int baselineToBaseline = -1;
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeEmptyConstraintLp {
+        int startToStart = -1;
+        int topToTop = -1;
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeCustomPropWidget {
+        private int badgeColor = 0xFF112233;
+        private float cornerRadius = 12.345f;
+        private int maxItems = 7;
+        private boolean highlighted = true;
+        private String subtitle = "Hot";
+        private String nullText = null;
+        private int onlyGetter = 99;
+
+        public int getBadgeColor() { return badgeColor; }
+        public void setBadgeColor(int v) { this.badgeColor = v; }
+        public float getCornerRadius() { return cornerRadius; }
+        public void setCornerRadius(float v) { this.cornerRadius = v; }
+        public int getMaxItems() { return maxItems; }
+        public void setMaxItems(int v) { this.maxItems = v; }
+        public boolean isHighlighted() { return highlighted; }
+        public void setHighlighted(boolean v) { this.highlighted = v; }
+        public String getSubtitle() { return subtitle; }
+        public void setSubtitle(String v) { this.subtitle = v; }
+        public String getNullText() { return nullText; }
+        public void setNullText(String v) { this.nullText = v; }
+        public int getOnlyGetter() { return onlyGetter; }
+        public String getMismatchType() { return "x"; }
+        public void setMismatchType(int v) {}
+    }
+
+    @SuppressWarnings("unused")
+    private static final class FakeManyCustomPropsWidget {
+        public int getP01() { return 1; } public void setP01(int v) {}
+        public int getP02() { return 2; } public void setP02(int v) {}
+        public int getP03() { return 3; } public void setP03(int v) {}
+        public int getP04() { return 4; } public void setP04(int v) {}
+        public int getP05() { return 5; } public void setP05(int v) {}
+        public int getP06() { return 6; } public void setP06(int v) {}
+        public int getP07() { return 7; } public void setP07(int v) {}
+        public int getP08() { return 8; } public void setP08(int v) {}
+        public int getP09() { return 9; } public void setP09(int v) {}
+        public int getP10() { return 10; } public void setP10(int v) {}
+        public int getP11() { return 11; } public void setP11(int v) {}
+        public int getP12() { return 12; } public void setP12(int v) {}
+        public int getP13() { return 13; } public void setP13(int v) {}
+        public int getP14() { return 14; } public void setP14(int v) {}
+        public int getP15() { return 15; } public void setP15(int v) {}
+        public int getP16() { return 16; } public void setP16(int v) {}
+        public int getP17() { return 17; } public void setP17(int v) {}
+        public int getP18() { return 18; } public void setP18(int v) {}
+    }
+
+    private static void testFrameIoBoundariesAndInteropFixture(Path frameBinOut) throws Exception {
+        // 1. Exact 1KB (1024-byte) compression threshold boundary: 1023B stays FRAME_JSON, 1024B compresses
+        byte[] below = new byte[1023];
+        Arrays.fill(below, (byte) 'A');
+        byte[] atThreshold = new byte[1024];
+        Arrays.fill(atThreshold, (byte) 'A');
+
+        ByteArrayOutputStream thresholdWire = new ByteArrayOutputStream();
+        FrameIo.writeJsonBytesLocked(thresholdWire, below, 0, below.length);
+        FrameIo.writeJsonBytesLocked(thresholdWire, atThreshold, 0, atThreshold.length);
+        ByteArrayInputStream thresholdIn = new ByteArrayInputStream(thresholdWire.toByteArray());
+
+        FrameIo.Frame fBelow = FrameIo.readFrame(thresholdIn);
+        assertEq(FrameIo.FRAME_JSON, fBelow.kind, "1023B payload stays uncompressed FRAME_JSON");
+        assertEq(1023, fBelow.payload.length, "1023B payload exact length");
+        assertTrue(Arrays.equals(below, fBelow.payload), "1023B payload exact bytes");
+
+        FrameIo.Frame fAt = FrameIo.readFrame(thresholdIn);
+        assertEq(FrameIo.FRAME_JSON_ZLIB, fAt.kind, "1024B compressible payload uses FRAME_JSON_ZLIB");
+        assertTrue(fAt.payload.length < 1024, "1024B compressed payload smaller than raw");
+
+        // 2. >64MB and negative frame length rejection + EOF/truncated handling
+        int overLimit = 64 * 1024 * 1024 + 1;
+        byte[] overHdr = new byte[]{
+                FrameIo.FRAME_JSON,
+                (byte) ((overLimit >>> 24) & 0xFF),
+                (byte) ((overLimit >>> 16) & 0xFF),
+                (byte) ((overLimit >>> 8) & 0xFF),
+                (byte) (overLimit & 0xFF)
+        };
+        boolean overThrew = false;
+        try {
+            FrameIo.readFrame(new ByteArrayInputStream(overHdr));
+        } catch (IOException expected) {
+            overThrew = expected.getMessage() != null && expected.getMessage().contains("Invalid frame length");
+        }
+        assertTrue(overThrew, "FrameIo.readFrame rejects >64MB length header");
+
+        byte[] negHdr = new byte[]{FrameIo.FRAME_JSON, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF};
+        boolean negThrew = false;
+        try {
+            FrameIo.readFrame(new ByteArrayInputStream(negHdr));
+        } catch (IOException expected) {
+            negThrew = expected.getMessage() != null && expected.getMessage().contains("Invalid frame length");
+        }
+        assertTrue(negThrew, "FrameIo.readFrame rejects negative frame length");
+
+        assertEq(null, FrameIo.readFrame(new ByteArrayInputStream(new byte[0])), "EOF returns null frame");
+        boolean truncThrew = false;
+        try {
+            FrameIo.readFrame(new ByteArrayInputStream(new byte[]{FrameIo.FRAME_JSON, 0, 0, 0, 10, '{', '}'}));
+        } catch (EOFException expected) {
+            truncThrew = true;
+        }
+        assertTrue(truncThrew, "truncated frame payload throws EOFException");
+
+        // 3. Java -> Rust binary FrameIo interop fixture (small JSON, >=1KB compressed Snapshot, incompressible fallback, PNG)
+        ByteArrayOutputStream interopWire = new ByteArrayOutputStream();
+        String pongJson = "{\"msg\":\"Pong\",\"protocol_version\":1,\"probe_hash\":\"feedface\"}";
+        FrameIo.writeJsonLocked(interopWire, pongJson);
+
+        StringBuilder repeated = new StringBuilder(1400);
+        for (int i = 0; i < 1400; i++) repeated.append('Z');
+        String bigErrJson = "{\"msg\":\"Error\",\"message\":\"" + repeated + "\"}";
+        FrameIo.writeJsonLocked(interopWire, bigErrJson);
+
+        byte[] incompressible = new byte[1500];
+        new Random(20261230L).nextBytes(incompressible);
+        FrameIo.writeJsonBytesLocked(interopWire, incompressible, 0, incompressible.length);
+
+        byte[] fakePng = new byte[]{(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 1, 2, 3, 4};
+        FrameIo.writeFrameLocked(interopWire, FrameIo.FRAME_PNG, fakePng);
+        FrameIo.releaseThreadLocals();
+
+        byte[] wireBytes = interopWire.toByteArray();
+        ByteArrayInputStream verifyIn = new ByteArrayInputStream(wireBytes);
+        assertEq(FrameIo.FRAME_JSON, FrameIo.readFrame(verifyIn).kind, "interop frame 1 is FRAME_JSON");
+        assertEq(FrameIo.FRAME_JSON_ZLIB, FrameIo.readFrame(verifyIn).kind, "interop frame 2 is FRAME_JSON_ZLIB");
+        FrameIo.Frame fIncomp = FrameIo.readFrame(verifyIn);
+        assertEq(FrameIo.FRAME_JSON, fIncomp.kind, "interop frame 3 falls back to FRAME_JSON");
+        assertTrue(Arrays.equals(incompressible, fIncomp.payload), "interop frame 3 preserves random bytes");
+        FrameIo.Frame fPng = FrameIo.readFrame(verifyIn);
+        assertEq(FrameIo.FRAME_PNG, fPng.kind, "interop frame 4 is FRAME_PNG");
+        assertTrue(Arrays.equals(fakePng, fPng.payload), "interop frame 4 preserves PNG bytes");
+
+        if (frameBinOut != null) {
+            if (frameBinOut.getParent() != null) {
+                Files.createDirectories(frameBinOut.getParent());
+            }
+            Files.write(frameBinOut, wireBytes);
+        }
+    }
+
+    private static void testViewInspectorPureFunctions() throws Exception {
+        // 1. Framework class classification & ClassMeta
+        String[] fwNames = new String[]{
+                null, "android.widget.TextView", "androidx.recyclerview.widget.RecyclerView",
+                "com.android.internal.policy.DecorView", "com.google.android.material.button.MaterialButton",
+                "java.lang.Object", "kotlin.Unit", "kotlinx.coroutines.Job",
+                "com.airbnb.lottie.LottieAnimationView", "com.bumptech.glide.Glide",
+                "com.squareup.okhttp3.OkHttpClient", "coil.compose.AsyncImage"
+        };
+        for (String fw : fwNames) {
+            assertTrue(ViewInspector.isFrameworkClassName(fw), "framework class: " + fw);
+        }
+        assertFalse(ViewInspector.isFrameworkClassName("com.demo.widget.PriceBadgeView"), "custom class");
+        assertFalse(ViewInspector.isFrameworkClassName("dev.aui.sample.CustomCard"), "sample custom class");
+
+        ViewInspector.ClassMeta customMeta = ViewInspector.classMeta(FakeCustomPropWidget.class);
+        assertTrue(customMeta.isCustom, "FakeCustomPropWidget is custom");
+        assertFalse(customMeta.isComposeHost, "FakeCustomPropWidget is not ComposeHost");
+        assertEq("FakeCustomPropWidget", customMeta.simpleName, "ClassMeta simpleName");
+        assertTrue(ViewInspector.isFrameworkClass(null), "null class is framework");
+        assertTrue(ViewInspector.isFrameworkClass(String.class), "String.class is framework");
+        assertFalse(ViewInspector.isFrameworkClass(FakeCustomPropWidget.class), "custom class not framework");
+
+        // 2. Color formatting & parsing
+        assertEq("#FF112233", ViewInspector.formatColor(0xFF112233), "formatColor opaque");
+        assertEq("#00000000", ViewInspector.formatColor(0x00000000), "formatColor transparent");
+        assertEq("#80ABCDEF", ViewInspector.formatColor(0x80ABCDEF), "formatColor translucent");
+        assertEq(Integer.valueOf(0xFF112233), ViewInspector.parseColor("#112233"), "parseColor 6-hex with #");
+        assertEq(Integer.valueOf(0xFFAABBCC), ViewInspector.parseColor("  aabbcc "), "parseColor 6-hex trimmed");
+        assertEq(Integer.valueOf(0x80112233), ViewInspector.parseColor("#80112233"), "parseColor 8-hex");
+        assertEq(Integer.valueOf(0x00000000), ViewInspector.parseColor("00000000"), "parseColor 8-hex zero");
+        assertEq(null, ViewInspector.parseColor(null), "parseColor null");
+        assertEq(null, ViewInspector.parseColor("#123"), "parseColor 3-hex rejected");
+        assertEq(null, ViewInspector.parseColor("#1234567"), "parseColor 7-hex rejected");
+        assertEq(null, ViewInspector.parseColor("#GGGGGG"), "parseColor non-hex rejected");
+
+        // 3. Visibility, rounding, FNV mix & layoutModeEnum
+        assertEq("VISIBLE", ViewInspector.visibilityName(View.VISIBLE), "visibilityName VISIBLE");
+        assertEq("INVISIBLE", ViewInspector.visibilityName(View.INVISIBLE), "visibilityName INVISIBLE");
+        assertEq("GONE", ViewInspector.visibilityName(View.GONE), "visibilityName GONE");
+        assertEq(View.VISIBLE, ViewInspector.parseVisibility("visible"), "parseVisibility visible");
+        assertEq(View.INVISIBLE, ViewInspector.parseVisibility("INVISIBLE"), "parseVisibility INVISIBLE");
+        assertEq(View.GONE, ViewInspector.parseVisibility("gone"), "parseVisibility gone");
+        assertEq(View.VISIBLE, ViewInspector.parseVisibility("unknown"), "parseVisibility fallback VISIBLE");
+
+        assertEq(1.23, ViewInspector.round2(1.234f), "round2 down");
+        assertEq(1.24, ViewInspector.round2(1.236f), "round2 up");
+        long hSeed = 1469598103934665603L;
+        assertEq(ViewInspector.mix(hSeed, 42L), ViewInspector.mix(hSeed, 42L), "mix is deterministic");
+        assertTrue(ViewInspector.mix(ViewInspector.mix(hSeed, 17L), 1L)
+                != ViewInspector.mix(ViewInspector.mix(hSeed, 1L), 17L), "chained mix is order-sensitive");
+
+        assertEq("MATCH_PARENT", ViewInspector.layoutModeEnum(ViewGroup.LayoutParams.MATCH_PARENT), "MATCH_PARENT");
+        assertEq("WRAP_CONTENT", ViewInspector.layoutModeEnum(ViewGroup.LayoutParams.WRAP_CONTENT), "WRAP_CONTENT");
+        assertEq("FIXED", ViewInspector.layoutModeEnum(0), "FIXED 0");
+        assertEq("FIXED", ViewInspector.layoutModeEnum(320), "FIXED 320");
+
+        // 4. Gravity formatting
+        assertEq("NO_GRAVITY", ViewInspector.formatGravity(Gravity.NO_GRAVITY), "NO_GRAVITY");
+        assertEq("start|top", ViewInspector.formatGravity(Gravity.START | Gravity.TOP), "start|top");
+        assertEq("end|bottom", ViewInspector.formatGravity(Gravity.END | Gravity.BOTTOM), "end|bottom");
+        assertEq("center_horizontal|center_vertical",
+                ViewInspector.formatGravity(Gravity.CENTER_HORIZONTAL | Gravity.CENTER_VERTICAL), "center");
+        assertEq("left", ViewInspector.formatGravity(Gravity.LEFT), "left");
+        assertEq("right", ViewInspector.formatGravity(Gravity.RIGHT), "right");
+        assertEq("0x8", ViewInspector.formatGravity(0x00000008), "unknown gravity bitmask hex");
+
+        // 5. Constraint summary extraction
+        assertEq("startToStart=parent, topToBottom=0x7f0a0012",
+                ViewInspector.extractConstraintSummaryFromObject(new FakeConstraintLp()),
+                "constraint summary formats parent & hex target ID");
+        assertEq(null, ViewInspector.extractConstraintSummaryFromObject(new FakeEmptyConstraintLp()),
+                "unconstrained LayoutParams returns null");
+
+        // 6. prop() JSON structure
+        org.json.JSONObject pRo = ViewInspector.prop("width", "Width", "Layout", "Int", 1080, false, "root readonly");
+        assertEq("width", pRo.optString("key"), "prop key");
+        assertEq("Layout", pRo.optString("group"), "prop group");
+        assertEq(false, pRo.optBoolean("editable"), "prop editable");
+        assertEq("root readonly", pRo.optString("readonly_reason"), "prop readonly_reason");
+        assertEq("Int", pRo.optJSONObject("value").optString("type"), "prop value type");
+        assertEq(1080, pRo.optJSONObject("value").optInt("val"), "prop value val");
+        org.json.JSONObject pEd = ViewInspector.prop("alpha", "Alpha", "Appearance", "Float", 0.5, true, null);
+        assertFalse(pEd.has("readonly_reason"), "editable prop omits null readonly_reason");
+
+        // 7. Custom View reflected property extraction & 16-property cap
+        org.json.JSONArray customProps = new org.json.JSONArray();
+        ViewInspector.collectCustomPropertiesFromObject(new FakeCustomPropWidget(), customProps);
+        assertEq(5, customProps.length(), "5 valid non-null getter/setter pairs extracted");
+        // Alphabetically sorted: BadgeColor, CornerRadius, Highlighted, MaxItems, Subtitle
+        assertEq("custom:BadgeColor", customProps.optJSONObject(0).optString("key"), "sorted #0 BadgeColor");
+        assertEq("Color", customProps.optJSONObject(0).optJSONObject("value").optString("type"), "color heuristic");
+        assertEq("#FF112233", customProps.optJSONObject(0).optJSONObject("value").optString("val"), "color formatted");
+        assertEq("custom:CornerRadius", customProps.optJSONObject(1).optString("key"), "sorted #1 CornerRadius");
+        assertEq("Float", customProps.optJSONObject(1).optJSONObject("value").optString("type"), "float prop");
+        assertEq(12.35, customProps.optJSONObject(1).optJSONObject("value").optDouble("val"), "float rounded2");
+        assertEq("custom:Highlighted", customProps.optJSONObject(2).optString("key"), "sorted #2 Highlighted");
+        assertEq("Bool", customProps.optJSONObject(2).optJSONObject("value").optString("type"), "bool prop");
+        assertEq("custom:MaxItems", customProps.optJSONObject(3).optString("key"), "sorted #3 MaxItems");
+        assertEq("Int", customProps.optJSONObject(3).optJSONObject("value").optString("type"), "int prop");
+        assertEq("custom:Subtitle", customProps.optJSONObject(4).optString("key"), "sorted #4 Subtitle");
+        assertEq("Hot", customProps.optJSONObject(4).optJSONObject("value").optString("val"), "string prop");
+
+        org.json.JSONArray cappedProps = new org.json.JSONArray();
+        ViewInspector.collectCustomPropertiesFromObject(new FakeManyCustomPropsWidget(), cappedProps);
+        assertEq(16, cappedProps.length(), "custom properties capped at 16");
+    }
+
+    private static long allocateEphemeralRegisteredObject(List<WeakReference<Object>> sentinelOut) {
+        Object ephemeral = new byte[64 * 1024];
+        sentinelOut.add(new WeakReference<>(ephemeral));
+        return NodeRegistry.idFor(ephemeral);
+    }
+
+    private static void forceGcUntilCleared(WeakReference<?> sentinel) throws Exception {
+        long deadline = System.nanoTime() + 3_000_000_000L;
+        while (sentinel.get() != null && System.nanoTime() < deadline) {
+            byte[][] pressure = new byte[64][];
+            for (int i = 0; i < pressure.length; i++) {
+                pressure[i] = new byte[32 * 1024];
+            }
+            System.gc();
+            Thread.sleep(15);
+        }
+        // One extra nudge so ReferenceQueue receives the cleared WeakIdentityKey
+        System.gc();
+        Thread.sleep(20);
+    }
+
+    private static void testNodeRegistryWeakGcAndReallocation() throws Exception {
+        assertEq(0L, NodeRegistry.idFor(null), "idFor(null) == 0");
+
+        // Identity semantics: distinct objects with equal value get distinct IDs
+        String a = new String("identical-content");
+        String b = new String("identical-content");
+        long idA = NodeRegistry.idFor(a);
+        long idB = NodeRegistry.idFor(b);
+        assertTrue(idA > 0 && idB > idA, "distinct equal objects get strictly increasing IDs");
+        assertEq(idA, NodeRegistry.idFor(a), "idFor is stable for same instance");
+        assertTrue(NodeRegistry.get(idA) == a && NodeRegistry.get(idB) == b, "get returns exact instances");
+
+        // Weak GC reclamation + expungeStale + re-allocation
+        List<WeakReference<Object>> sentinels = new ArrayList<>();
+        long deadId = allocateEphemeralRegisteredObject(sentinels);
+        assertTrue(deadId > idB, "ephemeral object got fresh ID");
+        forceGcUntilCleared(sentinels.get(0));
+        assertEq(null, sentinels.get(0).get(), "ephemeral object was garbage collected");
+
+        NodeRegistry.expungeStale();
+        assertEq(null, NodeRegistry.get(deadId), "NodeRegistry.get returns null after GC + expungeStale");
+
+        // Verify ID_TO_OBJECT map dropped the stale entry (no memory leak)
+        Field idMapField = NodeRegistry.class.getDeclaredField("ID_TO_OBJECT");
+        idMapField.setAccessible(true);
+        Map<?, ?> idMap = (Map<?, ?>) idMapField.get(null);
+        assertFalse(idMap.containsKey(deadId), "ID_TO_OBJECT purged collected entry");
+
+        // Post-GC allocation issues strictly greater ID and stays retrievable
+        Object reborn = new Object();
+        long rebornId = NodeRegistry.idFor(reborn);
+        assertTrue(rebornId > deadId, "re-allocated object gets strictly greater monotonic ID");
+        assertTrue(NodeRegistry.get(rebornId) == reborn, "re-allocated object retrievable");
+    }
+
+    private static long mutateEphemeralTargetForGc(List<WeakReference<Object>> sentinelOut) throws Exception {
+        FakeViewPropTarget deadTarget = new FakeViewPropTarget();
+        deadTarget.background = new Object();
+        sentinelOut.add(new WeakReference<>(deadTarget));
+        long id = NodeRegistry.idFor(deadTarget);
+        PropertyMutator.applyProperty(id, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "#FF123456"));
+        return id;
+    }
+
+    private static void testPropertyMutatorGuardsAndFullResetPaths() throws Exception {
+        PropertyMutator.resetAll();
+
+        // 1. canonicalKey normalization
+        assertEq("width", PropertyMutator.canonicalKey("width_mode"), "canonicalKey width_mode");
+        assertEq("height", PropertyMutator.canonicalKey("height_mode"), "canonicalKey height_mode");
+        assertEq("alpha", PropertyMutator.canonicalKey("alpha"), "canonicalKey alpha");
+
+        // 2. Read-only property guards & detached node rejection
+        FakeViewPropTarget target = new FakeViewPropTarget();
+        Object origBg = new Object();
+        target.background = origBg;
+        target.textSizePx = 36.0f;
+        target.text = "Hello";
+        target.marginRelative = true;
+        target.marginStart = 12;
+        target.marginEnd = 20;
+        target.marginLeft = 12;
+        target.marginRight = 20;
+        long vid = NodeRegistry.idFor(target);
+
+        for (String roKey : new String[]{"res_id", "class_name"}) {
+            boolean roThrew = false;
+            try {
+                PropertyMutator.applyProperty(vid, roKey, new org.json.JSONObject().put("type", "String").put("val", "x"));
+            } catch (IllegalArgumentException expected) {
+                roThrew = expected.getMessage() != null && expected.getMessage().contains("read-only");
+            }
+            assertTrue(roThrew, "read-only guard blocks " + roKey);
+        }
+
+        boolean missingNodeThrew = false;
+        try {
+            PropertyMutator.applyProperty(999_999_999L, "bg_color",
+                    new org.json.JSONObject().put("type", "Color").put("val", "#FFFFFFFF"));
+        } catch (IllegalStateException expected) {
+            missingNodeThrew = true;
+        }
+        assertTrue(missingNodeThrew, "detached/unknown nodeId throws IllegalStateException");
+
+        // 3. Invalid parameter rejections must not dirty ORIGINALS
+        Object[] badFloats = new Object[]{Double.NaN, Double.POSITIVE_INFINITY, "not-a-number"};
+        for (Object bad : badFloats) {
+            boolean threw = false;
+            try {
+                PropertyMutator.applyProperty(vid, "text_size_sp",
+                        new org.json.JSONObject().put("type", "Float").put("val", bad));
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            assertTrue(threw, "invalid float rejected: " + bad);
+        }
+        boolean badIntThrew = false;
+        try {
+            PropertyMutator.applyProperty(vid, "margin_left",
+                    new org.json.JSONObject().put("type", "Int").put("val", "twelve"));
+        } catch (IllegalArgumentException expected) {
+            badIntThrew = true;
+        }
+        assertTrue(badIntThrew, "non-numeric int rejected");
+        boolean unsupportedKeyThrew = false;
+        try {
+            PropertyMutator.applyProperty(vid, "no_such_key",
+                    new org.json.JSONObject().put("type", "Int").put("val", 1));
+        } catch (IllegalArgumentException expected) {
+            unsupportedKeyThrew = true;
+        }
+        assertTrue(unsupportedKeyThrew, "unsupported property key rejected");
+        boolean badCustomColorThrew = false;
+        try {
+            PropertyMutator.applyProperty(vid, "custom:TagText",
+                    new org.json.JSONObject().put("type", "Color").put("val", "not-color"));
+        } catch (IllegalArgumentException expected) {
+            badCustomColorThrew = true;
+        }
+        assertTrue(badCustomColorThrew, "invalid custom Color rejected");
+
+        // Compose read-only & missing-layer rejections
+        FakeComposeLayerNode validCompose = new FakeComposeLayerNode(new FakeComposeOwnedLayer());
+        long cidValid = NodeRegistry.idFor(validCompose);
+        boolean composeRoThrew = false;
+        try {
+            PropertyMutator.applyProperty(cidValid, "text",
+                    new org.json.JSONObject().put("type", "Float").put("val", 1.0));
+        } catch (IllegalArgumentException expected) {
+            composeRoThrew = expected.getMessage() != null && expected.getMessage().contains("read-only");
+        }
+        assertTrue(composeRoThrew, "Compose unsupported property rejected as read-only");
+
+        Object noLayerCompose = new Object();
+        long cidNoLayer = NodeRegistry.idFor(noLayerCompose);
+        boolean noLayerThrew = false;
+        try {
+            PropertyMutator.applyProperty(cidNoLayer, "alpha",
+                    new org.json.JSONObject().put("type", "Float").put("val", 0.5));
+        } catch (IllegalStateException expected) {
+            noLayerThrew = true;
+        }
+        assertTrue(noLayerThrew, "Compose node without GraphicsLayer throws IllegalStateException");
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "all rejected mutations left ORIGINALS clean");
+
+        // 4. Double mutation preserves FIRST baseline, and dual horizontal margin RTL restore waits for both
+        PropertyMutator.applyProperty(vid, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "#FFFF0000"));
+        PropertyMutator.applyProperty(vid, "bg_color", new org.json.JSONObject().put("type", "Color").put("val", "#FF00FF00"));
+        assertEq(1, PropertyMutator.resetProperty(vid, "bg_color"), "resetProperty after double edit");
+        assertTrue(target.background == origBg, "double edit preserved FIRST original Drawable baseline");
+        assertEq(0, PropertyMutator.resetProperty(vid, "bg_color"), "second resetProperty returns 0");
+        assertEq(0, PropertyMutator.resetProperty(vid, ""), "empty key resetProperty returns 0");
+
+        PropertyMutator.applyProperty(vid, "margin_left", new org.json.JSONObject().put("type", "Int").put("val", 40));
+        PropertyMutator.applyProperty(vid, "margin_right", new org.json.JSONObject().put("type", "Int").put("val", 60));
+        assertFalse(target.marginRelative, "both horizontal edits clear relative flag");
+        assertEq(1, PropertyMutator.resetProperty(vid, "margin_left"), "reset margin_left only");
+        assertEq(12, target.marginLeft, "margin_left restored");
+        assertFalse(target.marginRelative, "RTL must NOT restore while margin_right is still dirty");
+        assertEq(1, PropertyMutator.resetProperty(vid, "margin_right"), "reset margin_right");
+        assertEq(20, target.marginRight, "margin_right restored");
+        assertTrue(target.marginRelative && target.marginStart == 12 && target.marginEnd == 20,
+                "RTL restored once both horizontal margins are clean");
+
+        // 5. resetNode isolates target node while resetAll clears remaining nodes
+        FakeViewPropTarget target2 = new FakeViewPropTarget();
+        target2.text = "KeepMeDirty";
+        long vid2 = NodeRegistry.idFor(target2);
+        PropertyMutator.applyProperty(vid, "text", new org.json.JSONObject().put("type", "String").put("val", "Changed1"));
+        PropertyMutator.applyProperty(vid, "margin_bottom", new org.json.JSONObject().put("type", "Int").put("val", 99));
+        PropertyMutator.applyProperty(vid2, "text", new org.json.JSONObject().put("type", "String").put("val", "Changed2"));
+        assertEq(2, PropertyMutator.resetNode(vid), "resetNode restores both dirty props on vid");
+        assertEq("Hello", target.text.toString(), "vid text restored");
+        assertEq(0, target.marginBottom, "vid margin_bottom restored");
+        assertEq("Changed2", target2.text.toString(), "vid2 untouched by resetNode(vid)");
+        assertEq(1, PropertyMutator.getAliveDirtyNodeIds().length(), "only vid2 remains dirty");
+        assertEq(1, PropertyMutator.resetAll(), "resetAll restores vid2");
+        assertEq("KeepMeDirty", target2.text.toString(), "vid2 restored by resetAll");
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "all baselines clean");
+
+        // 6. purgeDeadBaselines removes GC'd targets automatically
+        List<WeakReference<Object>> deadRefs = new ArrayList<>();
+        mutateEphemeralTargetForGc(deadRefs);
+        forceGcUntilCleared(deadRefs.get(0));
+        assertEq(null, deadRefs.get(0).get(), "ephemeral mutated target collected");
+        PropertyMutator.purgeDeadBaselines();
+        assertEq(0, PropertyMutator.getAliveDirtyNodeIds().length(), "purgeDeadBaselines removed dead baseline");
+    }
+
+    private static void testNetworkCaptureManagerEvictionAndSuppression() {
+        NetworkCaptureManager.clearHistory();
+        try {
+            // 1. Capacity eviction (> MAX_RECORDS = 500) + in-place update accounting
+            for (long id = 1; id <= 520; id++) {
+                org.json.JSONObject rec = NetworkCaptureManager.buildRecordJson(
+                        id, 1700000000000L + id, 5L, "Completed", "OkHttp", "GET",
+                        "https://example.com/item/" + id,
+                        Collections.emptyList(), OkHttpHook.HEADER_STAGE_WIRE,
+                        null, null, 200, "OK", Collections.emptyList(), null, null, null);
+                NetworkCaptureManager.emitRecord(rec, id, 0L);
+            }
+            assertEq(NetworkCaptureManager.MAX_RECORDS, NetworkCaptureManager.historySize(),
+                    "history capped at MAX_RECORDS (500)");
+            WindowCollector.ExposedBaos capBaos = new WindowCollector.ExposedBaos(4096);
+            NetworkCaptureManager.writeHistoryResponseToBaos(capBaos);
+            String capJson = toUtf8(capBaos);
+            assertFalse(capJson.contains("\"request_id\":1,"), "oldest record #1 evicted");
+            assertFalse(capJson.contains("\"request_id\":20,"), "oldest record #20 evicted");
+            assertTrue(capJson.contains("\"request_id\":21,"), "record #21 retained");
+            assertTrue(capJson.contains("\"request_id\":520,"), "newest record #520 retained");
+
+            long beforeUpdateBytes = NetworkCaptureManager.totalRetainedBytes();
+            org.json.JSONObject bigger520 = NetworkCaptureManager.buildRecordJson(
+                    520L, 1700000000520L, 12L, "Completed", "OkHttp", "GET",
+                    "https://example.com/item/520",
+                    Collections.emptyList(), OkHttpHook.HEADER_STAGE_WIRE,
+                    null, null, 200, "OK", Collections.emptyList(),
+                    new NetworkCaptureManager.DecodedBody("X".repeat(2000), 2000, false, false),
+                    "text/plain", null);
+            NetworkCaptureManager.emitRecord(bigger520, 520L, 0L);
+            assertEq(NetworkCaptureManager.MAX_RECORDS, NetworkCaptureManager.historySize(),
+                    "in-place update keeps history size at 500");
+            assertTrue(NetworkCaptureManager.totalRetainedBytes() >= beforeUpdateBytes + 2000L,
+                    "in-place update adjusts totalRetainedBytes accurately");
+
+            // 2. Byte-budget eviction (> MAX_TOTAL_BODY_BYTES = 32 MiB)
+            NetworkCaptureManager.clearHistory();
+            String bigChunk = "B".repeat(1_500_000);
+            for (long id = 1001; id <= 1025; id++) {
+                org.json.JSONObject rec = NetworkCaptureManager.buildRecordJson(
+                        id, 1700000000000L + id, 10L, "Completed", "OkHttp", "POST",
+                        "https://example.com/bulk/" + id,
+                        Collections.emptyList(), OkHttpHook.HEADER_STAGE_WIRE,
+                        null, null, 200, "OK", Collections.emptyList(),
+                        new NetworkCaptureManager.DecodedBody(bigChunk, bigChunk.length(), false, false),
+                        "text/plain", null);
+                NetworkCaptureManager.emitRecord(rec, id, 0L);
+            }
+            assertTrue(NetworkCaptureManager.totalRetainedBytes() <= NetworkCaptureManager.MAX_TOTAL_BODY_BYTES,
+                    "byte-budget eviction keeps totalRetainedBytes <= 32 MiB (actual="
+                            + NetworkCaptureManager.totalRetainedBytes() + ")");
+            assertTrue(NetworkCaptureManager.historySize() > 0 && NetworkCaptureManager.historySize() < 25,
+                    "byte-budget evicted oldest oversized records (size=" + NetworkCaptureManager.historySize() + ")");
+
+            // 3. Capturing disabled suppresses recording and marks capturing=false in history
+            NetworkCaptureManager.clearHistory();
+            NetworkCaptureManager.setCapturing(false);
+            org.json.JSONObject suppressed = NetworkCaptureManager.buildRecordJson(
+                    2001L, 1700000000000L, 1L, "Completed", "OkHttp", "GET",
+                    "https://example.com/suppressed",
+                    Collections.emptyList(), null, null, null, 200, "OK",
+                    Collections.emptyList(), null, null, null);
+            NetworkCaptureManager.emitRecord(suppressed, 2001L, 0L);
+            assertEq(0, NetworkCaptureManager.historySize(), "capturing=false suppresses emitRecord");
+            WindowCollector.ExposedBaos offBaos = new WindowCollector.ExposedBaos(256);
+            NetworkCaptureManager.writeHistoryResponseToBaos(offBaos);
+            assertTrue(toUtf8(offBaos).startsWith("{\"msg\":\"NetworkHistory\",\"capturing\":false,"),
+                    "writeHistoryResponseToBaos reports capturing=false");
+        } finally {
+            try {
+                Field capF = NetworkCaptureManager.class.getDeclaredField("CAPTURING");
+                capF.setAccessible(true);
+                ((AtomicBoolean) capF.get(null)).set(true);
+            } catch (Throwable t) {
+                throw new AssertionError("failed to restore NetworkCaptureManager.CAPTURING", t);
+            }
+            NetworkCaptureManager.clearHistory();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
+        testFastJsonWriterDeepNestingAndExposedBaos();
+        testWindowCollectorFastPathPureMath();
         testNetworkCapturePureHelpers();
+        testNetworkHostSafetyAndExactAccounting();
+        testNetworkCaptureManagerEvictionAndSuppression();
+        testUrlConnectionHookDefaultPortAndLoopback();
         testComposeInspectorHelpers();
+        testComposeBindingsDirectVectorAndNoModifierToString();
+        testFrameIoNodeRegistryAndPropertyMutator();
+        testFrameIoBoundariesAndInteropFixture(
+                args.length > 2 && !args[2].isEmpty() ? Path.of(args[2]) : null);
+        testViewInspectorPureFunctions();
+        testNodeRegistryWeakGcAndReallocation();
+        testPropertyMutatorGuardsAndFullResetPaths();
         List<OkHttpHook.CapturedRequest> netSamples = testOkHttpHookPipelineOrderingAndStages();
         if (args.length > 0 && !args[0].isEmpty()) {
             writeSnapshotContractFixture(Path.of(args[0]));

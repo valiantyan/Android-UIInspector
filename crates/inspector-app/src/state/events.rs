@@ -1,10 +1,31 @@
-use super::{AppScreen, BusyOp, InspectorApp, WakeSignal};
+use super::{AppScreen, BusyOp, InspectorApp, StatusLevel, WakeSignal};
 use gpui::{Context, Window};
 use inspector_adb::{AdbLogEntry, LogLevel, LogcatWatcher, SessionEvent};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 const MAX_ADB_LOGS: usize = 250;
+pub(super) const LOGCAT_DRAIN_BATCH: usize = 128;
+
+/// Drains up to `max_batch` logcat entries and re-arms `wake_tx` if the batch hit capacity so
+/// bursty crash logs never strand their tail waiting for a future event.
+pub(super) fn drain_logcat_batch(
+    rx: &mpsc::Receiver<AdbLogEntry>,
+    wake_tx: &async_channel::Sender<WakeSignal>,
+    max_batch: usize,
+) -> Vec<AdbLogEntry> {
+    let mut batch = Vec::with_capacity(max_batch.min(LOGCAT_DRAIN_BATCH));
+    for _ in 0..max_batch {
+        match rx.try_recv() {
+            Ok(entry) => batch.push(entry),
+            Err(_) => break,
+        }
+    }
+    if batch.len() == max_batch {
+        let _ = wake_tx.try_send(WakeSignal);
+    }
+    batch
+}
 
 /// Forwards items from a blocking `std::sync::mpsc::Receiver` into a pass-through receiver while
 /// firing a coalesced async wakeup signal so the GPUI event pump sleeps at 0% CPU when idle.
@@ -24,6 +45,27 @@ pub(super) fn bridge_with_wake<T: Send + 'static>(
     rx
 }
 
+/// Pure helper encapsulating bounded logcat/ADB buffer retention (`MAX_ADB_LOGS`) and
+/// unread error filtering so event-loop accounting is directly unit-testable without GPUI.
+pub(super) fn push_adb_log_bounded(
+    logs: &mut std::collections::VecDeque<Arc<AdbLogEntry>>,
+    entry: AdbLogEntry,
+    target_pid: Option<u32>,
+    show_log_panel: bool,
+) -> bool {
+    let is_target_or_agent = entry.source != "logcat"
+        || entry.message.contains("AuiAgent")
+        || target_pid.is_none()
+        || entry.pid == target_pid;
+    let should_increment_unread =
+        entry.level == LogLevel::Error && !show_log_panel && is_target_or_agent;
+    logs.push_back(Arc::new(entry));
+    while logs.len() > MAX_ADB_LOGS {
+        logs.pop_front();
+    }
+    should_increment_unread
+}
+
 impl InspectorApp {
     pub fn push_adb_log(&mut self, level: LogLevel, source: &str, message: impl Into<String>) {
         self.push_adb_log_entry(AdbLogEntry {
@@ -37,19 +79,11 @@ impl InspectorApp {
 
     pub fn push_adb_log_entry(&mut self, entry: AdbLogEntry) {
         let target_pid = self.snapshot.as_ref().map(|s| s.pid);
-        let is_target_or_agent = entry.source != "logcat"
-            || entry.message.contains("AuiAgent")
-            || target_pid.is_none()
-            || entry.pid == target_pid;
-        if entry.level == LogLevel::Error && !self.show_log_panel && is_target_or_agent {
+        if push_adb_log_bounded(&mut self.adb_logs, entry, target_pid, self.show_log_panel) {
             self.unread_error_count += 1;
         }
         if self.show_log_panel {
             self.pending_log_scroll_bottom = true;
-        }
-        self.adb_logs.push_back(entry);
-        while self.adb_logs.len() > MAX_ADB_LOGS {
-            self.adb_logs.pop_front();
         }
     }
 
@@ -138,15 +172,20 @@ impl InspectorApp {
                             cx.global_mut::<crate::ActiveSessionGlobal>().0 = None;
                         }
                         this.dirty_edits = false;
-                        this.dirty_nodes.clear();
+                        Arc::make_mut(&mut this.dirty_nodes).clear();
+                        this.edit_diffs.clear();
+                        this.edit_diff_seqs.clear();
+                        this.show_diff_drawer = false;
                         this.pending_refresh = None;
                         this.push_adb_log(
                             LogLevel::Error,
                             "Session",
                             format!("目标进程连接断开（可能已闪退或重启）: {reason}"),
                         );
-                        this.status_text =
-                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈");
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("目标进程已断开 ({reason})，点击右下角日志可查看崩溃堆栈"),
+                        );
                         main_ui_dirty = true;
                     } else if let Some(reason) = latest_change
                         && this.auto_refresh
@@ -162,19 +201,14 @@ impl InspectorApp {
                         }
                     }
                     if device_changed && this.screen == AppScreen::Launcher && !this.is_busy() {
-                        this.refresh_devices(window, cx);
+                        this.refresh_devices(cx);
                     }
 
-                    // Drain bounded batch of real-time logcat entries
-                    let mut incoming_logs = Vec::new();
-                    if let Some(lrx) = &this.logcat_rx {
-                        for _ in 0..128 {
-                            match lrx.try_recv() {
-                                Ok(entry) => incoming_logs.push(entry),
-                                Err(_) => break,
-                            }
-                        }
-                    }
+                    // Drain bounded batch of real-time logcat entries, re-waking if full
+                    let incoming_logs = match &this.logcat_rx {
+                        Some(lrx) => drain_logcat_batch(lrx, &this.wake_tx, LOGCAT_DRAIN_BATCH),
+                        None => Vec::new(),
+                    };
                     if !incoming_logs.is_empty() {
                         let prev_unread = this.unread_error_count;
                         let target_pid = this.snapshot.as_ref().map(|s| s.pid);
@@ -210,5 +244,143 @@ impl InspectorApp {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_log(idx: usize) -> AdbLogEntry {
+        AdbLogEntry {
+            level: LogLevel::Error,
+            source: "logcat".into(),
+            pid: Some(42),
+            message: format!("crash line #{idx}"),
+            stack_fqcn: None,
+        }
+    }
+
+    #[test]
+    fn drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained() {
+        let (log_tx, log_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+
+        for i in 0..300 {
+            log_tx.send(sample_log(i)).unwrap();
+        }
+        // Single coalesced wake signal arrives at the start of the burst
+        wake_tx.try_send(WakeSignal).unwrap();
+
+        let mut drained = Vec::new();
+        let mut wake_turns = 0usize;
+        while wake_rx.try_recv().is_ok() {
+            wake_turns += 1;
+            assert!(wake_turns <= 10, "unexpected wake loop");
+            drained.extend(drain_logcat_batch(&log_rx, &wake_tx, LOGCAT_DRAIN_BATCH));
+        }
+
+        assert_eq!(drained.len(), 300);
+        assert_eq!(wake_turns, 3);
+        assert_eq!(drained.first().unwrap().message, "crash line #0");
+        assert_eq!(drained.last().unwrap().message, "crash line #299");
+        // No redundant extra wake armed once the final partial batch (< 128) completed
+        assert!(wake_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bridge_with_wake_forwards_in_order_and_coalesces_wakeups() {
+        use std::time::Duration;
+
+        let (raw_tx, raw_rx) = mpsc::channel::<usize>();
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let bridged = bridge_with_wake(raw_rx, wake_tx);
+
+        for i in 0..10 {
+            raw_tx.send(i).unwrap();
+        }
+        drop(raw_tx);
+
+        let mut received = Vec::new();
+        while let Ok(v) = bridged.recv_timeout(Duration::from_secs(2)) {
+            received.push(v);
+        }
+        assert_eq!(received, (0..10).collect::<Vec<_>>());
+        assert!(
+            wake_rx.try_recv().is_ok(),
+            "at least one coalesced wake fired"
+        );
+        assert!(wake_rx.try_recv().is_err(), "wake channel bounded to 1");
+    }
+
+    #[test]
+    fn push_adb_log_bounded_enforces_250_cap_and_filters_unread_errors_by_pid_and_panel() {
+        use std::collections::VecDeque;
+
+        let mut logs = VecDeque::new();
+        // Matching target PID error increments unread when panel closed
+        assert!(push_adb_log_bounded(
+            &mut logs,
+            sample_log(0),
+            Some(42),
+            false
+        ));
+        // Unrelated PID logcat error does NOT increment unread
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Error,
+                source: "logcat".into(),
+                pid: Some(999),
+                message: "other process crash".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+        // AuiAgent error ALWAYS counts regardless of PID
+        assert!(push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Error,
+                source: "logcat".into(),
+                pid: Some(999),
+                message: "E/AuiAgent(999): socket failed".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+        // Open panel suppresses unread error count
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            sample_log(1),
+            Some(42),
+            true
+        ));
+        // Non-error level never increments unread
+        assert!(!push_adb_log_bounded(
+            &mut logs,
+            AdbLogEntry {
+                level: LogLevel::Warn,
+                source: "Session".into(),
+                pid: None,
+                message: "warn".into(),
+                stack_fqcn: None,
+            },
+            Some(42),
+            false,
+        ));
+
+        // Exceeding MAX_ADB_LOGS evicts oldest entries
+        for i in 0..(MAX_ADB_LOGS + 30) {
+            push_adb_log_bounded(&mut logs, sample_log(i), Some(42), true);
+        }
+        assert_eq!(logs.len(), MAX_ADB_LOGS);
+        assert_eq!(logs.front().unwrap().message, "crash line #30");
+        assert_eq!(
+            logs.back().unwrap().message,
+            format!("crash line #{}", MAX_ADB_LOGS + 29)
+        );
     }
 }

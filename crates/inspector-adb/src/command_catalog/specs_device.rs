@@ -102,8 +102,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
                 p_tokens(
                     "filter",
                     "过滤规则 / 附加参数",
-                    "可选，如 -t 200 *:E",
-                    "-t 200",
+                    "可选，如 -T 200 *:E",
+                    "-T 200",
                     false,
                 ),
             ],

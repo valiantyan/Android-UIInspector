@@ -1,0 +1,15 @@
+[e2e-project] step=curl-2mb-preview-release mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo test --release -p inspector-app --bin inspector-app large_2mb_post_curl_preview -- --nocapture
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `release` profile [optimized] target(s) in 3.67s
+     Running unittests src/main.rs (target/release/build/inspector-app/d7f7e2ee4c22c8c2/out/inspector_app-d7f7e2ee4c22c8c2)
+
+running 1 test
+[WP-03 Bench] 2MB POST curl preview build: 0.396 ms
+test views::network_window::store::tests::large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.00s
+
+
+[e2e-project] exit_code=0

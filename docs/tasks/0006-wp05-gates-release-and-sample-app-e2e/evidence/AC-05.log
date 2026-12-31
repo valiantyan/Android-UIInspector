@@ -1,0 +1,38 @@
+[e2e-project] step=desktop-inspector-and-network-e2e mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/desktop-inspector.e2e.ts tests/network-curl-window.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-inspector-and-network-e2e-t2muc36l
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c74e-496c-7e3e-b8ea-38649f5dadd7 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 1.74s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.46s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.19s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.31s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.28s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.17s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 1.38s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 1.75s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 1.28s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 1.88s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.01s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=120ms, 5x refresh=[77,78,80,80,81]ms (median=80ms), filter=84ms, target_pss=35921KB->44667KB, host_rss=115648KB->162704KB (delta=47056KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 1.85s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 18.32s
+stderr | |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 2.12s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 1.38s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 1.57s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 5.07s
+
+ Test Files  2 passed (2)
+      Tests  15 passed (15)
+   Start at  22:15:26
+   Duration  23.55s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=15 passed=15 failed=0 flaky=0 skipped=0 interrupted=0

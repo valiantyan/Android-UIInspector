@@ -1,0 +1,43 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0006-wp05-gates-release-and-sample-app-e2e",
+  "executed_at": "2026-12-30T14:16:03Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "build-agent.sh --if-needed 哈希增量重建与命中跳过、build.rs 过期探针 cargo:warning 及零未追踪文件污染全部验证通过"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "CI=true ./scripts/check-project.sh 全绿通过（6 个冻结任务 e2e-plan.json、三架构 ELF 16KB/零 PLT、TS 反作弊与 tsc --noEmit、cargo --locked、UrlConnectionHook 只降不增基线与修复后 production_loc）"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "test_e2e_project.py 全部 9 项单测通过（覆盖多 AC pass_patterns、禁 -o/--grep/--only、skip.cause==only/focus 拦截、先检 0 用例再写尾、探针预检与 release.yml/publish-release.sh 发布加固契约）"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "内置 sample-app debug/release 双 APK 编译安装成功，examples/e2e.rs 通过 --tap-id btn_open_dialog 与 --perf-slo 全项实机验证且未命中 --tap-id 严格返回非零失败"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "不设私有 AUI_E2E_PKG，desktop-inspector.e2e.ts（12 用例）与 network-curl-window.e2e.ts（3 用例）仅依赖内置 sample-app 在线模拟器全部通过（含真实值断言、严格 PSS/宿主 RSS 与 JSON/TXT/Excel 落盘校验）"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "拆分后的 adb-command-center.e2e.ts（4 用例，含流式执行中止）与 coverage-gaps.e2e.ts（2 用例，SetupGuide 环境体检与 Release sample-app 只读降级）仅依赖内置 sample-app 全部通过"
+    }
+  ]
+}

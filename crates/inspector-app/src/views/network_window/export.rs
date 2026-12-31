@@ -1,4 +1,5 @@
 use super::NetworkWindowView;
+use super::export_stream::{ExportRequest, default_export_dir, write_export_file};
 use super::store::NetworkWindowStore;
 use crate::views::popover_surface;
 use crate::views::theme::GlassPalette;
@@ -7,24 +8,13 @@ use gpui::{
     MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, div, point,
     prelude::FluentBuilder as _, px,
 };
-use inspector_protocol::{HttpHeader, NetworkRecord, NetworkState};
-use rust_xlsxwriter::{Color, Format, FormatAlign, Workbook};
-use serde::Serialize;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use inspector_protocol::{NetworkRecord, NetworkState};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const EXCEL_MAX_CELL_UTF16: usize = 32_767;
-const EXCEL_TRUNCATE_SUFFIX: &str = "\n...[已截断：超出 Excel 单单元格 32,767 字符上限]";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum NetworkExportFormat {
-    #[default]
-    Json,
-    Txt,
-    Excel,
-}
+pub(super) use super::export_stream::NetworkExportFormat;
 
 impl NetworkExportFormat {
     pub(super) const ALL: [Self; 3] = [Self::Json, Self::Txt, Self::Excel];
@@ -140,214 +130,6 @@ pub(super) fn select_records_for_export(
     }
 }
 
-/// Minimal 5-field exported record shared identically across JSON, TXT, and Excel (.xlsx).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct ExportedNetworkItem {
-    pub(super) method: String,
-    pub(super) url: String,
-    pub(super) curl: String,
-    pub(super) request_headers: Vec<HttpHeader>,
-    pub(super) result: Option<String>,
-}
-
-fn build_export_result(rec: &NetworkRecord) -> Option<String> {
-    if let Some(err) = rec.error.as_deref().filter(|s| !s.is_empty()) {
-        return Some(match rec.status_code {
-            Some(code) => format!("[HTTP {code}] {err}"),
-            None => err.to_string(),
-        });
-    }
-
-    let body = if rec.response_body_binary {
-        rec.binary_response_summary()
-    } else {
-        rec.response_body.clone()
-    };
-
-    if rec.state == NetworkState::Failed {
-        return Some(match (rec.status_code, body.filter(|b| !b.is_empty())) {
-            (Some(code), Some(b)) => format!("[HTTP {code}] {b}"),
-            (Some(code), None) => format!("[HTTP {code}]"),
-            (None, Some(b)) => b,
-            (None, None) => "Request failed".to_string(),
-        });
-    }
-
-    if let Some(code) = rec.status_code {
-        if code >= 400 {
-            return Some(match body.filter(|b| !b.is_empty()) {
-                Some(b) => format!("[HTTP {code}] {b}"),
-                None => format!("[HTTP {code}]"),
-            });
-        }
-        return body;
-    }
-
-    None
-}
-
-pub(super) fn build_export_items(records: &[Arc<NetworkRecord>]) -> Vec<ExportedNetworkItem> {
-    records
-        .iter()
-        .map(|rec| ExportedNetworkItem {
-            method: rec.method.clone(),
-            url: rec.url.clone(),
-            curl: rec.format_curl(),
-            request_headers: rec.request_headers.clone(),
-            result: build_export_result(rec),
-        })
-        .collect()
-}
-
-fn format_headers_multiline(headers: &[HttpHeader]) -> String {
-    headers
-        .iter()
-        .map(|h| format!("{}: {}", h.name, h.value))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-pub(super) fn serialize_export_json(records: &[Arc<NetworkRecord>]) -> serde_json::Result<String> {
-    let items = build_export_items(records);
-    serde_json::to_string_pretty(&items)
-}
-
-pub(super) fn serialize_export_txt(records: &[Arc<NetworkRecord>]) -> String {
-    let items = build_export_items(records);
-    let mut out = String::new();
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push_str("\n================================================================================\n\n");
-        }
-        let _ = writeln!(out, "#{} [{}] {}", idx + 1, item.method, item.url);
-        out.push_str("\n[Request Headers]\n");
-        if item.request_headers.is_empty() {
-            out.push_str("(无)\n");
-        } else {
-            out.push_str(&format_headers_multiline(&item.request_headers));
-            out.push('\n');
-        }
-        out.push_str("\n[cURL]\n");
-        out.push_str(&item.curl);
-        out.push('\n');
-        out.push_str("\n[Result]\n");
-        match item.result.as_deref() {
-            Some(r) if !r.is_empty() => {
-                out.push_str(r);
-                out.push('\n');
-            }
-            _ => out.push_str("(无)\n"),
-        }
-    }
-    out
-}
-
-/// Strips XML 1.0 illegal control characters and enforces Excel's 32,767 UTF-16 code-unit cell cap.
-fn sanitize_excel_cell(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
-        .collect();
-    let total_units: usize = cleaned.chars().map(char::len_utf16).sum();
-    if total_units <= EXCEL_MAX_CELL_UTF16 {
-        return cleaned;
-    }
-    let suffix_units: usize = EXCEL_TRUNCATE_SUFFIX.chars().map(char::len_utf16).sum();
-    let budget = EXCEL_MAX_CELL_UTF16.saturating_sub(suffix_units);
-    let mut out = String::with_capacity(budget + EXCEL_TRUNCATE_SUFFIX.len());
-    let mut used = 0usize;
-    for ch in cleaned.chars() {
-        let len = ch.len_utf16();
-        if used + len > budget {
-            break;
-        }
-        out.push(ch);
-        used += len;
-    }
-    out.push_str(EXCEL_TRUNCATE_SUFFIX);
-    out
-}
-
-pub(super) fn write_export_xlsx(path: &Path, records: &[Arc<NetworkRecord>]) -> Result<(), String> {
-    let items = build_export_items(records);
-    let mut workbook = Workbook::new();
-    let worksheet = workbook.add_worksheet();
-    worksheet
-        .set_name("Network Requests")
-        .map_err(|e| format!("初始化工作表失败: {e}"))?;
-    worksheet
-        .set_freeze_panes(1, 0)
-        .map_err(|e| format!("冻结表头失败: {e}"))?;
-
-    let header_fmt = Format::new()
-        .set_bold()
-        .set_align(FormatAlign::VerticalCenter)
-        .set_background_color(Color::RGB(0xEEF2F7));
-    let cell_fmt = Format::new().set_text_wrap().set_align(FormatAlign::Top);
-
-    let columns: [(&str, f64); 5] = [
-        ("method", 10.0),
-        ("url", 48.0),
-        ("curl", 56.0),
-        ("request_headers", 42.0),
-        ("result", 64.0),
-    ];
-    for (col_idx, (title, width)) in columns.into_iter().enumerate() {
-        let col = col_idx as u16;
-        worksheet
-            .set_column_width(col, width)
-            .map_err(|e| format!("设置列宽失败: {e}"))?;
-        worksheet
-            .write_string_with_format(0, col, title, &header_fmt)
-            .map_err(|e| format!("写入表头失败: {e}"))?;
-    }
-
-    for (idx, item) in items.iter().enumerate() {
-        let row = (idx + 1) as u32;
-        let headers_text = format_headers_multiline(&item.request_headers);
-        let result_text = item.result.as_deref().unwrap_or("");
-        let values = [
-            sanitize_excel_cell(&item.method),
-            sanitize_excel_cell(&item.url),
-            sanitize_excel_cell(&item.curl),
-            sanitize_excel_cell(&headers_text),
-            sanitize_excel_cell(result_text),
-        ];
-        for (col_idx, val) in values.iter().enumerate() {
-            worksheet
-                .write_string_with_format(row, col_idx as u16, val, &cell_fmt)
-                .map_err(|e| format!("写入第 {row} 行失败: {e}"))?;
-        }
-    }
-
-    workbook
-        .save(path)
-        .map_err(|e| format!("保存 Excel 文件失败: {e}"))
-}
-
-pub(super) struct ExportRequest {
-    pub(super) format: NetworkExportFormat,
-    pub(super) records: Vec<Arc<NetworkRecord>>,
-}
-
-pub(super) fn write_export_file(path: &Path, req: &ExportRequest) -> Result<usize, String> {
-    match req.format {
-        NetworkExportFormat::Json => {
-            let json =
-                serialize_export_json(&req.records).map_err(|e| format!("JSON 序列化失败: {e}"))?;
-            std::fs::write(path, json.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
-        }
-        NetworkExportFormat::Txt => {
-            let txt = serialize_export_txt(&req.records);
-            std::fs::write(path, txt.as_bytes()).map_err(|e| format!("写入文件失败: {e}"))?;
-        }
-        NetworkExportFormat::Excel => {
-            write_export_xlsx(path, &req.records)?;
-        }
-    }
-    Ok(req.records.len())
-}
-
 pub(super) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -362,20 +144,6 @@ pub(super) fn infer_tz_offset_ms(records: &[Arc<NetworkRecord>]) -> i32 {
         .iter()
         .find_map(|r| (r.tz_offset_ms != 0).then_some(r.tz_offset_ms))
         .unwrap_or(0)
-}
-
-pub(super) fn default_export_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(home);
-        let downloads = home_path.join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
-        }
-        if home_path.is_dir() {
-            return home_path;
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 pub(super) fn suggested_export_filename(
@@ -774,6 +542,37 @@ pub(super) fn render_reveal_export_btn(
         .into_any_element()
 }
 
+fn parse_export_dir_override<I, S>(args: I, env_val: Option<&OsStr>) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let arg_ref = arg.as_ref();
+        if arg_ref == OsStr::new("--export-dir") {
+            if let Some(next) = iter.next()
+                && !next.as_ref().is_empty()
+            {
+                return Some(PathBuf::from(next.as_ref()));
+            }
+            continue;
+        }
+        if let Some(s) = arg_ref.to_str()
+            && let Some(val) = s.strip_prefix("--export-dir=")
+            && !val.is_empty()
+        {
+            return Some(PathBuf::from(val));
+        }
+    }
+    env_val.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn resolve_direct_export_dir() -> Option<PathBuf> {
+    let env_val = std::env::var_os("AUI_EXPORT_DIR");
+    parse_export_dir_override(std::env::args_os().skip(1), env_val.as_deref())
+}
+
 impl NetworkWindowView {
     pub(super) fn start_export(&mut self, mode: NetworkExportMode, cx: &mut Context<Self>) {
         self.store.show_export_menu = false;
@@ -809,10 +608,49 @@ impl NetworkWindowView {
             exported_at_ms,
             tz_offset_ms,
         );
+        let direct_dir = resolve_direct_export_dir();
         let default_dir = default_export_dir();
         let req = ExportRequest { format, records };
 
         cx.notify();
+        if let Some(target_dir) = direct_dir {
+            cx.spawn(async move |this, cx| {
+                let mut path = target_dir.join(&suggested);
+                if path.extension().is_none() {
+                    path.set_extension(format.extension());
+                }
+                let write_path = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(parent) = write_path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("创建导出目录失败: {e}"))?;
+                        }
+                        write_export_file(&write_path, &req)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(count) => {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string());
+                            this.store.set_export_success_toast(
+                                format!("✓ 已导出 {count} 条请求至 {name}"),
+                                path,
+                            );
+                        }
+                        Err(err) => this.store.set_toast(format!("导出失败: {err}"), true),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut path))) = rx.await else {
@@ -850,6 +688,25 @@ impl NetworkWindowView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::network_window::export_stream::{
+        EXCEL_MAX_CELL_UTF16, EXCEL_TRUNCATE_SUFFIX, resolve_export_dir, sanitize_excel_cell_into,
+        write_export_json_to, write_export_txt_to,
+    };
+    use inspector_protocol::HttpHeader;
+
+    fn serialize_export_json(records: &[Arc<NetworkRecord>]) -> io::Result<String> {
+        let mut buf = Vec::new();
+        write_export_json_to(&mut buf, records)?;
+        Ok(String::from_utf8(buf).expect("valid utf8"))
+    }
+
+    fn serialize_export_txt(records: &[Arc<NetworkRecord>]) -> String {
+        let mut buf = Vec::new();
+        write_export_txt_to(&mut buf, records).expect("write txt");
+        String::from_utf8(buf).expect("valid utf8")
+    }
+
+    use std::io;
 
     fn make_record(
         id: u64,
@@ -1056,13 +913,13 @@ mod tests {
 
         assert_eq!(
             suggested_export_filename(
-                Some("com.vanso.music/wsdebug"),
+                Some("com.example.inspectordemo/demo"),
                 NetworkExportMode::Failed,
                 NetworkExportFormat::Excel,
                 1_700_000_000_123,
                 28_800_000
             ),
-            "network-com.vanso.music_wsdebug-failed-20231115-061320.xlsx"
+            "network-com.example.inspectordemo_demo-failed-20231115-061320.xlsx"
         );
         assert_eq!(
             suggested_export_filename(
@@ -1089,12 +946,27 @@ mod tests {
         huge_rec.response_body = Some(format!("prefix\u{0000}{}", "a".repeat(40_000)));
         let huge_rec = Arc::new(huge_rec);
 
-        // Verify Excel sanitizer bounds UTF-16 length and removes control bytes
-        let sanitized = sanitize_excel_cell(huge_rec.response_body.as_deref().unwrap());
+        // Verify single-pass early-stop Excel sanitizer bounds UTF-16 length and removes control bytes
+        let mut sanitized = String::new();
+        sanitize_excel_cell_into(huge_rec.response_body.as_deref().unwrap(), &mut sanitized);
         assert!(!sanitized.contains('\u{0000}'));
         assert!(sanitized.ends_with(EXCEL_TRUNCATE_SUFFIX));
         let utf16_len: usize = sanitized.chars().map(char::len_utf16).sum();
         assert!(utf16_len <= EXCEL_MAX_CELL_UTF16);
+
+        // Verify Windows USERPROFILE Downloads fallback when HOME is unset
+        let win_profile = dir.join("win_userprofile");
+        let win_downloads = win_profile.join("Downloads");
+        std::fs::create_dir_all(&win_downloads).unwrap();
+        assert_eq!(
+            resolve_export_dir(None, Some(&win_profile), dir.clone()),
+            win_downloads
+        );
+        std::fs::remove_dir_all(&win_downloads).unwrap();
+        assert_eq!(
+            resolve_export_dir(None, Some(&win_profile), dir.clone()),
+            win_profile
+        );
 
         for (fmt, name) in [
             (NetworkExportFormat::Json, "out.json"),
@@ -1117,5 +989,40 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_dir_override_prefers_cli_flag_then_env_and_ignores_empty() {
+        let cli_args = [
+            OsStr::new("--foo"),
+            OsStr::new("--export-dir"),
+            OsStr::new("/tmp/aui-cli-export"),
+        ];
+        assert_eq!(
+            parse_export_dir_override(cli_args, Some(OsStr::new("/tmp/aui-env-export"))),
+            Some(PathBuf::from("/tmp/aui-cli-export"))
+        );
+
+        let eq_args = [OsStr::new("--export-dir=/tmp/aui-eq-export")];
+        assert_eq!(
+            parse_export_dir_override(eq_args, None),
+            Some(PathBuf::from("/tmp/aui-eq-export"))
+        );
+
+        assert_eq!(
+            parse_export_dir_override(
+                [OsStr::new("--export-dir=")],
+                Some(OsStr::new("/tmp/aui-env-export"))
+            ),
+            Some(PathBuf::from("/tmp/aui-env-export"))
+        );
+
+        assert_eq!(
+            parse_export_dir_override(
+                [OsStr::new("--export-dir"), OsStr::new("")],
+                Some(OsStr::new(""))
+            ),
+            None
+        );
     }
 }

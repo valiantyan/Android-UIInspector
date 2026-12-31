@@ -13,11 +13,229 @@ use std::sync::Arc;
 
 /// Threshold above which JSON parsing / plain-line wrapping is offloaded off the GPUI main thread.
 pub(super) const ASYNC_PARSE_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Threshold above which expanded cURL previews switch to bounded virtualized rendering.
+pub(super) const LARGE_CURL_BODY_THRESHOLD_BYTES: usize = 16 * 1024;
+/// Maximum formatted body lines materialized in a cURL preview before showing a truncation notice.
+pub(super) const MAX_CURL_PREVIEW_BODY_LINES: usize = 2_000;
+/// Maximum formatted body bytes scanned/materialized in a cURL preview (`< 1 ms` budget on 2MB POST).
+pub(super) const MAX_CURL_PREVIEW_BODY_BYTES: usize = 64 * 1024;
+/// Line count above which even smaller multi-line cURLs use fixed-viewport virtualization.
+pub(super) const CURL_VIRTUAL_LINE_THRESHOLD: usize = 24;
+/// Soft-wrap width for single ultra-long lines in virtualized cURL previews.
+pub(super) const CURL_LINE_WRAP_CHARS: usize = 240;
+/// Threshold above which "Copy cURL" runs on the background executor before writing the clipboard.
+pub(super) const ASYNC_CURL_COPY_THRESHOLD_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CurlPreviewRow {
+    pub(super) indent: bool,
+    pub(super) keyword: Option<String>,
+    pub(super) value: String,
+    pub(super) trailing_slash: bool,
+    pub(super) is_first_line: bool,
+}
+
+#[derive(Clone)]
+pub(super) enum CachedCurlPreview {
+    Compact(Arc<Vec<CurlDisplayLine>>),
+    Virtualized {
+        rows: Arc<Vec<CurlPreviewRow>>,
+        truncated: bool,
+        body_bytes: usize,
+        widest_idx: usize,
+    },
+}
 
 #[derive(Clone)]
 pub(super) struct CachedCurlEntry {
     pub(super) record: Arc<NetworkRecord>,
-    pub(super) lines: Arc<Vec<CurlDisplayLine>>,
+    pub(super) preview: CachedCurlPreview,
+}
+
+pub(super) fn should_copy_curl_async(rec: &NetworkRecord) -> bool {
+    rec.request_body
+        .as_deref()
+        .is_some_and(|b| b.len() > ASYNC_CURL_COPY_THRESHOLD_BYTES)
+}
+
+struct CurlPreviewBuilder {
+    rows: Vec<CurlPreviewRow>,
+    max_rows: usize,
+    widest_idx: usize,
+    widest_len: usize,
+}
+
+impl CurlPreviewBuilder {
+    fn new(cap_hint: usize, max_rows: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(cap_hint.min(256)),
+            max_rows,
+            widest_idx: 0,
+            widest_len: 0,
+        }
+    }
+
+    fn push_row(&mut self, row: CurlPreviewRow) {
+        let score = row.keyword.as_deref().map_or(0, str::len) + row.value.len() + 2;
+        if score > self.widest_len {
+            self.widest_len = score;
+            self.widest_idx = self.rows.len();
+        }
+        self.rows.push(row);
+    }
+
+    fn push_display_line(&mut self, line: &CurlDisplayLine, is_first_line: bool) -> bool {
+        let mut keyword = Some(line.keyword.clone());
+        let mut first_row_flag = is_first_line;
+        let mut truncated = false;
+        let mut emitted_any = false;
+
+        for raw_line in line.value.split('\n') {
+            let seg_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if seg_line.is_empty() {
+                if self.rows.len() >= self.max_rows {
+                    truncated = true;
+                    break;
+                }
+                self.push_row(CurlPreviewRow {
+                    indent: line.indent,
+                    keyword: keyword.take(),
+                    value: String::new(),
+                    trailing_slash: false,
+                    is_first_line: first_row_flag,
+                });
+                first_row_flag = false;
+                emitted_any = true;
+                continue;
+            }
+            let mut start = 0usize;
+            let mut chars = 0usize;
+            for (byte_idx, _) in seg_line.char_indices() {
+                if chars == CURL_LINE_WRAP_CHARS {
+                    if self.rows.len() >= self.max_rows {
+                        truncated = true;
+                        break;
+                    }
+                    self.push_row(CurlPreviewRow {
+                        indent: line.indent,
+                        keyword: keyword.take(),
+                        value: seg_line[start..byte_idx].to_string(),
+                        trailing_slash: false,
+                        is_first_line: first_row_flag,
+                    });
+                    first_row_flag = false;
+                    emitted_any = true;
+                    start = byte_idx;
+                    chars = 0;
+                }
+                chars += 1;
+            }
+            if truncated {
+                break;
+            }
+            if start < seg_line.len() {
+                if self.rows.len() >= self.max_rows {
+                    truncated = true;
+                    break;
+                }
+                self.push_row(CurlPreviewRow {
+                    indent: line.indent,
+                    keyword: keyword.take(),
+                    value: seg_line[start..].to_string(),
+                    trailing_slash: false,
+                    is_first_line: first_row_flag,
+                });
+                first_row_flag = false;
+                emitted_any = true;
+            }
+        }
+
+        if !emitted_any && self.rows.len() < self.max_rows {
+            self.push_row(CurlPreviewRow {
+                indent: line.indent,
+                keyword: keyword.take(),
+                value: String::new(),
+                trailing_slash: line.trailing_slash,
+                is_first_line: first_row_flag,
+            });
+        } else if line.trailing_slash
+            && !truncated
+            && let Some(last) = self.rows.last_mut()
+        {
+            last.trailing_slash = true;
+        }
+        truncated
+    }
+}
+
+fn flatten_curl_preview_rows(
+    lines: &[CurlDisplayLine],
+    max_total_rows: usize,
+) -> (Vec<CurlPreviewRow>, bool, usize) {
+    let mut builder = CurlPreviewBuilder::new(lines.len(), max_total_rows);
+    let mut truncated = false;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        if builder.rows.len() >= max_total_rows {
+            truncated = true;
+            break;
+        }
+        if builder.push_display_line(line, line_idx == 0) {
+            truncated = true;
+            break;
+        }
+    }
+    (builder.rows, truncated, builder.widest_idx)
+}
+
+/// Builds a bounded UI preview for an expanded cURL card:
+/// - Requests with `--data-raw > 16KB` use bounded zero-DOM prefix formatting + fixed-viewport
+///   virtualization (`<= 2,000` body rows, `< 1 ms` on 2MB JSON POST).
+/// - Smaller requests that still span `> 24` lines also virtualize cleanly.
+pub(super) fn build_curl_preview(rec: &NetworkRecord) -> CachedCurlPreview {
+    let body_len = rec.request_body.as_deref().map_or(0, str::len);
+    let body_bytes = (rec.request_body_bytes as usize).max(body_len);
+    if body_len > LARGE_CURL_BODY_THRESHOLD_BYTES {
+        let (lines, mut truncated) =
+            rec.curl_lines_bounded(MAX_CURL_PREVIEW_BODY_LINES, MAX_CURL_PREVIEW_BODY_BYTES);
+        let max_total = lines.len().saturating_add(MAX_CURL_PREVIEW_BODY_LINES);
+        let (rows, wrap_trunc, widest_idx) = flatten_curl_preview_rows(&lines, max_total);
+        truncated |= wrap_trunc;
+        return CachedCurlPreview::Virtualized {
+            rows: Arc::new(rows),
+            truncated,
+            body_bytes,
+            widest_idx,
+        };
+    }
+
+    let lines = rec.curl_lines();
+    let visual_lines: usize = lines
+        .iter()
+        .map(|l| {
+            if l.value.is_empty() {
+                1
+            } else {
+                l.value
+                    .split('\n')
+                    .map(|seg| (seg.len() / CURL_LINE_WRAP_CHARS).max(1))
+                    .sum::<usize>()
+                    .max(1)
+            }
+        })
+        .sum();
+    if visual_lines > CURL_VIRTUAL_LINE_THRESHOLD {
+        let max_total = lines.len().saturating_add(MAX_CURL_PREVIEW_BODY_LINES);
+        let (rows, truncated, widest_idx) = flatten_curl_preview_rows(&lines, max_total);
+        CachedCurlPreview::Virtualized {
+            rows: Arc::new(rows),
+            truncated,
+            body_bytes,
+            widest_idx,
+        }
+    } else {
+        CachedCurlPreview::Compact(Arc::new(lines))
+    }
 }
 
 #[derive(Clone)]
@@ -75,7 +293,7 @@ pub(super) struct SyncOutcome {
 /// Enforces session-epoch resets, external-clear Pin release, and symmetric ring-buffer eviction
 /// pruning without depending on GPUI windows or contexts.
 pub(super) struct NetworkWindowStore {
-    last_session_gen: Option<u64>,
+    last_network_epoch: Option<u64>,
     pub(super) search_text: String,
     pub(super) method_filter: MethodFilter,
     pub(super) only_matches: bool,
@@ -109,7 +327,7 @@ pub(super) struct NetworkWindowStore {
 impl Default for NetworkWindowStore {
     fn default() -> Self {
         Self {
-            last_session_gen: None,
+            last_network_epoch: None,
             search_text: String::new(),
             method_filter: MethodFilter::All,
             only_matches: false,
@@ -245,32 +463,39 @@ impl NetworkWindowStore {
     }
 
     /// Single truth entry point reconciling local caches, Pin Freeze, and filter state with
-    /// the current `session_gen` epoch and live ring buffer.
+    /// the current `network_epoch` (incremented only on session switch or explicit clear — NOT
+    /// on target crash/disconnect) and live ring buffer.
     pub(super) fn sync(
         &mut self,
-        session_gen: u64,
+        network_epoch: u64,
         live_records: &[Arc<NetworkRecord>],
     ) -> SyncOutcome {
         let epoch_changed = self
-            .last_session_gen
-            .is_some_and(|prev| prev != session_gen);
+            .last_network_epoch
+            .is_some_and(|prev| prev != network_epoch);
         let externally_cleared = live_records.is_empty() && self.has_transient_state();
-        self.last_session_gen = Some(session_gen);
+        self.last_network_epoch = Some(network_epoch);
 
+        let mut reset_all_scroll_handles = false;
+        let mut force_list_reset = false;
         if epoch_changed || externally_cleared {
             self.reset_all(epoch_changed);
-            return SyncOutcome {
-                display_rows: Vec::new(),
-                hidden_new_count: 0,
-                match_count: 0,
-                current_match_pos: None,
-                active_row_idx: None,
-                scroll_to_match_idx: None,
-                list_action: ListSyncAction::Reset,
-                dirty_ids: HashSet::new(),
-                evicted_ids: Vec::new(),
-                reset_all_scroll_handles: true,
-            };
+            reset_all_scroll_handles = true;
+            force_list_reset = true;
+            if live_records.is_empty() {
+                return SyncOutcome {
+                    display_rows: Vec::new(),
+                    hidden_new_count: 0,
+                    match_count: 0,
+                    current_match_pos: None,
+                    active_row_idx: None,
+                    scroll_to_match_idx: None,
+                    list_action: ListSyncAction::Reset,
+                    dirty_ids: HashSet::new(),
+                    evicted_ids: Vec::new(),
+                    reset_all_scroll_handles: true,
+                };
+            }
         }
 
         // Build active ID set from live records plus pinned frozen snapshot (if still valid).
@@ -329,7 +554,11 @@ impl NetworkWindowStore {
         }
 
         let new_row_ids: Vec<u64> = display_rows.iter().map(|r| r.rec.request_id).collect();
-        let list_action = compute_list_sync_action(&self.rendered_row_ids, &new_row_ids);
+        let list_action = if force_list_reset {
+            ListSyncAction::Reset
+        } else {
+            compute_list_sync_action(&self.rendered_row_ids, &new_row_ids)
+        };
         self.rendered_row_ids = new_row_ids;
         let dirty_ids = std::mem::take(&mut self.dirty_list_ids);
 
@@ -359,7 +588,7 @@ impl NetworkWindowStore {
             list_action,
             dirty_ids,
             evicted_ids,
-            reset_all_scroll_handles: false,
+            reset_all_scroll_handles,
         }
     }
 
@@ -395,13 +624,16 @@ impl NetworkWindowStore {
         evicted_set.into_iter().collect()
     }
 
-    pub(super) fn toggle_curl(&mut self, request_id: u64) {
-        if !self.expanded_curl_ids.remove(&request_id) {
+    pub(super) fn toggle_curl(&mut self, request_id: u64) -> bool {
+        let opened = if !self.expanded_curl_ids.remove(&request_id) {
             self.expanded_curl_ids.insert(request_id);
+            true
         } else {
             self.curl_cache.remove(&request_id);
-        }
+            false
+        };
         self.dirty_list_ids.insert(request_id);
+        opened
     }
 
     pub(super) fn toggle_response(&mut self, request_id: u64) -> bool {
@@ -489,26 +721,23 @@ impl NetworkWindowStore {
         std::mem::take(&mut self.dirty_list_ids)
     }
 
-    pub(super) fn ensure_cached_curl(
-        &mut self,
-        rec: &Arc<NetworkRecord>,
-    ) -> Arc<Vec<CurlDisplayLine>> {
+    pub(super) fn ensure_cached_curl(&mut self, rec: &Arc<NetworkRecord>) -> CachedCurlPreview {
         let req_id = rec.request_id;
         if let Some(entry) = self.curl_cache.get(&req_id)
             && Arc::ptr_eq(&entry.record, rec)
         {
-            return entry.lines.clone();
+            return entry.preview.clone();
         }
-        let lines = Arc::new(rec.curl_lines());
+        let preview = build_curl_preview(rec);
         self.curl_cache.insert(
             req_id,
             CachedCurlEntry {
                 record: rec.clone(),
-                lines: lines.clone(),
+                preview: preview.clone(),
             },
         );
         self.dirty_list_ids.insert(req_id);
-        lines
+        preview
     }
 
     pub(super) fn prepare_cached_response(
@@ -784,6 +1013,9 @@ mod tests {
         let out = store.sync(2, &[r2]);
         assert!(out.reset_all_scroll_handles);
         assert_eq!(out.list_action, ListSyncAction::Reset);
+        // Even on a new epoch, non-empty live records MUST still populate display_rows (never blank!).
+        assert_eq!(out.display_rows.len(), 1);
+        assert_eq!(out.display_rows[0].rec.request_id, 2);
         assert!(store.resp_cache.is_empty());
         assert!(store.curl_cache.is_empty());
         assert!(store.expanded_curl_ids.is_empty());
@@ -793,6 +1025,29 @@ mod tests {
         assert!(store.json_expand_gens.is_empty());
         assert_eq!(store.pinned_request_id, None);
         assert!(store.frozen_records.is_empty());
+    }
+
+    #[test]
+    fn disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records() {
+        let mut store = NetworkWindowStore::default();
+        let r1 = sample_rec(1, "https://api.example.com/v1");
+        let r2 = sample_rec(2, "https://api.example.com/v2");
+        let live = vec![r2.clone(), r1.clone()];
+
+        let out1 = store.sync(10, &live);
+        assert_eq!(out1.display_rows.len(), 2);
+        store.toggle_curl(2);
+        store.toggle_response(2);
+        store.ensure_cached_curl(&r2);
+        let _ = store.prepare_cached_response(&r2);
+
+        // Target app crashes/disconnects: `network_session_epoch` stays 10 and live buffer is intact
+        let out_after_crash = store.sync(10, &live);
+        assert!(!out_after_crash.reset_all_scroll_handles);
+        assert_eq!(out_after_crash.display_rows.len(), 2);
+        assert!(store.expanded_curl_ids.contains(&2));
+        assert!(store.expanded_resp_ids.contains(&2));
+        assert_eq!(store.current_visible_records(&live).len(), 2);
     }
 
     #[test]
@@ -905,5 +1160,82 @@ mod tests {
         assert!(!store.show_export_menu);
         assert!(store.last_export_path.is_none());
         assert!(store.toast_text.is_none());
+    }
+
+    #[test]
+    fn large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond() {
+        use std::fmt::Write as _;
+
+        let mut big_json = String::with_capacity(2 * 1024 * 1024 + 4096);
+        big_json.push_str(r#"{"records":["#);
+        for i in 0..42_000usize {
+            if i > 0 {
+                big_json.push(',');
+            }
+            let _ = write!(
+                big_json,
+                r#"{{"id":{i},"name":"entry_{i:05}","payload":"abcdef0123456789"}}"#
+            );
+        }
+        big_json.push_str("]}");
+        let body_len = big_json.len();
+        assert!(body_len > 2 * 1024 * 1024);
+
+        let mut rec = (*sample_rec(99, "https://api.example.com/v2/batch")).clone();
+        rec.method = "POST".into();
+        rec.request_body = Some(big_json);
+        rec.request_body_bytes = body_len as u64;
+
+        assert!(should_copy_curl_async(&rec));
+        let mut small_rec = (*sample_rec(100, "https://api.example.com/v2/small")).clone();
+        small_rec.request_body = Some(r#"{"ok":true}"#.into());
+        assert!(!should_copy_curl_async(&small_rec));
+        assert!(matches!(
+            build_curl_preview(&small_rec),
+            CachedCurlPreview::Compact(_)
+        ));
+
+        // Measure bounded preview construction for 2MB POST JSON
+        let t0 = std::time::Instant::now();
+        let preview = build_curl_preview(&rec);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match preview {
+            CachedCurlPreview::Virtualized {
+                rows,
+                truncated,
+                body_bytes,
+                ..
+            } => {
+                assert!(truncated, "2MB POST preview must be truncated");
+                assert_eq!(body_bytes, body_len);
+                // Bounded to header rows + MAX_CURL_PREVIEW_BODY_LINES
+                assert!(
+                    rows.len() <= MAX_CURL_PREVIEW_BODY_LINES + 16,
+                    "row count exceeded bound: {}",
+                    rows.len()
+                );
+                assert!(!rows.is_empty());
+                assert!(rows[0].is_first_line);
+                // Viewport height is clamped so uniform_list only paints constant ~15 visible DOM rows
+                let total_rows = rows.len() + usize::from(truncated);
+                let vp_h = super::super::response_view::compute_curl_viewport_height(total_rows);
+                let visible_dom_rows =
+                    (vp_h / super::super::response_view::CURL_ROW_HEIGHT).ceil() as usize;
+                assert!(
+                    visible_dom_rows <= 20,
+                    "visible DOM rows must stay constant O(1), got {visible_dom_rows}"
+                );
+            }
+            CachedCurlPreview::Compact(_) => {
+                panic!("2MB POST must use Virtualized preview, not Compact");
+            }
+        }
+        // Print timing for E2E evidence capture; release builds run well under 1ms.
+        eprintln!("[WP-03 Bench] 2MB POST curl preview build: {elapsed_ms:.3} ms");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 1.0,
+            "2MB POST cURL preview took {elapsed_ms:.3} ms (>= 1.0 ms)"
+        );
     }
 }

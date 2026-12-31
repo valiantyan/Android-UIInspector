@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Iterator;
 
 /**
@@ -12,16 +13,17 @@ import java.util.Iterator;
  * on Android's main thread during snapshot serialization.
  */
 public final class FastJsonWriter {
-    private static final int MAX_DEPTH = 128;
+    private static final int INITIAL_DEPTH = 128;
     private static final byte[] HEX = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] NULL_BYTES = "null".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] TRUE_BYTES = "true".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] FALSE_BYTES = "false".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] ZERO_BYTES = "0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] LONG_MIN_BYTES = "-9223372036854775808".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] ELLIPSIS_BYTES = "\u2026".getBytes(StandardCharsets.UTF_8);
 
     private final WindowCollector.ExposedBaos out;
-    private final boolean[] needsComma = new boolean[MAX_DEPTH];
+    private boolean[] needsComma = new boolean[INITIAL_DEPTH];
     private int depth = 0;
     private boolean expectValue = false;
     private final char[] numChars = new char[32];
@@ -32,6 +34,12 @@ public final class FastJsonWriter {
 
     public static byte[] keyBytes(String name) {
         return ("\"" + name + "\":").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void ensureDepthCapacity(int targetDepth) {
+        if (targetDepth >= needsComma.length) {
+            needsComma = Arrays.copyOf(needsComma, Math.max(needsComma.length * 2, targetDepth + 1));
+        }
     }
 
     private void beforeElement() {
@@ -61,15 +69,14 @@ public final class FastJsonWriter {
     public FastJsonWriter beginObject() {
         beforeElement();
         out.write('{');
-        if (depth < MAX_DEPTH) {
-            needsComma[depth] = false;
-        }
+        ensureDepthCapacity(depth);
+        needsComma[depth] = false;
         depth++;
         return this;
     }
 
     public FastJsonWriter endObject() {
-        depth--;
+        if (depth > 0) depth--;
         expectValue = false;
         out.write('}');
         return this;
@@ -78,15 +85,14 @@ public final class FastJsonWriter {
     public FastJsonWriter beginArray() {
         beforeElement();
         out.write('[');
-        if (depth < MAX_DEPTH) {
-            needsComma[depth] = false;
-        }
+        ensureDepthCapacity(depth);
+        needsComma[depth] = false;
         depth++;
         return this;
     }
 
     public FastJsonWriter endArray() {
-        depth--;
+        if (depth > 0) depth--;
         expectValue = false;
         out.write(']');
         return this;
@@ -102,7 +108,7 @@ public final class FastJsonWriter {
 
     public FastJsonWriter key(String name) {
         beforeKey();
-        writeStringRaw(name);
+        writeCharSequenceRaw(name, name.length(), false);
         out.write(':');
         expectValue = true;
         return this;
@@ -113,8 +119,29 @@ public final class FastJsonWriter {
         if (s == null) {
             out.write(NULL_BYTES, 0, NULL_BYTES.length);
         } else {
-            writeStringRaw(s);
+            writeCharSequenceRaw(s, s.length(), false);
         }
+        return this;
+    }
+
+    /**
+     * Streams up to {@code maxChars} characters directly from a {@link CharSequence} via {@code charAt}
+     * without allocating intermediate {@code toString()}/{@code substring()} copies.
+     */
+    public FastJsonWriter valueTruncated(CharSequence s, int maxChars) {
+        beforeElement();
+        if (s == null) {
+            out.write(NULL_BYTES, 0, NULL_BYTES.length);
+            return this;
+        }
+        int total = s.length();
+        boolean truncated = total > maxChars;
+        int limit = truncated ? maxChars : total;
+        // Avoid splitting a surrogate pair right on the truncation boundary
+        if (truncated && limit > 0 && Character.isHighSurrogate(s.charAt(limit - 1))) {
+            limit--;
+        }
+        writeCharSequenceRaw(s, limit, truncated);
         return this;
     }
 
@@ -251,9 +278,8 @@ public final class FastJsonWriter {
         }
     }
 
-    private void writeStringRaw(String s) {
+    private void writeCharSequenceRaw(CharSequence s, int len, boolean appendEllipsis) {
         out.write('"');
-        int len = s.length();
         for (int i = 0; i < len; i++) {
             char c = s.charAt(i);
             if (c >= 0x20 && c < 0x80) {
@@ -322,6 +348,9 @@ public final class FastJsonWriter {
                 out.write(0x80 | ((c >>> 6) & 0x3F));
                 out.write(0x80 | (c & 0x3F));
             }
+        }
+        if (appendEllipsis) {
+            out.write(ELLIPSIS_BYTES, 0, ELLIPSIS_BYTES.length);
         }
         out.write('"');
     }

@@ -1,4 +1,5 @@
 mod export;
+mod export_stream;
 mod json_tree;
 mod request_card;
 mod response_view;
@@ -14,8 +15,8 @@ use crate::state::InspectorApp;
 use crate::views::action_btn;
 use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode, macos_traffic_light_gutter};
 use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
     WindowControlArea, div, list, prelude::FluentBuilder as _, px,
 };
@@ -37,7 +38,7 @@ struct ObservedAppState {
     network_capturing: bool,
     is_connected: bool,
     is_read_only: bool,
-    session_gen: u64,
+    network_session_epoch: u64,
     glass_theme: GlassThemeMode,
     selected_process_idx: Option<usize>,
     has_snapshot: bool,
@@ -53,7 +54,7 @@ impl ObservedAppState {
                 app.connection_mode(),
                 Some(ConnectionMode::ReadOnlyFallback { .. })
             ),
-            session_gen: app.session_gen,
+            network_session_epoch: app.network_session_epoch,
             glass_theme: app.glass_theme,
             selected_process_idx: app.selected_process_idx,
             has_snapshot: app.snapshot.is_some(),
@@ -63,7 +64,7 @@ impl ObservedAppState {
 
 struct AppSnapshot {
     p: GlassPalette,
-    session_gen: u64,
+    network_session_epoch: u64,
     is_read_only: bool,
     is_connected: bool,
     capturing: bool,
@@ -83,6 +84,7 @@ pub struct NetworkWindowView {
     store: NetworkWindowStore,
     list_state: ListState,
     resp_scroll_handles: HashMap<u64, UniformListScrollHandle>,
+    curl_scroll_handles: HashMap<u64, UniformListScrollHandle>,
 }
 
 impl NetworkWindowView {
@@ -131,56 +133,24 @@ impl NetworkWindowView {
             store: NetworkWindowStore::default(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             resp_scroll_handles: HashMap::new(),
+            curl_scroll_handles: HashMap::new(),
         }
     }
 
-    pub(super) fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.store
-            .set_toast(format!("✓ 已复制{label}到剪贴板"), false);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.toggle_curl(request_id);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if !self.store.toggle_response(request_id) {
-            self.resp_scroll_handles.remove(&request_id);
+    fn sync_scroll_handles(&mut self, reset_all: bool, evicted_ids: &[u64]) {
+        if reset_all {
+            self.resp_scroll_handles.clear();
+            self.curl_scroll_handles.clear();
+            return;
         }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_headers(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.toggle_headers(request_id);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_json_node(
-        &mut self,
-        request_id: u64,
-        path: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.store.toggle_json_node(request_id, path);
-        cx.notify();
-    }
-
-    pub(super) fn expand_all_json(
-        &mut self,
-        request_id: u64,
-        rec: &Arc<NetworkRecord>,
-        cx: &mut Context<Self>,
-    ) {
-        self.store.expand_all_json(request_id, rec);
-        cx.notify();
-    }
-
-    pub(super) fn collapse_all_json(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.collapse_all_json(request_id);
-        cx.notify();
+        for id in evicted_ids {
+            self.resp_scroll_handles.remove(id);
+            self.curl_scroll_handles.remove(id);
+        }
+        self.resp_scroll_handles
+            .retain(|id, _| self.store.expanded_resp_ids.contains(id));
+        self.curl_scroll_handles
+            .retain(|id, _| self.store.expanded_curl_ids.contains(id));
     }
 
     pub(super) fn toggle_pin(&mut self, request_id: u64, cx: &mut Context<Self>) {
@@ -249,7 +219,7 @@ impl NetworkWindowView {
             .unwrap_or_else(|| "未连接进程".into());
         AppSnapshot {
             p,
-            session_gen: app_ref.session_gen,
+            network_session_epoch: app_ref.network_session_epoch,
             is_read_only,
             is_connected: app_ref.session.is_some(),
             capturing: app_ref.network_capturing,
@@ -441,6 +411,7 @@ impl NetworkWindowView {
                         cx.listener(move |this, _, _, cx| {
                             this.store.reset_all(true);
                             this.resp_scroll_handles.clear();
+                            this.curl_scroll_handles.clear();
                             this.list_state.reset(0);
                             app_for_clear.update(cx, |app, cx| {
                                 app.clear_network_records(cx);
@@ -838,25 +809,27 @@ impl Render for NetworkWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.read_app_snapshot(cx);
         let prev_len = self.list_state.item_count();
-        let mut outcome = self.store.sync(snap.session_gen, &snap.live_records);
+        let mut outcome = self
+            .store
+            .sync(snap.network_session_epoch, &snap.live_records);
 
-        if outcome.reset_all_scroll_handles {
-            self.resp_scroll_handles.clear();
-        } else {
-            for id in &outcome.evicted_ids {
-                self.resp_scroll_handles.remove(id);
-            }
-            self.resp_scroll_handles
-                .retain(|id, _| self.store.expanded_resp_ids.contains(id));
-        }
+        self.sync_scroll_handles(outcome.reset_all_scroll_handles, &outcome.evicted_ids);
 
         let mut open_curl_map = HashMap::new();
+        let mut open_curl_handles = HashMap::new();
         let mut open_resp_map = HashMap::new();
         let mut open_resp_handles = HashMap::new();
         for row in &outcome.display_rows {
             let req_id = row.rec.request_id;
             if self.store.expanded_curl_ids.contains(&req_id) {
-                open_curl_map.insert(req_id, self.store.ensure_cached_curl(&row.rec));
+                let preview = self.store.ensure_cached_curl(&row.rec);
+                if matches!(preview, store::CachedCurlPreview::Virtualized { .. }) {
+                    open_curl_handles.insert(
+                        req_id,
+                        self.curl_scroll_handles.entry(req_id).or_default().clone(),
+                    );
+                }
+                open_curl_map.insert(req_id, preview);
             }
             if self.store.expanded_resp_ids.contains(&req_id) {
                 open_resp_map.insert(req_id, self.ensure_cached_response(&row.rec, cx));
@@ -922,6 +895,7 @@ impl Render for NetworkWindowView {
         } else {
             let rows_rc = Rc::new(outcome.display_rows);
             let open_curl_rc = Rc::new(open_curl_map);
+            let open_curl_handles_rc = Rc::new(open_curl_handles);
             let open_resp_rc = Rc::new(open_resp_map);
             let open_handles_rc = Rc::new(open_resp_handles);
             let expanded_header_ids = self.store.expanded_header_ids.clone();
@@ -948,7 +922,8 @@ impl Render for NetworkWindowView {
                             match_count,
                             active_row_idx,
                             pinned_request_id,
-                            curl_lines: open_curl_rc.get(&req_id),
+                            curl_preview: open_curl_rc.get(&req_id),
+                            curl_handle: open_curl_handles_rc.get(&req_id).cloned(),
                             cached_resp: open_resp_rc.get(&req_id),
                             resp_handle: open_handles_rc.get(&req_id).cloned(),
                             headers_open: expanded_header_ids.contains(&req_id),

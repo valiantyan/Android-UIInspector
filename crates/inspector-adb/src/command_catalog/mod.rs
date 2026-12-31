@@ -124,6 +124,8 @@ pub struct ParamSpec {
     pub default_value: &'static str,
     pub required: bool,
     pub prefix_flag: Option<&'static str>,
+    /// When true, emits this parameter before `base_args` (for ADB global flags like `--one-device`).
+    pub before_base_args: bool,
     pub split_tokens: bool,
     pub omit_if_value: Option<&'static str>,
     pub kind: ParamKind,
@@ -227,12 +229,13 @@ pub fn build_command_args(
         }
     }
 
-    args.extend(spec.base_args.iter().map(|s| (*s).to_string()));
-
     let binary_param_key = match spec.output_mode {
         CommandOutputMode::BinaryToFileParam { param_key } => Some(param_key),
         CommandOutputMode::TextStream => None,
     };
+
+    let mut pre_base_args = Vec::new();
+    let mut post_base_args = Vec::new();
 
     for p in spec.params {
         let raw = values.get(p.key).map(String::as_str).unwrap_or("").trim();
@@ -244,10 +247,16 @@ pub fn build_command_args(
             continue;
         }
 
+        let target = if p.before_base_args {
+            &mut pre_base_args
+        } else {
+            &mut post_base_args
+        };
+
         match p.kind {
             ParamKind::Flag { flag, .. } => {
                 if raw == "true" || raw == "1" {
-                    args.push(flag.to_string());
+                    target.push(flag.to_string());
                 }
             }
             _ => {
@@ -261,20 +270,24 @@ pub fn build_command_args(
                     continue;
                 }
                 if let Some(prefix) = p.prefix_flag {
-                    args.push(prefix.to_string());
+                    target.push(prefix.to_string());
                 }
                 if p.split_tokens {
                     let tokens = split_shell_tokens(raw)?;
                     if tokens.is_empty() && p.required {
                         return Err(format!("请填写必填参数：{}", p.label));
                     }
-                    args.extend(tokens);
+                    target.extend(tokens);
                 } else {
-                    args.push(raw.to_string());
+                    target.push(raw.to_string());
                 }
             }
         }
     }
+
+    args.extend(pre_base_args);
+    args.extend(spec.base_args.iter().map(|s| (*s).to_string()));
+    args.extend(post_base_args);
 
     Ok(args)
 }
@@ -655,6 +668,41 @@ mod tests {
         assert_eq!(
             build_command_args(reboot, &vals, Some("SER123")).unwrap(),
             vec!["-s", "SER123", "reboot"]
+        );
+
+        // start-server --one-device must place the global flag BEFORE `start-server`
+        let start_server = find_command("start_server").unwrap();
+        let mut start_vals = default_params_for(start_server, None);
+        assert_eq!(
+            build_command_args(start_server, &start_vals, Some("SER123")).unwrap(),
+            vec!["start-server"]
+        );
+        start_vals.insert("one_device".into(), "USB_SER_1".into());
+        assert_eq!(
+            build_command_args(start_server, &start_vals, Some("SER123")).unwrap(),
+            vec!["--one-device", "USB_SER_1", "start-server"]
+        );
+
+        // logcat uses `-T 200` (not `-t 200`) so streaming works when `-d` is unchecked
+        let logcat = find_command("logcat").unwrap();
+        let mut logcat_vals = default_params_for(logcat, None);
+        assert_eq!(
+            build_command_args(logcat, &logcat_vals, Some("SER123")).unwrap(),
+            vec![
+                "-s",
+                "SER123",
+                "logcat",
+                "-d",
+                "-v",
+                "threadtime",
+                "-T",
+                "200"
+            ]
+        );
+        logcat_vals.insert("dump".into(), String::new());
+        assert_eq!(
+            build_command_args(logcat, &logcat_vals, Some("SER123")).unwrap(),
+            vec!["-s", "SER123", "logcat", "-v", "threadtime", "-T", "200"]
         );
     }
 

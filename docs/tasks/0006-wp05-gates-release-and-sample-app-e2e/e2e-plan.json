@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "incremental-agent-and-build-rs",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; rm -f target/agent-build/agent-inputs.sha256; ./scripts/build-agent.sh --if-needed; echo '---SECOND_CALL---'; ./scripts/build-agent.sh --if-needed; python3 -c \"import os, subprocess, time; p='agent-android/src/dev/aui/agent/AgentEntry.java'; st=os.stat(p); os.utime(p,(time.time()+2,time.time()+2)); r=subprocess.run(['cargo','check','-p','inspector-adb'],capture_output=True,text=True); os.utime(p,(st.st_atime,st.st_mtime)); assert r.returncode==0 and 'is newer than embedded assets' in (r.stdout+r.stderr), r.stdout+r.stderr; print('BUILD_RS_STALE_WARNING_VERIFIED')\"; ./scripts/build-agent.sh; cargo check -p inspector-adb; test -z \"$(git status --porcelain assets/agent target/agent-build 2>/dev/null || true)\"; echo 'AC01_INCREMENTAL_AND_WARNING_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*\\[build-agent\\] probe sources or assets changed[\\s\\S]*---SECOND_CALL---[\\s\\S]*\\[build-agent\\] up-to-date \\([0-9a-f]{12}\\); skipping rebuild)(?=[\\s\\S]*BUILD_RS_STALE_WARNING_VERIFIED)(?=[\\s\\S]*AC01_INCREMENTAL_AND_WARNING_OK)",
+      "summary": "build-agent.sh --if-needed 哈希增量重建与命中跳过、build.rs 过期探针 cargo:warning 及零未追踪文件污染全部验证通过"
+    },
+    {
+      "id": "check-project-ci-locked",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "env": {
+        "CI": "true"
+      },
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 4 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across [6-9]\\d* frozen tasks)(?=[\\s\\S]*ok: verified 3 native loaders \\(PT_LOAD p_align=0x4000, Agent_OnAttach exported, 0 business @plt\\))(?=[\\s\\S]*ok: scanned [6-9]\\d* E2E suites \\(0 \\.only/\\.skip/waitForTimeout\\))(?=[\\s\\S]*test_jvmti_loader_host passed)(?=[\\s\\S]*AgentPureSelfTest passed)(?=[\\s\\S]*All checks passed)",
+      "summary": "CI=true ./scripts/check-project.sh 全绿通过（6 个冻结任务 e2e-plan.json、三架构 ELF 16KB/零 PLT、TS 反作弊与 tsc --noEmit、cargo --locked、UrlConnectionHook 只降不增基线与修复后 production_loc）"
+    },
+    {
+      "id": "e2e-runner-and-release-tests",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": ["python3", "-m", "unittest", "scripts/tests/test_e2e_project.py", "-v"],
+      "pass_pattern": "(?=[\\s\\S]*test_desktop_rejects_only_and_focus_skips_but_allows_file_selection .* ok)(?=[\\s\\S]*test_command_rejects_zero_test_log_before_appending_footer .* ok)(?=[\\s\\S]*test_plan_validation_rejects_missing_duplicate_manual_flags_multi_ac_and_traversal .* ok)(?=[\\s\\S]*test_release_workflow_and_publish_script_hardening_contracts .* ok)(?=[\\s\\S]*Ran [1-9]\\d* tests in[\\s\\S]*OK)",
+      "summary": "test_e2e_project.py 全部 9 项单测通过（覆盖多 AC pass_patterns、禁 -o/--grep/--only、skip.cause==only/focus 拦截、先检 0 用例再写尾、探针预检与 release.yml/publish-release.sh 发布加固契约）"
+    },
+    {
+      "id": "sample-app-and-probe-e2e",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ./scripts/build-sample-app.sh --if-needed --install; adb shell am start -W -n com.example.inspectordemo/com.example.inspectordemo.MainActivity; cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo --tap-id btn_open_dialog --perf-slo; if cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo --quick --tap-id nonexistent_wp05_id; then echo 'ERROR: expected missing tap-id to fail' >&2; exit 1; fi; echo 'NEG_TAP_ID_FAILED_AS_EXPECTED'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*com\\.example\\.inspectordemo)(?=[\\s\\S]*Received PageChanged push after tapping 'btn_open_dialog')(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)(?=[\\s\\S]*--tap-id 'nonexistent_wp05_id' not found)(?=[\\s\\S]*NEG_TAP_ID_FAILED_AS_EXPECTED)",
+      "summary": "内置 sample-app debug/release 双 APK 编译安装成功，examples/e2e.rs 通过 --tap-id btn_open_dialog 与 --perf-slo 全项实机验证且未命中 --tap-id 严格返回非零失败"
+    },
+    {
+      "id": "desktop-inspector-and-network-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": ["tests/network-curl-window.e2e.ts", "--reporter", "list"],
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*hot-edits numeric width live with verified pixel delta)(?=[\\s\\S]*strict target PSS and host RSS checks)(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*exports captured requests to real JSON, TXT, and Excel files on disk)",
+      "summary": "不设私有 AUI_E2E_PKG，desktop-inspector.e2e.ts（12 用例）与 network-curl-window.e2e.ts（3 用例）仅依赖内置 sample-app 在线模拟器全部通过（含真实值断言、严格 PSS/宿主 RSS 与 JSON/TXT/Excel 落盘校验）"
+    },
+    {
+      "id": "desktop-adb-and-coverage-gaps-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-06"],
+      "test": "tests/adb-command-center.e2e.ts",
+      "args": ["tests/coverage-gaps.e2e.ts", "--reporter", "list"],
+      "pass_pattern": "(?=[\\s\\S]*tests/adb-command-center\\.e2e\\.ts)(?=[\\s\\S]*aborts a running streaming ADB command cleanly via Stop button)(?=[\\s\\S]*tests/coverage-gaps\\.e2e\\.ts)(?=[\\s\\S]*opens SetupGuide health check page)(?=[\\s\\S]*degrades gracefully to Read-Only Fallback when attaching to non-debuggable Release sample app)",
+      "summary": "拆分后的 adb-command-center.e2e.ts（4 用例，含流式执行中止）与 coverage-gaps.e2e.ts（2 用例，SetupGuide 环境体检与 Release sample-app 只读降级）仅依赖内置 sample-app 全部通过"
+    }
+  ]
+}

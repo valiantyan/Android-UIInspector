@@ -52,12 +52,39 @@ public class JSONObject {
         return name == null ? null : entries.get(name);
     }
 
+    public boolean has(String name) {
+        return name != null && entries.containsKey(name);
+    }
+
+    public JSONObject optJSONObject(String name) {
+        Object v = opt(name);
+        return (v instanceof JSONObject) ? (JSONObject) v : null;
+    }
+
+    public int optInt(String name) {
+        Object v = opt(name);
+        return (v instanceof Number) ? ((Number) v).intValue() : 0;
+    }
+
+    public double optDouble(String name) {
+        Object v = opt(name);
+        return (v instanceof Number) ? ((Number) v).doubleValue() : Double.NaN;
+    }
+
+    public String optString(String name) {
+        return optString(name, "");
+    }
+
     public String optString(String name, String fallback) {
         Object v = opt(name);
         if (v == null || v == NULL) {
             return fallback;
         }
         return String.valueOf(v);
+    }
+
+    public boolean optBoolean(String name) {
+        return optBoolean(name, false);
     }
 
     public boolean optBoolean(String name, boolean fallback) {

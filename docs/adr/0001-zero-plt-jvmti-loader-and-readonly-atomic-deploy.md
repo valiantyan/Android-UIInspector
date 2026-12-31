@@ -9,5 +9,6 @@
 - 固定文件名（如 `libaui_loader.so`）就地覆盖（已否决：对已挂载的目标进程有触发 `SIGBUS` 的风险）。
 
 ## 影响与约束（Consequences）
-- Native 端变更必须使用 `-fPIC -fno-builtin -fno-stack-protector -Wl,-z,max-page-size=16384 -Werror` 编译，覆盖 `arm64-v8a`、`armeabi-v7a`、`x86_64`。
+- Native 端变更必须使用 `-fPIC -fno-builtin -fno-stack-protector -Wl,-z,max-page-size=16384 -Werror` 编译，覆盖 `arm64-v8a`、`armeabi-v7a`、`x86_64`，且 Native 并发互斥仅允许使用零 PLT `__atomic_*` 原子自旋锁。
 - 对已存在 `localabstract:aui_<pid>` 套接字的进程必须直接复用连接，禁止重复触发 `am attach-agent`。
+- **运行态版本与哈希握手**：`jvmti_loader.c` 启动 `AgentEntry` 时透传只读 DEX 路径以提取 `probe_hash`，端侧 `Pong` 回复向后兼容地携带 `protocol_version` 与 `probe_hash`；桌面端在连接复用时比对 `PROTOCOL_VERSION` 与内置 `AGENT_DEX` 哈希，若检测到旧探针失配须在状态栏与工具栏角标显式告警，提示重启目标 App 加载新探针（严禁在进程存活期强行覆写已映射文件）。

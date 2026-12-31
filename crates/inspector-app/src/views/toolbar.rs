@@ -83,6 +83,12 @@ pub fn render(
 ) -> impl IntoElement {
     let p = app.palette();
     let mode_badge = match app.connection_mode() {
+        Some(ConnectionMode::AgentAttached) if app.probe_mismatch_warning().is_some() => (
+            "⚠ 探针版本不匹配",
+            p.amber_soft_bg,
+            p.amber_soft_border,
+            p.amber_text,
+        ),
         Some(ConnectionMode::AgentAttached) => (
             "● 探针已挂载",
             p.green_soft_bg,
@@ -353,14 +359,7 @@ pub fn render(
                 this.auto_refresh = !this.auto_refresh;
                 this.source_config.auto_refresh = this.auto_refresh;
                 this.save_source_config(cx);
-                let enabled = this.auto_refresh;
-                if let Some(session) = this.session.clone() {
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = session.set_auto_sync(enabled);
-                        })
-                        .detach();
-                }
+                this.sync_auto_refresh_to_session(cx);
                 cx.notify();
             }),
         ))
@@ -436,9 +435,10 @@ pub fn render(
                                     this.show_ide_menu = false;
                                     this.source_config.ide_path = Some(path_owned.clone());
                                     this.save_source_config(cx);
-                                    this.status_text = format!(
-                                        "代码跳转 IDE 已设为 {}",
-                                        this.source_config.ide_display_name()
+                                    let ide_name = this.source_config.ide_display_name();
+                                    this.set_status(
+                                        crate::state::StatusLevel::Success,
+                                        format!("代码跳转 IDE 已设为 {ide_name}"),
                                     );
                                     cx.notify();
                                 }))
@@ -485,7 +485,8 @@ pub fn render(
         ));
 
     let current_root = app.current_project_root();
-    let root_missing = current_root.as_ref().is_some_and(|path| !path.is_dir());
+    let has_source = app.has_valid_source_root();
+    let root_missing = app.is_source_root_missing();
     let root_btn_label = current_root
         .as_ref()
         .and_then(|path| path.file_name())
@@ -549,7 +550,6 @@ pub fn render(
                             let kind = badge.kind;
                             let badge_id = SharedString::from(format!("page-badge-{idx}"));
                             let badge_aria = format!("{} {}", badge.kind, badge.short_name);
-                            let has_source = app.has_valid_source_root();
                             let base = div()
                                 .id(badge_id.clone())
                                 .role(Role::Button)
@@ -619,6 +619,9 @@ pub fn render(
                             let next = !was_open;
                             this.close_popovers();
                             this.show_source_menu = next;
+                            if next {
+                                this.refresh_source_root_validity(true, cx);
+                            }
                             cx.notify();
                         }
                     }),
@@ -626,6 +629,9 @@ pub fn render(
                         let next = !this.show_source_menu;
                         this.close_popovers();
                         this.show_source_menu = next;
+                        if next {
+                            this.refresh_source_root_validity(true, cx);
+                        }
                         cx.notify();
                     }),
                 ))

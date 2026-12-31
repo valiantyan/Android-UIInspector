@@ -1,0 +1,28 @@
+[e2e-project] step=incremental-agent-and-build-rs mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; rm -f target/agent-build/agent-inputs.sha256; ./scripts/build-agent.sh --if-needed; echo '"'"'---SECOND_CALL---'"'"'; ./scripts/build-agent.sh --if-needed; python3 -c "import os, subprocess, time; p='"'"'agent-android/src/dev/aui/agent/AgentEntry.java'"'"'; st=os.stat(p); os.utime(p,(time.time()+2,time.time()+2)); r=subprocess.run(['"'"'cargo'"'"','"'"'check'"'"','"'"'-p'"'"','"'"'inspector-adb'"'"'],capture_output=True,text=True); os.utime(p,(st.st_atime,st.st_mtime)); assert r.returncode==0 and '"'"'is newer than embedded assets'"'"' in (r.stdout+r.stderr), r.stdout+r.stderr; print('"'"'BUILD_RS_STALE_WARNING_VERIFIED'"'"')"; ./scripts/build-agent.sh; cargo check -p inspector-adb; test -z "$(git status --porcelain assets/agent target/agent-build 2>/dev/null || true)"; echo '"'"'AC01_INCREMENTAL_AND_WARNING_OK'"'"''
+[build-agent] probe sources or assets changed (9d43e6be3d8d); rebuilding...
+[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)...
+[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex...
+注: /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+-rw-r--r--@ 1 yanhao  staff   172K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/aui_agent.dex
+-rwxr-xr-x@ 1 yanhao  staff    14K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_arm64-v8a.so
+-rwxr-xr-x@ 1 yanhao  staff   9.3K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_armeabi-v7a.so
+-rwxr-xr-x@ 1 yanhao  staff    10K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_x86_64.so
+---SECOND_CALL---
+[build-agent] up-to-date (9d43e6be3d8d); skipping rebuild
+BUILD_RS_STALE_WARNING_VERIFIED
+[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)...
+[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex...
+注: /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+-rw-r--r--@ 1 yanhao  staff   172K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/aui_agent.dex
+-rwxr-xr-x@ 1 yanhao  staff    14K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_arm64-v8a.so
+-rwxr-xr-x@ 1 yanhao  staff   9.3K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_armeabi-v7a.so
+-rwxr-xr-x@ 1 yanhao  staff    10K 12月 30 22:14 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_x86_64.so
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s
+AC01_INCREMENTAL_AND_WARNING_OK
+
+[e2e-project] exit_code=0

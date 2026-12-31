@@ -9,7 +9,6 @@ use gpui_component::Root;
 use inspector_adb::InspectorSession;
 use state::InspectorApp;
 use std::sync::Arc;
-use views::theme::{GlassThemeMode, apply_gpui_theme};
 
 actions!(inspector_app, [Quit]);
 
@@ -97,7 +96,6 @@ fn main() {
         })
         .detach();
         gpui_component::init(cx);
-        apply_gpui_theme(GlassThemeMode::Dark, cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

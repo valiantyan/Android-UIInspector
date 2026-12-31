@@ -1,9 +1,16 @@
-import { execFileSync } from 'node:child_process';
-import { describe, test as base } from '@e2e-dev/desktop';
-import { expect } from 'e2e';
+import { type Desktop, describe, test as base } from '@e2e-dev/desktop';
+import { type App, type Screen, expect } from 'e2e';
+import {
+  deviceButtonBySerial,
+  readClipboard,
+  resolveOnlineSerial,
+  runAdb,
+} from './e2e-helpers.ts';
 import {
   cleanupIsolatedE2eConfig,
+  cleanupIsolatedE2eExportDir,
   resetIsolatedE2eConfig,
+  resetIsolatedE2eExportDir,
   snapshotHostConfig,
 } from './isolated-config.ts';
 
@@ -12,72 +19,61 @@ interface DeviceTruth {
   readonly state: string;
 }
 
-function runAdb(args: readonly string[]): string {
-  return execFileSync('adb', args, { encoding: 'utf8', timeout: 15_000 }).trim();
-}
-
-function readClipboard(): string {
-  return execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 5_000 });
-}
-
-function resolveOnlineDevice(): DeviceTruth {
-  const devicesOut = runAdb(['devices', '-l']);
-  const onlineLine = devicesOut
-    .split('\n')
-    .slice(1)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && /\sdevice(\s|$)/.test(line));
-  if (!onlineLine) {
-    throw new Error(`No online ADB device connected:\n${devicesOut}`);
-  }
-  const serial = onlineLine.split(/\s+/)[0]!;
-  const state = runAdb(['-s', serial, 'get-state']);
-  return { serial, state };
-}
-
 const test = base.extend<{ truth: DeviceTruth }>({
   truth: async ({}, use) => {
     const hostBefore = snapshotHostConfig();
     resetIsolatedE2eConfig();
+    resetIsolatedE2eExportDir();
     try {
-      const truth = resolveOnlineDevice();
-      expect(truth.serial.length).toBeGreaterThan(0);
-      expect(truth.state).toBe('device');
-      await use(truth);
+      const serial = resolveOnlineSerial();
+      const state = runAdb(['-s', serial, 'get-state']);
+      expect(serial.length).toBeGreaterThan(0);
+      expect(state).toBe('device');
+      await use({ serial, state });
     } finally {
       cleanupIsolatedE2eConfig();
+      cleanupIsolatedE2eExportDir();
       const hostAfter = snapshotHostConfig();
       expect(hostAfter).toEqual(hostBefore);
     }
   },
 });
 
-describe('ADB Command Center independent window', () => {
-  test('opens from Launcher without attaching an app, executes host & device commands, and guards destructive actions', async ({
+async function openAdbCommandCenter(
+  app: App,
+  desktop: Desktop,
+  screen: Screen,
+  truth: DeviceTruth,
+): Promise<void> {
+  await app.open();
+  const mainWin = await desktop.window({ title: 'Android UI Inspector' });
+  expect(await mainWin.title()).toBe('Android UI Inspector');
+
+  const devBtn = deviceButtonBySerial(screen, truth.serial);
+  await expect(devBtn).toBeVisible({ timeout: 15_000 });
+  await devBtn.tap();
+
+  const adbWin = await desktop.waitForWindow(
+    () => screen.getByTestId('launcher-open-adb-window').tap(),
+    { timeout: 15_000 },
+  );
+  expect(await adbWin.title()).toContain('ADB 命令中心');
+  await expect(screen.getByTestId('adb-win-device-picker')).toContainText(truth.serial, {
+    timeout: 10_000,
+  });
+}
+
+describe('ADB Command Center independent window', { platforms: ['macos'] }, () => {
+  test('opens from Launcher with curated frequent chapter and executes host devices command', async ({
     app,
     desktop,
     screen,
     truth,
   }) => {
-    await app.open();
-    const mainWin = await desktop.window({ title: 'Android UI Inspector' });
-    expect(await mainWin.title()).toBe('Android UI Inspector');
+    // Arrange
+    await openAdbCommandCenter(app, desktop, screen, truth);
 
-    await expect(screen.getByTestId('launcher-dev-0')).toContainText(truth.serial, {
-      timeout: 15_000,
-    });
-
-    // Open ADB Command Center directly from Launcher titlebar
-    const adbWin = await desktop.waitForWindow(
-      () => screen.getByTestId('launcher-open-adb-window').tap(),
-      { timeout: 15_000 },
-    );
-    expect(await adbWin.title()).toContain('ADB 命令中心');
-    await expect(screen.getByTestId('adb-win-device-picker')).toContainText(truth.serial, {
-      timeout: 10_000,
-    });
-
-    // 0. Default book-style landing tab is "高频常用" with curated commands (not dumping all 66)
+    // Assert default curated frequent tab (excludes deep system commands like sideload)
     await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('高频常用', {
       timeout: 5_000,
     });
@@ -85,8 +81,10 @@ describe('ADB Command Center independent window', () => {
     await expect(screen.getByTestId('adb-cmd-install')).toBeVisible({ timeout: 5_000 });
     await expect(screen.getByTestId('adb-cmd-sideload')).not.toBeVisible();
 
-    // 1. Run default Host command (`devices -l`) and verify exit 0 + real serial in output
+    // Act: run default host command (`devices -l`)
     await screen.getByTestId('btn-adb-run-form').tap();
+
+    // Assert: exit 0, history incremented, and real serial present in copied output
     await expect(screen.getByTestId('adb-console-status')).toContainText('exit 0', {
       timeout: 15_000,
     });
@@ -94,11 +92,19 @@ describe('ADB Command Center independent window', () => {
       timeout: 10_000,
     });
     await screen.getByTestId('btn-adb-copy-output').tap();
-    await expect
-      .poll(() => readClipboard(), { timeout: 5_000 })
-      .toContain(truth.serial);
+    await expect.poll(() => readClipboard(), { timeout: 5_000 }).toContain(truth.serial);
+  });
 
-    // 2. Flip to "常规与服务" chapter bookmark; verify destructive guard on `kill-server`
+  test('guards destructive kill-server action and preserves long adb help output', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange
+    await openAdbCommandCenter(app, desktop, screen, truth);
+
+    // Act & Assert 1: Destructive guard on `kill-server`
     await screen.getByTestId('adb-cat-0').tap();
     await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('常规与服务', {
       timeout: 5_000,
@@ -112,26 +118,34 @@ describe('ADB Command Center independent window', () => {
       timeout: 5_000,
     });
     await screen.getByTestId('btn-adb-danger-cancel').tap();
-    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (1)', {
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (0)', {
       timeout: 5_000,
     });
 
-    // 3. Run `adb help` (long output lines) and verify bidirectional scroll region + complete long URL preserved
+    // Act & Assert 2: `adb help` long output lines preserved intact in scroll region & clipboard
     await screen.getByTestId('adb-cmd-help').tap();
     await expect(screen.getByTestId('adb-cmd-preview')).toContainText('adb help', {
       timeout: 5_000,
     });
     await screen.getByTestId('btn-adb-run-form').tap();
-    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (2)', {
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (1)', {
       timeout: 15_000,
     });
     await expect(screen.getByTestId('adb-console-output-wrap')).toBeVisible({ timeout: 5_000 });
     await screen.getByTestId('btn-adb-copy-output').tap();
-    await expect
-      .poll(() => readClipboard(), { timeout: 5_000 })
-      .toContain('docs/user/adb.1.md');
+    await expect.poll(() => readClipboard(), { timeout: 5_000 }).toContain('docs/user/adb.1.md');
+  });
 
-    // 4. Flip to "设备控制/安全" chapter bookmark, run device-scoped `get-state`, verify `-s <serial>` & real state
+  test('executes device-scoped get-state with serial injection and toggles favorites', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange
+    await openAdbCommandCenter(app, desktop, screen, truth);
+
+    // Act 1: Run device-scoped `get-state`
     await screen.getByTestId('adb-cat-7').tap();
     await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('设备控制/安全', {
       timeout: 5_000,
@@ -142,18 +156,18 @@ describe('ADB Command Center independent window', () => {
       { timeout: 5_000 },
     );
     await screen.getByTestId('btn-adb-run-form').tap();
-    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (3)', {
+
+    // Assert 1: Output matches live `adb get-state`
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (1)', {
       timeout: 15_000,
     });
     await expect(screen.getByTestId('adb-console-status')).toContainText('exit 0', {
       timeout: 10_000,
     });
     await screen.getByTestId('btn-adb-copy-output').tap();
-    await expect
-      .poll(() => readClipboard(), { timeout: 5_000 })
-      .toContain(truth.state);
+    await expect.poll(() => readClipboard(), { timeout: 5_000 }).toContain(truth.state);
 
-    // 5. Star built-in command `get_state`, verify it appears in "我的收藏" bookmark, then unstar to restore clean state
+    // Act & Assert 2: Star & unstar favorite
     await screen.getByTestId('adb-cmd-star-get_state').tap();
     await screen.getByTestId('adb-cat-fav').tap();
     await expect(screen.getByTestId('adb-catalog-page-header')).toContainText('我的收藏', {
@@ -162,5 +176,45 @@ describe('ADB Command Center independent window', () => {
     await expect(screen.getByTestId('adb-cmd-get_state')).toBeVisible({ timeout: 5_000 });
     await screen.getByTestId('adb-cmd-star-get_state').tap();
     await expect(screen.getByTestId('adb-cmd-get_state')).not.toBeVisible({ timeout: 5_000 });
+  });
+
+  test('aborts a running streaming ADB command cleanly via Stop button', async ({
+    app,
+    desktop,
+    screen,
+    truth,
+  }) => {
+    // Arrange
+    await openAdbCommandCenter(app, desktop, screen, truth);
+    const rawInput = screen.getByRole(
+      'textbox',
+      '直接输入任意 adb 子命令与参数（如 shell dumpsys activity top）...',
+    );
+    await expect(rawInput).toBeVisible({ timeout: 10_000 });
+
+    // Act 1: Launch a long-running streaming shell command that prints an immediate marker then sleeps
+    await rawInput.fill('shell sh -c "echo AUI_STREAM_STARTED; sleep 30"');
+    await screen.getByTestId('btn-adb-run-raw').tap();
+
+    // Assert 1: Streaming run is active and Stop button appears
+    await expect(screen.getByTestId('adb-console-status')).toContainText('运行中', {
+      timeout: 10_000,
+    });
+    const stopBtn = screen.getByTestId('btn-adb-stop');
+    await expect(stopBtn).toBeVisible({ timeout: 10_000 });
+
+    // Act 2: Abort the streaming command via Stop button
+    await stopBtn.tap();
+
+    // Assert 2: Command aborts cleanly, Stop button disappears, status & history show `已中止`
+    await expect(screen.getByTestId('adb-console-status')).toContainText('已中止', {
+      timeout: 10_000,
+    });
+    await expect(stopBtn).toBeHidden({ timeout: 10_000 });
+    await expect(screen.getByTestId('adb-tab-history')).toContainText('执行历史 (1)', {
+      timeout: 10_000,
+    });
+    await screen.getByTestId('btn-adb-copy-output').tap();
+    await expect.poll(() => readClipboard(), { timeout: 5_000 }).toContain('已手动中止');
   });
 });

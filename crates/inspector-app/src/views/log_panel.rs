@@ -12,7 +12,7 @@ const LOG_ROW_HEIGHT: f32 = 20.0;
 
 pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();
-    let filtered: Vec<AdbLogEntry> = app
+    let filtered: Vec<Arc<AdbLogEntry>> = app
         .adb_logs
         .iter()
         .filter(|e| match app.log_filter {
@@ -24,7 +24,7 @@ pub fn render_drawer(app: &mut InspectorApp, cx: &mut Context<InspectorApp>) -> 
         .collect();
     let total = filtered.len();
     let skip = total.saturating_sub(250);
-    let visible_entries: Arc<Vec<AdbLogEntry>> =
+    let visible_entries: Arc<Vec<Arc<AdbLogEntry>>> =
         Arc::new(filtered.into_iter().skip(skip).collect());
     let visible_count = visible_entries.len();
 

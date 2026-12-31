@@ -4,7 +4,8 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 pub use network::{
-    CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage, format_byte_size,
+    CurlDisplayLine, HttpHeader, NetworkRecord, NetworkState, RequestHeadersStage,
+    format_byte_size, try_pretty_json_preview, try_pretty_json_streaming,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ use std::io::{self, Read, Write};
 pub const FRAME_JSON: u8 = 1;
 pub const FRAME_PNG: u8 = 2;
 pub const FRAME_JSON_ZLIB: u8 = 3;
+/// Wire protocol version negotiated via `Ping`/`Pong` handshake (`0` = legacy unversioned probe).
+pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const INITIAL_FRAME_CAP: usize = 64 * 1024;
 const COMPRESS_THRESHOLD: usize = 1024;
@@ -535,6 +538,10 @@ pub enum AgentRequest {
         key: String,
         value: PropertyValue,
     },
+    ResetProperty {
+        node_id: u64,
+        key: String,
+    },
     ResetNode {
         node_id: u64,
     },
@@ -556,7 +563,12 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "msg")]
 pub enum AgentMessage {
-    Pong,
+    Pong {
+        #[serde(default)]
+        protocol_version: u32,
+        #[serde(default)]
+        probe_hash: Option<String>,
+    },
     Snapshot {
         snapshot: Snapshot,
         has_screenshot_frame: bool,
@@ -1232,5 +1244,147 @@ mod tests {
         let r3 = &records[2];
         assert_eq!(r3.state, NetworkState::Failed);
         assert_eq!(r3.request_headers_stage, RequestHeadersStage::Application);
+    }
+
+    #[test]
+    fn pong_handshake_is_backward_compatible_and_reset_property_roundtrips() {
+        // Legacy probe omitting protocol_version & probe_hash must still deserialize cleanly
+        let legacy: AgentMessage = decode_json_payload(FRAME_JSON, br#"{"msg":"Pong"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            AgentMessage::Pong {
+                protocol_version: 0,
+                probe_hash: None,
+            }
+        );
+
+        let modern = AgentMessage::Pong {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("a1b2c3d4".into()),
+        };
+        let mut buf = Vec::new();
+        write_json_frame(&mut buf, &modern).unwrap();
+        let decoded: AgentMessage = read_json_frame(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded, modern);
+
+        let reset_req = AgentRequest::ResetProperty {
+            node_id: 99,
+            key: "bg_color".into(),
+        };
+        let mut req_buf = Vec::new();
+        write_json_frame(&mut req_buf, &reset_req).unwrap();
+        let decoded_req: AgentRequest = read_json_frame(&mut Cursor::new(req_buf)).unwrap();
+        assert_eq!(decoded_req, reset_req);
+    }
+
+    #[test]
+    fn rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds() {
+        // 1. Incoming header declaring >64MB must be rejected immediately without allocating 64MB
+        let over_len = (MAX_FRAME_LEN as u32) + 1;
+        let mut hdr = [0u8; 5];
+        hdr[0] = FRAME_JSON;
+        hdr[1..5].copy_from_slice(&over_len.to_be_bytes());
+        let read_err = read_frame(&mut Cursor::new(&hdr)).unwrap_err();
+        assert_eq!(read_err.kind(), io::ErrorKind::InvalidData);
+        assert!(read_err.to_string().contains("too large"));
+
+        // 2. Outgoing frame payload >64MB must be rejected before writing
+        let oversized = vec![0u8; MAX_FRAME_LEN + 1];
+        let mut sink = Vec::new();
+        let write_err = write_frame(&mut sink, FRAME_JSON, &oversized).unwrap_err();
+        assert_eq!(write_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(sink.is_empty());
+        drop(oversized);
+
+        // 3. Zlib decompression bomb (>64MB of zeros compresses to ~65KB at best level) must be blocked by take(MAX_FRAME_LEN + 1)
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let zero_chunk = [0u8; 64 * 1024];
+        for _ in 0..((MAX_FRAME_LEN / zero_chunk.len()) + 1) {
+            enc.write_all(&zero_chunk).unwrap();
+        }
+        let bomb = enc.finish().unwrap();
+        assert!(
+            bomb.len() < 128 * 1024,
+            "compressed bomb should stay tiny in memory (got {} bytes)",
+            bomb.len()
+        );
+        let bomb_err = decode_json_payload::<AgentMessage>(FRAME_JSON_ZLIB, &bomb).unwrap_err();
+        assert_eq!(bomb_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            bomb_err.to_string().contains("exceeds 64MB limit"),
+            "unexpected bomb error: {bomb_err}"
+        );
+
+        // 4. Corrupted zlib payload & non-JSON frame kinds return InvalidData
+        assert!(decode_json_payload::<AgentMessage>(FRAME_JSON_ZLIB, b"not-valid-zlib").is_err());
+        let kind_err = decode_json_payload::<AgentMessage>(FRAME_PNG, b"{}").unwrap_err();
+        assert_eq!(kind_err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn java_frame_io_binary_interop_fixture_decodes_cleanly() {
+        let bytes = if let Ok(path) = std::env::var("AUI_JAVA_FRAME_CONTRACT_BIN") {
+            std::fs::read(&path).unwrap_or_else(|e| {
+                panic!("failed to read AUI_JAVA_FRAME_CONTRACT_BIN={path}: {e}")
+            })
+        } else {
+            // Standalone cargo test fallback mirroring Java FrameIo's 4-frame sequence
+            let mut wire = Vec::new();
+            write_compressed_json_frame(
+                &mut wire,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("feedface".into()),
+                },
+            )
+            .unwrap();
+            write_compressed_json_frame(
+                &mut wire,
+                &AgentMessage::Error {
+                    message: "Z".repeat(1400),
+                },
+            )
+            .unwrap();
+            write_frame(&mut wire, FRAME_JSON, &vec![0xA5u8; 1500]).unwrap();
+            write_frame(&mut wire, FRAME_PNG, b"\x89PNG\r\n\x1a\n\x01\x02\x03\x04").unwrap();
+            wire
+        };
+
+        let mut cursor = Cursor::new(bytes);
+
+        // Frame 1: <1KB JSON -> uncompressed FRAME_JSON
+        let (k1, p1) = read_frame(&mut cursor).unwrap();
+        assert_eq!(k1, FRAME_JSON);
+        let m1: AgentMessage = decode_json_payload(k1, &p1).unwrap();
+        assert_eq!(
+            m1,
+            AgentMessage::Pong {
+                protocol_version: PROTOCOL_VERSION,
+                probe_hash: Some("feedface".into()),
+            }
+        );
+
+        // Frame 2: >=1KB compressible JSON -> FRAME_JSON_ZLIB
+        let (k2, p2) = read_frame(&mut cursor).unwrap();
+        assert_eq!(k2, FRAME_JSON_ZLIB);
+        assert!(p2.len() < 1400);
+        let m2: AgentMessage = decode_json_payload(k2, &p2).unwrap();
+        assert_eq!(
+            m2,
+            AgentMessage::Error {
+                message: "Z".repeat(1400),
+            }
+        );
+
+        // Frame 3: >=1KB incompressible random payload -> falls back to FRAME_JSON
+        let (k3, p3) = read_frame(&mut cursor).unwrap();
+        assert_eq!(k3, FRAME_JSON);
+        assert_eq!(p3.len(), 1500);
+
+        // Frame 4: raw PNG binary frame
+        let (k4, p4) = read_frame(&mut cursor).unwrap();
+        assert_eq!(k4, FRAME_PNG);
+        assert_eq!(p4, b"\x89PNG\r\n\x1a\n\x01\x02\x03\x04");
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
     }
 }

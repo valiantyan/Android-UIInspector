@@ -4,6 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn parse_config_path_override<'a>(
     args: impl IntoIterator<Item = &'a OsStr>,
@@ -183,26 +188,36 @@ impl SourceConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut cfg: Self = fs::read_to_string(path)
+        fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if cfg.ide_path.is_none() {
-            cfg.ide_path = crate::ide::detect_default_ide();
-        }
-        cfg
+            .unwrap_or_default()
     }
 
-    /// Writes config atomically via sibling temp file + rename so crashes cannot corrupt `config.json`.
+    /// Writes config atomically via a unique sibling temp file + rename serialized by a process
+    /// lock so concurrent saves cannot race on the same temp path or corrupt `config.json`.
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let data = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, path)
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        if let Err(e) = fs::write(&tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -374,5 +389,106 @@ mod tests {
             parse_config_path_override([OsStr::new("--config-path=")], Some(OsStr::new(""))),
             None
         );
+    }
+
+    #[test]
+    fn concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption() {
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "aui_cfg_race_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = Arc::new(dir.join("config.json"));
+
+        let mut handles = Vec::new();
+        for tid in 0..20usize {
+            let p = path.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..5usize {
+                    let cfg = SourceConfig {
+                        last_package_name: Some(format!("com.demo.t{tid}.i{iter}")),
+                        auto_refresh: (tid + iter) % 2 == 0,
+                        ..Default::default()
+                    };
+                    cfg.save_to(&p)
+                        .unwrap_or_else(|e| panic!("thread {tid} iter {iter} save_to failed: {e}"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let raw = fs::read_to_string(&*path).unwrap();
+        let parsed: SourceConfig = serde_json::from_str(&raw)
+            .expect("config.json must remain valid JSON after concurrent writes");
+        assert!(parsed.last_package_name.is_some());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8() {
+        let cfg: SourceConfig = serde_json::from_str("{}").unwrap();
+        let def = SourceConfig::default();
+        assert_eq!(cfg.ide_path, def.ide_path);
+        assert!(cfg.package_roots.is_empty());
+        assert!(cfg.recent_roots.is_empty());
+        assert_eq!(cfg.custom_adb_path, None);
+        assert_eq!(cfg.last_device_serial, None);
+        assert_eq!(cfg.last_package_name, None);
+        assert!(cfg.auto_refresh);
+        assert!(cfg.compact_system_tree);
+        assert!(!cfg.hide_invisible_nodes);
+        assert!(!cfg.show_all_bounds);
+        assert!(cfg.use_dp_unit);
+        assert_eq!(cfg.theme_mode, None);
+        assert_eq!(cfg.window_width, None);
+        assert_eq!(cfg.window_height, None);
+        assert!(cfg.adb_favorites.is_empty());
+        assert!(cfg.adb_favorite_cmd_ids.is_empty());
+
+        // ide_display_name
+        assert_eq!(cfg.ide_display_name(), "未选择 IDE");
+        let mut with_ide = cfg;
+        with_ide.ide_path = Some(PathBuf::from("/Applications/Android Studio.app"));
+        assert_eq!(with_ide.ide_display_name(), "Android Studio");
+
+        // push_recent_root deduplicates and caps at 8 entries
+        for i in 0..12 {
+            with_ide.push_recent_root(PathBuf::from(format!("/repo/proj_{i}")));
+        }
+        assert_eq!(with_ide.recent_roots.len(), 8);
+        assert_eq!(with_ide.recent_roots[0], PathBuf::from("/repo/proj_11"));
+        with_ide.push_recent_root(PathBuf::from("/repo/proj_6"));
+        assert_eq!(with_ide.recent_roots.len(), 8);
+        assert_eq!(with_ide.recent_roots[0], PathBuf::from("/repo/proj_6"));
+
+        // load_from missing or corrupted JSON safely falls back to defaults
+        let dir = std::env::temp_dir().join(format!("aui_cfg_corrupt_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("bad.json");
+        fs::write(&bad_path, "{broken json").unwrap();
+        let loaded_bad = SourceConfig::load_from(&bad_path);
+        assert!(
+            loaded_bad.auto_refresh && loaded_bad.compact_system_tree && loaded_bad.use_dp_unit
+        );
+        let loaded_missing = SourceConfig::load_from(&dir.join("missing.json"));
+        assert!(loaded_missing.auto_refresh && loaded_missing.use_dp_unit);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

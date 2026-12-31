@@ -383,7 +383,10 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     .and_then(|s| s.hit_test(dev_x, dev_y))
                 {
                     this.select_node_from_canvas(hit_id, window, cx);
-                    this.status_text = format!("画面拾取 ({dev_x}, {dev_y}) → 节点 #{hit_id}");
+                    this.set_status(
+                        crate::state::StatusLevel::Info,
+                        format!("画面拾取 ({dev_x}, {dev_y}) → 节点 #{hit_id}"),
+                    );
                     cx.notify();
                 }
             }),
@@ -399,6 +402,12 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
         .child(hover_overlay)
         .children(app.canvas_hit_menu.as_ref().and_then(|(mx, my, ids)| {
             let snap = app.snapshot.as_ref()?;
+            let can_hide_views = !snap.read_only_mode
+                && app.session.is_some()
+                && !matches!(
+                    app.connection_mode(),
+                    Some(inspector_adb::ConnectionMode::ReadOnlyFallback { .. })
+                );
             let items: Vec<_> = ids
                 .iter()
                 .take(10)
@@ -408,6 +417,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                     } else {
                         snap.find_node(nid)?
                     };
+                    let can_hide_node =
+                        can_hide_views && n.kind != inspector_protocol::NodeKind::ComposeNode;
                     let label = n
                         .res_id_name
                         .as_deref()
@@ -432,7 +443,7 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                 this.select_node_from_canvas(nid, window, cx);
                             }))
                             .child(div().min_w_0().truncate().child(label))
-                            .child(
+                            .children(can_hide_node.then(|| {
                                 div()
                                     .id(gpui::SharedString::from(format!("hit-stack-hide-{nid}")))
                                     .flex_shrink_0()
@@ -457,8 +468,8 @@ pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoEl
                                             cx,
                                         );
                                     }))
-                                    .child("隐藏"),
-                            ),
+                                    .child("隐藏")
+                            })),
                     )
                 })
                 .collect();
@@ -790,6 +801,10 @@ fn sample_bgra_hex(img: &gpui::RenderImage, norm_x: f32, norm_y: f32) -> Option<
     let dim = img.size(0);
     let w: i32 = dim.width.into();
     let h: i32 = dim.height.into();
+    sample_bgra_pixel(bytes, w, h, norm_x, norm_y)
+}
+
+fn sample_bgra_pixel(bytes: &[u8], w: i32, h: i32, norm_x: f32, norm_y: f32) -> Option<String> {
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -858,4 +873,150 @@ fn compute_spacing_guides(a: Rect, b: Rect, density: f32) -> Vec<RulerGuide> {
         });
     }
     guides
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_rect_to_stage_scales_clamps_and_rejects_offscreen_or_empty() {
+        // Interior rect scaled by 0.25
+        let r = Rect {
+            left: 100,
+            top: 200,
+            right: 500,
+            bottom: 600,
+        };
+        assert_eq!(
+            clip_rect_to_stage(r, 1080.0, 2400.0, 0.25),
+            Some((25.0, 50.0, 100.0, 100.0))
+        );
+
+        // Partially offscreen rect clamped to [0, screen]
+        let partial = Rect {
+            left: -50,
+            top: 2300,
+            right: 200,
+            bottom: 2600,
+        };
+        assert_eq!(
+            clip_rect_to_stage(partial, 1080.0, 2400.0, 0.5),
+            Some((0.0, 1150.0, 100.0, 50.0))
+        );
+
+        // Completely offscreen or zero/negative area -> None
+        assert_eq!(
+            clip_rect_to_stage(
+                Rect {
+                    left: 1200,
+                    top: 0,
+                    right: 1500,
+                    bottom: 100,
+                },
+                1080.0,
+                2400.0,
+                0.5
+            ),
+            None
+        );
+        assert_eq!(
+            clip_rect_to_stage(
+                Rect {
+                    left: 100,
+                    top: 100,
+                    right: 100,
+                    bottom: 200,
+                },
+                1080.0,
+                2400.0,
+                0.5
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_spacing_guides_handles_all_directions_overlap_and_density_fallback() {
+        let a = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        // Horizontally right of a (gap 48px = 16dp @ 3.0)
+        let b_right = Rect {
+            left: 148,
+            top: 20,
+            right: 248,
+            bottom: 80,
+        };
+        let g_r = compute_spacing_guides(a, b_right, 3.0);
+        assert_eq!(g_r.len(), 1);
+        assert_eq!(g_r[0].x1, 100.0);
+        assert_eq!(g_r[0].x2, 148.0);
+        assert_eq!(g_r[0].label, "16dp");
+
+        // Symmetric reversed order (b left of a)
+        let g_l = compute_spacing_guides(b_right, a, 3.0);
+        assert_eq!(g_l.len(), 1);
+        assert_eq!(g_l[0].x1, 100.0);
+        assert_eq!(g_l[0].x2, 148.0);
+        assert_eq!(g_l[0].label, "16dp");
+
+        // Diagonal separation emits BOTH horizontal and vertical guides
+        let b_diag = Rect {
+            left: 130,
+            top: 160,
+            right: 230,
+            bottom: 260,
+        };
+        let g_diag = compute_spacing_guides(a, b_diag, 3.0);
+        assert_eq!(g_diag.len(), 2);
+        assert_eq!(g_diag[0].label, "10dp");
+        assert_eq!(g_diag[1].label, "20dp");
+
+        // Overlapping rects produce 0 guides; non-positive density falls back to 3.0
+        let overlap = Rect {
+            left: 50,
+            top: 50,
+            right: 150,
+            bottom: 150,
+        };
+        assert!(compute_spacing_guides(a, overlap, 3.0).is_empty());
+        assert_eq!(compute_spacing_guides(a, b_right, 0.0)[0].label, "16dp");
+    }
+
+    #[test]
+    fn sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers() {
+        // 2x2 BGRA image: (0,0)=Red #FF0000, (1,0)=Green #00FF00, (0,1)=Blue #0000FF, (1,1)=#123456
+        let buf: Vec<u8> = vec![
+            0x00, 0x00, 0xFF, 0xFF, // (0,0) B=00 G=00 R=FF
+            0x00, 0xFF, 0x00, 0xFF, // (1,0) B=00 G=FF R=00
+            0xFF, 0x00, 0x00, 0xFF, // (0,1) B=FF G=00 R=00
+            0x56, 0x34, 0x12, 0xFF, // (1,1) B=56 G=34 R=12
+        ];
+        assert_eq!(
+            sample_bgra_pixel(&buf, 2, 2, 0.0, 0.0).as_deref(),
+            Some("#FF0000")
+        );
+        assert_eq!(
+            sample_bgra_pixel(&buf, 2, 2, 0.9, 0.1).as_deref(),
+            Some("#00FF00")
+        );
+        assert_eq!(
+            sample_bgra_pixel(&buf, 2, 2, 0.1, 0.9).as_deref(),
+            Some("#0000FF")
+        );
+        assert_eq!(
+            sample_bgra_pixel(&buf, 2, 2, 1.5, 1.5).as_deref(),
+            Some("#123456")
+        );
+        assert_eq!(
+            sample_bgra_pixel(&buf, 2, 2, -0.5, -0.5).as_deref(),
+            Some("#FF0000")
+        );
+        assert_eq!(sample_bgra_pixel(&buf, 0, 2, 0.5, 0.5), None);
+        assert_eq!(sample_bgra_pixel(&buf[..4], 2, 2, 0.9, 0.9), None);
+    }
 }

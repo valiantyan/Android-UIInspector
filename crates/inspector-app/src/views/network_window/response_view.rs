@@ -4,7 +4,7 @@ use super::json_tree::{
     MAX_PLAIN_DISPLAY_LINES, compute_nested_scroll_decision, compute_response_viewport_height,
     format_json_string_display,
 };
-use super::store::CachedResponseBody;
+use super::store::{CachedCurlPreview, CachedResponseBody, CurlPreviewRow};
 use crate::views::theme::GlassPalette;
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
@@ -12,8 +12,17 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
-use inspector_protocol::{CurlDisplayLine, NetworkRecord};
+use inspector_protocol::{CurlDisplayLine, NetworkRecord, format_byte_size};
 use std::sync::Arc;
+
+pub(super) const CURL_ROW_HEIGHT: f32 = 18.0;
+const CURL_SCROLL_MAX_H: f32 = 260.0;
+const CURL_BOX_VPAD: f32 = 12.0;
+
+pub(super) fn compute_curl_viewport_height(total_rows: usize) -> f32 {
+    ((total_rows as f32) * CURL_ROW_HEIGHT + CURL_BOX_VPAD)
+        .clamp(CURL_ROW_HEIGHT + CURL_BOX_VPAD, CURL_SCROLL_MAX_H)
+}
 
 #[cfg(target_os = "macos")]
 pub(super) const MONO_FONT: &str = "Menlo";
@@ -36,26 +45,57 @@ fn handle_nested_scroll_event(
     decision.consume
 }
 
-pub(super) fn render_curl_syntax_block(
+fn render_curl_virtual_row(
+    p: GlassPalette,
+    row: &CurlPreviewRow,
+    highlight_card: bool,
+) -> AnyElement {
+    let indent_px = if row.indent { px(14.0) } else { px(0.0) };
+    let line_bg = if highlight_card && row.is_first_line {
+        p.amber_soft_border
+    } else {
+        gpui::rgba(0x00000000)
+    };
+    div()
+        .h(px(CURL_ROW_HEIGHT))
+        .min_w_full()
+        .rounded(px(4.0))
+        .bg(line_bg)
+        .pl(indent_px)
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .whitespace_nowrap()
+        .children(row.keyword.as_ref().map(|kw| {
+            div()
+                .flex_shrink_0()
+                .text_color(p.purple_text)
+                .child(kw.clone())
+        }))
+        .children((!row.value.is_empty()).then(|| {
+            div()
+                .flex_shrink_0()
+                .text_color(p.green_text)
+                .child(row.value.clone())
+        }))
+        .children(row.trailing_slash.then(|| {
+            div()
+                .flex_shrink_0()
+                .text_color(p.text_secondary)
+                .child("\\")
+        }))
+        .into_any_element()
+}
+
+fn render_curl_compact_lines(
     p: GlassPalette,
     lines: &[CurlDisplayLine],
-    req_id: u64,
     highlight_card: bool,
-) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("net-curl-code-{req_id}")))
-        .role(Role::Region)
-        .accessibility_id(SharedString::from(format!("net-curl-code-{req_id}")))
-        .aria_label("完整 cURL")
-        .flex_shrink_0()
-        .w_full()
-        .min_w_0()
-        .font_family(MONO_FONT)
-        .text_xs()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .children(lines.iter().enumerate().map(|(line_idx, line)| {
+) -> Vec<AnyElement> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(line_idx, line)| {
             let indent_px = if line.indent { px(14.0) } else { px(0.0) };
             let slash = line.trailing_slash;
             let line_bg = if highlight_card && line_idx == 0 {
@@ -121,12 +161,12 @@ pub(super) fn render_curl_syntax_block(
                             .text_color(p.purple_text)
                             .child(line.keyword.clone()),
                     )
-                    .child(
+                    .children((!line.value.is_empty()).then(|| {
                         div()
                             .min_w_0()
                             .text_color(p.green_text)
-                            .child(line.value.clone()),
-                    )
+                            .child(line.value.clone())
+                    }))
                     .children(slash.then(|| {
                         div()
                             .flex_shrink_0()
@@ -135,7 +175,102 @@ pub(super) fn render_curl_syntax_block(
                     }))
                     .into_any_element()
             }
-        }))
+        })
+        .collect()
+}
+
+pub(super) fn render_curl_syntax_block(
+    p: GlassPalette,
+    preview: &CachedCurlPreview,
+    curl_handle: Option<UniformListScrollHandle>,
+    req_id: u64,
+    highlight_card: bool,
+) -> AnyElement {
+    let region_id = SharedString::from(format!("net-curl-code-{req_id}"));
+    match preview {
+        CachedCurlPreview::Compact(lines) => div()
+            .id(region_id.clone())
+            .role(Role::Region)
+            .accessibility_id(region_id)
+            .aria_label("完整 cURL")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .font_family(MONO_FONT)
+            .text_xs()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(render_curl_compact_lines(p, lines, highlight_card))
+            .into_any_element(),
+        CachedCurlPreview::Virtualized {
+            rows,
+            truncated,
+            body_bytes,
+            widest_idx,
+        } => {
+            let total_rows = rows.len() + usize::from(*truncated);
+            let viewport_h = compute_curl_viewport_height(total_rows);
+            let handle = curl_handle.unwrap_or_default();
+            let handle_for_wheel = handle.clone();
+            let rows_for_list = rows.clone();
+            let shown_rows = rows.len();
+            let body_size_str = format_byte_size(*body_bytes as u64);
+
+            div()
+                .id(region_id.clone())
+                .role(Role::Region)
+                .accessibility_id(region_id)
+                .aria_label("完整 cURL（虚拟化预览）")
+                .relative()
+                .flex_shrink_0()
+                .w_full()
+                .h(px(viewport_h))
+                .overflow_hidden()
+                .on_scroll(move |ev, window, cx| {
+                    if handle_nested_scroll_event(&handle_for_wheel, ev, window) {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(
+                    uniform_list(
+                        SharedString::from(format!("net-curl-scroll-{req_id}")),
+                        total_rows,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|idx| {
+                                    if let Some(row) = rows_for_list.get(idx) {
+                                        render_curl_virtual_row(p, row, highlight_card)
+                                    } else {
+                                        div()
+                                            .h(px(CURL_ROW_HEIGHT))
+                                            .min_w_full()
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .text_color(p.amber_text)
+                                            .child(format!(
+                                                "… 请求体过大（{body_size_str}），预览已截断至前 {shown_rows} 行（为保障流畅），点击「复制 cURL」获取完整命令"
+                                            ))
+                                            .into_any_element()
+                                    }
+                                })
+                                .collect()
+                        },
+                    )
+                    .size_full()
+                    .py_1()
+                    .pr_4()
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .with_width_from_item(Some(*widest_idx))
+                    .track_scroll(&handle)
+                    .font_family(MONO_FONT)
+                    .text_xs(),
+                )
+                .scrollbar(&handle, ScrollbarAxis::Both)
+                .into_any_element()
+        }
+    }
 }
 
 fn render_json_tree_row(

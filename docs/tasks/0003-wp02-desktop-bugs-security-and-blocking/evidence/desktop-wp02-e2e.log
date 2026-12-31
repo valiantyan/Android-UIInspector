@@ -1,0 +1,21 @@
+[e2e-project] step=desktop-wp02-e2e mode=desktop ac_ids=AC-02,AC-03,AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/wp02-desktop-fixes.e2e.ts --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-wp02-e2e-9tf34q7b
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c714-4942-7883-a61f-365f3d5c5bd5 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 2.20s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 1.75s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 2.88s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 6.83s
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  21:12:05
+   Duration  6.99s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=3 passed=3 failed=0 flaky=0 skipped=0 interrupted=0

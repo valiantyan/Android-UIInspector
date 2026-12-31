@@ -1,0 +1,55 @@
+[e2e-project] step=probe-emulator-e2e mode=probe ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo run -p inspector-app --example e2e -- --pkg com.google.samples.apps.nowinandroid.demo.debug --reconnect-stress 50
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running `target/debug/examples/e2e --pkg com.google.samples.apps.nowinandroid.demo.debug --reconnect-stress 50`
+=== Android UI Inspector E2E ===
+[1] Device: sdk gphone64 arm64 · emulator-5554 (arm64-v8a · API 37)
+[2] Target: com.google.samples.apps.nowinandroid.demo.debug (PID 25318, user 0)
+[3] JVMTI attach + Pong handshake (v1, hash=31f1020f) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 65.9ms
+[Perf] Direct localabstract reconnect (zero adb forward): 3.8ms
+[4] Skeleton Snapshot OK in 53.1ms: 1 windows, 174 nodes, screen 1280x2856 @3x, shot=123KB
+[4b] Compose nodes: total=161, named=161, with_text=28, with_test_tag=10
+     compose: ComposeRoot id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: NavigationSuiteScaffold id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: SubcomposeLayout id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Column id=None text=None src=None
+     compose: Box id=Some("niaTopAppBar") text=None src=None
+     compose: TopAppBar id=None text=None src=None
+     compose: Box id=None text=None src=None
+     compose: Button id=None text=None src=None
+     compose: Image id=None text=Some("Search") src=None
+     compose: Box id=None text=None src=None
+     compose: Text id=None text=Some("Now in Android") src=None
+     compose: Box id=None text=None src=None
+     compose: Row id=None text=None src=None
+     compose: Button id=None text=None src=None
+     compose: Image id=None text=Some("Settings") src=None
+     compose: Box id=None text=None src=None
+     compose: AnimatedContent id=None text=None src=None
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 1.4ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=4.9ms, p95=5.4ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=13.3ms, p95=39.4ms
+[5] Hit-test verified at (640, 1428)
+[6] Read-only guard verified
+[6b] Network RPC OK in 14.4ms: capturing=true, buffered_records=1, with_text_body=1
+     sample [POST 200 3356ms, resp=233B]: curl --request POST 'https://firebaselogging-pa.googleapis.com/v1/firelog/legacy/batchlog' \
+  --hea
+[7] Live mutation + single-node reset verified
+[7b] Native ResetProperty single-property restore verified
+[Perf] WindowCollector fastPath=12/13 (92%), verifyMismatches=0
+[8b] AuiAgentNet logcat tag visibility verified
+[Stress] 50x reconnects: fd 200 -> 200 (delta=+0), pss 169308KB -> 169156KB (delta=-152KB)
+=== E2E PASSED (target PID 25318 alive) ===
+
+[e2e-project] exit_code=0

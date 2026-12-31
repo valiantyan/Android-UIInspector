@@ -4,8 +4,8 @@ use crate::discovery::{DeviceInfo, ProcessInfo};
 use crate::fallback::capture_fallback_snapshot;
 use inspector_protocol::{
     AgentMessage, AgentRequest, FRAME_JSON, FRAME_JSON_ZLIB, FRAME_PNG, NetworkRecord,
-    PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload, read_frame,
-    read_json_frame, write_json_frame,
+    PROTOCOL_VERSION, PropertyItem, PropertyValue, Snapshot, UiNode, decode_json_payload,
+    read_frame, read_json_frame, write_json_frame,
 };
 use std::io::{self, BufReader, BufWriter};
 use std::net::{Shutdown, TcpStream};
@@ -26,6 +26,32 @@ pub enum ConnectionMode {
     ReadOnlyFallback { reason: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeHandshake {
+    pub protocol_version: u32,
+    pub probe_hash: Option<String>,
+}
+
+pub fn check_probe_mismatch(
+    handshake: &ProbeHandshake,
+    expected_proto: u32,
+    expected_dex_hash: &str,
+) -> Option<String> {
+    if handshake.protocol_version != expected_proto {
+        return Some(format!(
+            "探针协议版本不一致 (端侧 v{}, 桌面 v{expected_proto})，建议重启目标 App 以加载最新探针",
+            handshake.protocol_version
+        ));
+    }
+    if handshake.probe_hash.as_deref() != Some(expected_dex_hash) {
+        let remote = handshake.probe_hash.as_deref().unwrap_or("legacy");
+        return Some(format!(
+            "探针构建版本不一致 (端侧 {remote}, 桌面 {expected_dex_hash})，建议重启目标 App 以更新探针"
+        ));
+    }
+    None
+}
+
 enum ResponseItem {
     Message {
         msg: Box<AgentMessage>,
@@ -34,8 +60,14 @@ enum ResponseItem {
     Error(String),
 }
 
+const MAX_PACKAGE_NAME_LEN: usize = 255;
+
 fn validate_package_name(pkg: &str) -> io::Result<()> {
     if pkg.is_empty()
+        || pkg.len() > MAX_PACKAGE_NAME_LEN
+        || pkg.starts_with('.')
+        || pkg.ends_with('.')
+        || pkg.contains("..")
         || !pkg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -46,6 +78,107 @@ fn validate_package_name(pkg: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validates full Android process name (package plus optional `:suffix` segments) against shell injection.
+fn validate_process_name(proc_name: &str) -> io::Result<()> {
+    if proc_name.len() > MAX_PACKAGE_NAME_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Android process name exceeds {MAX_PACKAGE_NAME_LEN} bytes"),
+        ));
+    }
+    let mut parts = proc_name.split(':');
+    let Some(base) = parts.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Empty Android process name",
+        ));
+    };
+    validate_package_name(base)?;
+    for suffix in parts {
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid Android process name: '{proc_name}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn build_run_as_prefix(base_pkg: &str, user_id: u32) -> io::Result<String> {
+    validate_package_name(base_pkg)?;
+    let quoted_base_pkg = shell_single_quote(base_pkg);
+    if user_id > 0 {
+        Ok(format!("run-as --user {user_id} {quoted_base_pkg}"))
+    } else {
+        Ok(format!("run-as {quoted_base_pkg}"))
+    }
+}
+
+fn build_fast_attach_cmd(
+    run_as_prefix: &str,
+    so_name: &str,
+    dex_name: &str,
+    socket_name: &str,
+    attach_invocation: &str,
+) -> String {
+    format!(
+        "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
+         if [ -n \"$APP_DIR\" ]; then \
+           ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+           {attach_invocation} && echo __AUI_ATTACHED__; \
+         else \
+           echo __AUI_NEED_PUSH__; \
+         fi"
+    )
+}
+
+fn build_atomic_deploy_and_attach_cmd(
+    run_as_prefix: &str,
+    so_name: &str,
+    dex_name: &str,
+    tmp_so: &str,
+    tmp_dex: &str,
+    socket_name: &str,
+    attach_invocation: &str,
+) -> String {
+    format!(
+        "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
+         ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
+         ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
+         rm -f {tmp_so} {tmp_dex}; \
+         if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
+         ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
+         {attach_invocation} && echo __AUI_ATTACHED__"
+    )
+}
+
+fn format_attach_agent_invocation(pid: u32, proc_name: &str) -> io::Result<String> {
+    validate_process_name(proc_name)?;
+    let quoted_proc = shell_single_quote(proc_name);
+    Ok(format!(
+        "(cmd activity attach-agent {pid} \"$ARG\" || am attach-agent {quoted_proc} \"$ARG\")"
+    ))
 }
 
 struct RpcChannel {
@@ -63,7 +196,8 @@ impl AgentClient {
     fn attach(
         device: &DeviceInfo,
         proc: &ProcessInfo,
-    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>)> {
+    ) -> io::Result<(Self, mpsc::Receiver<SessionEvent>, ProbeHandshake)> {
+        validate_process_name(&proc.package_name)?;
         let base_pkg = proc
             .package_name
             .split(':')
@@ -73,8 +207,9 @@ impl AgentClient {
         let socket_name = format!("aui_{}", proc.pid);
 
         // Fast direct reuse over ADB smart-socket (`localabstract:`): zero `adb forward`, ~4ms
-        if let Ok(stream) = connect_and_ping_direct(&device.serial, &socket_name) {
-            return Self::from_connected_stream(stream);
+        if let Ok((stream, handshake)) = connect_and_ping_direct(&device.serial, &socket_name) {
+            let (client, rx) = Self::from_connected_stream(stream)?;
+            return Ok((client, rx, handshake));
         }
 
         // Probe target process bitness on 64-bit devices to pick the exact ABI first
@@ -116,7 +251,10 @@ impl AgentClient {
                         &socket_name,
                         Duration::from_millis(2400),
                     ) {
-                        Ok(stream) => return Self::from_connected_stream(stream),
+                        Ok((stream, handshake)) => {
+                            let (client, rx) = Self::from_connected_stream(stream)?;
+                            return Ok((client, rx, handshake));
+                        }
                         Err(e) => {
                             first_err.get_or_insert(e);
                         }
@@ -144,24 +282,17 @@ impl AgentClient {
         let so_name = format!("libaui_loader_{abi_name}_{so_hash}.so");
         let dex_name = format!("aui_agent_{dex_hash}.dex");
 
-        let run_as_prefix = if proc.user_id > 0 {
-            format!("run-as --user {} {base_pkg}", proc.user_id)
-        } else {
-            format!("run-as {base_pkg}")
-        };
-        let pid_str = proc.pid.to_string();
-        let proc_name = &proc.package_name;
+        let run_as_prefix = build_run_as_prefix(base_pkg, proc.user_id)?;
+        let attach_invocation = format_attach_agent_invocation(proc.pid, &proc.package_name)?;
 
         // Combined single-shell fast path: if matching-hash .so and .dex are already in code_cache,
         // attach immediately in the same shell roundtrip (no extra push or attach subprocess).
-        let fast_cmd = format!(
-            "APP_DIR=$({run_as_prefix} sh -c 'if [ -f code_cache/{so_name} ] && [ -f code_cache/{dex_name} ]; then pwd; fi'); \
-             if [ -n \"$APP_DIR\" ]; then \
-               ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-               (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__; \
-             else \
-               echo __AUI_NEED_PUSH__; \
-             fi"
+        let fast_cmd = build_fast_attach_cmd(
+            &run_as_prefix,
+            &so_name,
+            &dex_name,
+            socket_name,
+            &attach_invocation,
         );
         let fast_out =
             adb_client::device_shell_text(&device.serial, &fast_cmd, Duration::from_secs(10))
@@ -183,14 +314,14 @@ impl AgentClient {
 
         // Single combined shell: atomic copy-if-missing (`chmod 555` .so, `chmod 444` .dex for
         // Android 14+ Safer DCL), cleanup `/data/local/tmp`, and attach agent.
-        let deploy_and_attach_cmd = format!(
-            "APP_DIR=$({run_as_prefix} sh -c 'mkdir -p code_cache && \
-             ([ -f code_cache/{so_name} ] || (cp {tmp_so} code_cache/{so_name}.$$ && chmod 555 code_cache/{so_name}.$$ && mv code_cache/{so_name}.$$ code_cache/{so_name})) && \
-             ([ -f code_cache/{dex_name} ] || (cp {tmp_dex} code_cache/{dex_name}.$$ && chmod 444 code_cache/{dex_name}.$$ && mv code_cache/{dex_name}.$$ code_cache/{dex_name})) && pwd'); \
-             rm -f {tmp_so} {tmp_dex}; \
-             if [ -z \"$APP_DIR\" ]; then echo __AUI_DEPLOY_ERR__; exit 1; fi; \
-             ARG=\"$APP_DIR/code_cache/{so_name}=$APP_DIR/code_cache/{dex_name}:{socket_name}\"; \
-             (cmd activity attach-agent {pid_str} \"$ARG\" || am attach-agent {proc_name} \"$ARG\") && echo __AUI_ATTACHED__"
+        let deploy_and_attach_cmd = build_atomic_deploy_and_attach_cmd(
+            &run_as_prefix,
+            &so_name,
+            &dex_name,
+            &tmp_so,
+            &tmp_dex,
+            socket_name,
+            &attach_invocation,
         );
         let out = adb_client::device_shell_text(
             &device.serial,
@@ -205,13 +336,17 @@ impl AgentClient {
         }
     }
 
-    fn wait_for_agent(serial: &str, socket_name: &str, timeout: Duration) -> io::Result<TcpStream> {
+    fn wait_for_agent(
+        serial: &str,
+        socket_name: &str,
+        timeout: Duration,
+    ) -> io::Result<(TcpStream, ProbeHandshake)> {
         let deadline = Instant::now() + timeout;
         let backoffs = [10u64, 15, 25, 40, 60, 80, 100];
         let mut attempt = 0usize;
         loop {
             match connect_and_ping_direct(serial, socket_name) {
-                Ok(s) => return Ok(s),
+                Ok(res) => return Ok(res),
                 Err(e) => {
                     if Instant::now() >= deadline {
                         return Err(e);
@@ -320,6 +455,14 @@ impl AgentClient {
 
     /// Serializes write + response wait under a single mutex so concurrent calls cannot scramble frames.
     fn request(&self, req: &AgentRequest) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
+        self.request_with_timeout(req, Duration::from_secs(8))
+    }
+
+    fn request_with_timeout(
+        &self,
+        req: &AgentRequest,
+        timeout: Duration,
+    ) -> io::Result<(AgentMessage, Option<Vec<u8>>)> {
         let mut ch = self
             .rpc
             .lock()
@@ -328,15 +471,22 @@ impl AgentClient {
             let _ = self.shutdown_handle.shutdown(Shutdown::Both);
             return Err(e);
         }
-        match ch.resp_rx.recv_timeout(Duration::from_secs(8)) {
+        match ch.resp_rx.recv_timeout(timeout) {
             Ok(ResponseItem::Message { msg, png }) => Ok((*msg, png)),
             Ok(ResponseItem::Error(err)) => Err(io::Error::other(err)),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Tear down the stream so a late response can never desync subsequent requests
                 let _ = self.shutdown_handle.shutdown(Shutdown::Both);
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Agent response timed out",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.shutdown_handle.shutdown(Shutdown::Both);
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "Agent connection closed",
                 ))
             }
         }
@@ -375,7 +525,7 @@ fn extract_abs_dir(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
+fn ping_stream(mut stream: TcpStream) -> io::Result<(TcpStream, ProbeHandshake)> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
@@ -383,10 +533,19 @@ fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
     // Skip any interleaved PageChanged / NetworkEvent notifications before Pong arrives
     for _ in 0..8 {
         match read_json_frame::<_, AgentMessage>(&mut stream)? {
-            AgentMessage::Pong => {
+            AgentMessage::Pong {
+                protocol_version,
+                probe_hash,
+            } => {
                 let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                return Ok(stream);
+                return Ok((
+                    stream,
+                    ProbeHandshake {
+                        protocol_version,
+                        probe_hash,
+                    },
+                ));
             }
             AgentMessage::PageChanged { .. } | AgentMessage::NetworkEvent { .. } => continue,
             other => {
@@ -401,7 +560,10 @@ fn ping_stream(mut stream: TcpStream) -> io::Result<TcpStream> {
     ))
 }
 
-fn connect_and_ping_direct(serial: &str, socket_name: &str) -> io::Result<TcpStream> {
+fn connect_and_ping_direct(
+    serial: &str,
+    socket_name: &str,
+) -> io::Result<(TcpStream, ProbeHandshake)> {
     let stream = adb_client::device_stream(
         serial,
         &format!("localabstract:{socket_name}"),
@@ -421,6 +583,8 @@ enum SessionInner {
 
 pub struct InspectorSession {
     mode: ConnectionMode,
+    probe_handshake: Option<ProbeHandshake>,
+    probe_mismatch: Option<String>,
     inner: SessionInner,
 }
 
@@ -434,6 +598,8 @@ impl InspectorSession {
         (
             Self {
                 mode: ConnectionMode::ReadOnlyFallback { reason },
+                probe_handshake: None,
+                probe_mismatch: None,
                 inner: SessionInner::Fallback {
                     serial: device.serial.clone(),
                     package_name: proc.package_name.clone(),
@@ -462,10 +628,15 @@ impl InspectorSession {
         }
         if proc.debuggable {
             match AgentClient::attach(device, proc) {
-                Ok((client, rx)) => {
+                Ok((client, rx, handshake)) => {
+                    let expected_hash = short_hash(AGENT_DEX);
+                    let probe_mismatch =
+                        check_probe_mismatch(&handshake, PROTOCOL_VERSION, &expected_hash);
                     return Ok((
                         Self {
                             mode: ConnectionMode::AgentAttached,
+                            probe_handshake: Some(handshake),
+                            probe_mismatch,
                             inner: SessionInner::Agent(client),
                         },
                         rx,
@@ -490,6 +661,18 @@ impl InspectorSession {
 
     pub fn mode(&self) -> &ConnectionMode {
         &self.mode
+    }
+
+    pub fn probe_handshake(&self) -> Option<&ProbeHandshake> {
+        self.probe_handshake.as_ref()
+    }
+
+    pub fn probe_mismatch(&self) -> Option<&str> {
+        self.probe_mismatch.as_deref()
+    }
+
+    pub fn expected_probe_hash() -> String {
+        short_hash(AGENT_DEX)
     }
 
     pub fn fetch_snapshot(&self) -> io::Result<(Snapshot, Vec<u8>)> {
@@ -578,6 +761,23 @@ impl InspectorSession {
         }
     }
 
+    pub fn reset_property(&self, node_id: u64, key: &str) -> io::Result<usize> {
+        match &self.inner {
+            SessionInner::Agent(client) => {
+                let (msg, _) = client.request(&AgentRequest::ResetProperty {
+                    node_id,
+                    key: key.to_string(),
+                })?;
+                match msg {
+                    AgentMessage::ResetDone { restored_count, .. } => Ok(restored_count),
+                    AgentMessage::Error { message } => Err(io::Error::other(message)),
+                    other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+                }
+            }
+            SessionInner::Fallback { .. } => Ok(0),
+        }
+    }
+
     pub fn reset_node(&self, node_id: u64) -> io::Result<usize> {
         match &self.inner {
             SessionInner::Agent(client) => {
@@ -606,11 +806,22 @@ impl InspectorSession {
         }
     }
 
+    fn expect_control_ok(msg: AgentMessage) -> io::Result<()> {
+        match msg {
+            AgentMessage::ResetDone { ok: true, .. } => Ok(()),
+            AgentMessage::ResetDone { ok: false, .. } => {
+                Err(io::Error::other("Agent control command rejected"))
+            }
+            AgentMessage::Error { message } => Err(io::Error::other(message)),
+            other => Err(io::Error::other(format!("Unexpected response: {other:?}"))),
+        }
+    }
+
     pub fn set_auto_sync(&self, enabled: bool) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::SetAutoSync { enabled })?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::SetAutoSync { enabled })?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -619,8 +830,8 @@ impl InspectorSession {
     pub fn set_network_capture(&self, enabled: bool) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::SetNetworkCapture { enabled })?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -643,8 +854,8 @@ impl InspectorSession {
     pub fn clear_network_history(&self) -> io::Result<()> {
         match &self.inner {
             SessionInner::Agent(client) => {
-                let _ = client.request(&AgentRequest::ClearNetworkHistory)?;
-                Ok(())
+                let (msg, _) = client.request(&AgentRequest::ClearNetworkHistory)?;
+                Self::expect_control_ok(msg)
             }
             SessionInner::Fallback { .. } => Ok(()),
         }
@@ -670,10 +881,68 @@ mod tests {
         assert!(validate_package_name("com.foo; rm -rf /").is_err());
         assert!(validate_package_name("").is_err());
 
+        assert!(validate_process_name("com.example.app").is_ok());
+        assert!(validate_process_name("com.example.app:remote").is_ok());
+        assert!(validate_process_name("com.example.app:sandboxed_process0:0").is_ok());
+        assert!(validate_process_name("com.example.app:remote; id").is_err());
+        assert!(validate_process_name("com.example.app:$(whoami)").is_err());
+        assert!(validate_process_name("com.example.app:").is_err());
+        assert!(validate_process_name(":remote").is_err());
+
+        let cmd = format_attach_agent_invocation(42, "com.example.app:push").unwrap();
+        assert!(cmd.contains("am attach-agent 'com.example.app:push' \"$ARG\""));
+        assert!(format_attach_agent_invocation(42, "com.example.app:push; id").is_err());
+
         assert_eq!(
             extract_abs_dir("WARNING: linker noise\n/data/user/0/com.demo.app\n"),
             Some("/data/user/0/com.demo.app".to_string())
         );
+    }
+
+    #[test]
+    fn rpc_distinguishes_disconnected_from_timed_out() {
+        // 1. Silent peer triggers TimedOut
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let err = client
+            .request_with_timeout(&AgentRequest::ResetAll, Duration::from_millis(50))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(client);
+        server.join().unwrap();
+
+        // 2. Disconnected response channel returns ConnectionReset (NOT TimedOut)
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = thread::spawn(move || {
+            let (_sock, _) = listener2.accept().unwrap();
+            // Keep socket open briefly while test constructs client with closed resp_rx
+            thread::sleep(Duration::from_millis(100));
+        });
+        let stream2 = TcpStream::connect(addr2).unwrap();
+        let shutdown_handle = stream2.try_clone().unwrap();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        drop(resp_tx); // immediately disconnected
+        let client2 = AgentClient {
+            rpc: Mutex::new(RpcChannel {
+                writer: BufWriter::new(stream2),
+                resp_rx,
+            }),
+            shutdown_handle,
+        };
+        let disc_err = client2
+            .request_with_timeout(&AgentRequest::ResetAll, Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(disc_err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(disc_err.to_string().contains("closed"));
+        drop(client2);
+        server2.join().unwrap();
     }
 
     #[test]
@@ -687,7 +956,14 @@ mod tests {
             assert_eq!(kind, FRAME_JSON);
             let req: AgentRequest = serde_json::from_slice(&payload).unwrap();
             assert!(matches!(req, AgentRequest::Ping));
-            write_json_frame(&mut sock, &AgentMessage::Pong).unwrap();
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("deadbeef".into()),
+                },
+            )
+            .unwrap();
 
             let (kind2, payload2) = read_frame(&mut sock).unwrap();
             assert_eq!(kind2, FRAME_JSON);
@@ -744,7 +1020,9 @@ mod tests {
         });
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let stream = ping_stream(stream).unwrap();
+        let (stream, handshake) = ping_stream(stream).unwrap();
+        assert_eq!(handshake.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(handshake.probe_hash.as_deref(), Some("deadbeef"));
         let (client, event_rx) = AgentClient::from_connected_stream(stream).unwrap();
         let (msg, _) = client.request(&AgentRequest::ResetAll).unwrap();
         assert!(matches!(
@@ -766,5 +1044,271 @@ mod tests {
         ));
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn check_probe_mismatch_detects_version_and_hash_drift() {
+        let ok = ProbeHandshake {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("1234abcd".into()),
+        };
+        assert_eq!(
+            check_probe_mismatch(&ok, PROTOCOL_VERSION, "1234abcd"),
+            None
+        );
+
+        let legacy = ProbeHandshake {
+            protocol_version: 0,
+            probe_hash: None,
+        };
+        assert!(
+            check_probe_mismatch(&legacy, PROTOCOL_VERSION, "1234abcd")
+                .is_some_and(|m| m.contains("协议版本不一致"))
+        );
+
+        let stale_hash = ProbeHandshake {
+            protocol_version: PROTOCOL_VERSION,
+            probe_hash: Some("00001111".into()),
+        };
+        assert!(
+            check_probe_mismatch(&stale_hash, PROTOCOL_VERSION, "1234abcd")
+                .is_some_and(|m| m.contains("00001111") && m.contains("1234abcd"))
+        );
+    }
+
+    #[test]
+    fn control_commands_surface_agent_error_and_reset_property_roundtrips() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let (_, p0) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p0).unwrap(),
+                AgentRequest::Ping
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Pong {
+                    protocol_version: PROTOCOL_VERSION,
+                    probe_hash: Some("cafebabe".into()),
+                },
+            )
+            .unwrap();
+
+            // 1. ResetProperty -> ResetDone(1)
+            let (_, p1) = read_frame(&mut sock).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<AgentRequest>(&p1).unwrap(),
+                AgentRequest::ResetProperty {
+                    node_id: 77,
+                    key: "bg_color".into(),
+                }
+            );
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::ResetDone {
+                    ok: true,
+                    restored_count: 1,
+                },
+            )
+            .unwrap();
+
+            // 2. SetAutoSync -> Error
+            let (_, p2) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p2).unwrap(),
+                AgentRequest::SetAutoSync { enabled: false }
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "auto-sync denied".into(),
+                },
+            )
+            .unwrap();
+
+            // 3. SetNetworkCapture -> Error
+            let (_, p3) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p3).unwrap(),
+                AgentRequest::SetNetworkCapture { enabled: true }
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "capture failed".into(),
+                },
+            )
+            .unwrap();
+
+            // 4. ClearNetworkHistory -> Error
+            let (_, p4) = read_frame(&mut sock).unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<AgentRequest>(&p4).unwrap(),
+                AgentRequest::ClearNetworkHistory
+            ));
+            write_json_frame(
+                &mut sock,
+                &AgentMessage::Error {
+                    message: "clear failed".into(),
+                },
+            )
+            .unwrap();
+        });
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (stream, handshake) = ping_stream(stream).unwrap();
+        let (client, _rx) = AgentClient::from_connected_stream(stream).unwrap();
+        let session = InspectorSession {
+            mode: ConnectionMode::AgentAttached,
+            probe_handshake: Some(handshake),
+            probe_mismatch: None,
+            inner: SessionInner::Agent(client),
+        };
+        assert_eq!(session.reset_property(77, "bg_color").unwrap(), 1);
+        assert!(
+            session
+                .set_auto_sync(false)
+                .unwrap_err()
+                .to_string()
+                .contains("auto-sync denied")
+        );
+        assert!(
+            session
+                .set_network_capture(true)
+                .unwrap_err()
+                .to_string()
+                .contains("capture failed")
+        );
+        assert!(
+            session
+                .clear_network_history()
+                .unwrap_err()
+                .to_string()
+                .contains("clear failed")
+        );
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_overlong_and_traversal_package_and_process_names() {
+        let max_valid = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 4));
+        assert_eq!(max_valid.len(), MAX_PACKAGE_NAME_LEN);
+        assert!(validate_package_name(&max_valid).is_ok());
+
+        let too_long = format!("com.{}", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
+        assert_eq!(too_long.len(), MAX_PACKAGE_NAME_LEN + 1);
+        assert!(validate_package_name(&too_long).is_err());
+
+        let too_long_proc = format!("{}:remote", "a".repeat(MAX_PACKAGE_NAME_LEN - 3));
+        assert!(validate_process_name(&too_long_proc).is_err());
+
+        for bad in [
+            "..",
+            ".leading",
+            "trailing.",
+            "com..double",
+            "com/slash",
+            "com.app name",
+            "com.app\nrm",
+        ] {
+            assert!(
+                validate_package_name(bad).is_err(),
+                "expected invalid package name: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generates_atomic_deploy_and_fast_attach_scripts_with_safer_dcl_and_multiuser() {
+        let run_as_primary = build_run_as_prefix("com.demo.app", 0).unwrap();
+        assert_eq!(run_as_primary, "run-as 'com.demo.app'");
+        let run_as_work = build_run_as_prefix("com.demo.app", 10).unwrap();
+        assert_eq!(run_as_work, "run-as --user 10 'com.demo.app'");
+        assert!(build_run_as_prefix("com.demo;id", 0).is_err());
+
+        let attach = format_attach_agent_invocation(4321, "com.demo.app:push").unwrap();
+        let fast = build_fast_attach_cmd(
+            &run_as_primary,
+            "libaui_loader_arm64-v8a_deadbeef.so",
+            "aui_agent_cafebabe.dex",
+            "aui_4321",
+            &attach,
+        );
+        assert!(fast.contains("if [ -f code_cache/libaui_loader_arm64-v8a_deadbeef.so ] && [ -f code_cache/aui_agent_cafebabe.dex ]"));
+        assert!(fast.contains("__AUI_ATTACHED__"));
+        assert!(fast.contains("__AUI_NEED_PUSH__"));
+
+        let deploy = build_atomic_deploy_and_attach_cmd(
+            &run_as_work,
+            "libaui_loader_arm64-v8a_deadbeef.so",
+            "aui_agent_cafebabe.dex",
+            "/data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so",
+            "/data/local/tmp/aui_agent_cafebabe.dex",
+            "aui_4321",
+            &attach,
+        );
+        // Atomic copy-chmod-mv for both .so (555) and .dex (444 for Android 14+ Safer DCL) + tmp cleanup
+        assert!(deploy.contains("run-as --user 10 'com.demo.app' sh -c 'mkdir -p code_cache"));
+        assert!(deploy.contains(
+            "cp /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && chmod 555 code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ && mv code_cache/libaui_loader_arm64-v8a_deadbeef.so.$$ code_cache/libaui_loader_arm64-v8a_deadbeef.so"
+        ));
+        assert!(deploy.contains(
+            "cp /data/local/tmp/aui_agent_cafebabe.dex code_cache/aui_agent_cafebabe.dex.$$ && chmod 444 code_cache/aui_agent_cafebabe.dex.$$ && mv code_cache/aui_agent_cafebabe.dex.$$ code_cache/aui_agent_cafebabe.dex"
+        ));
+        assert!(deploy.contains("rm -f /data/local/tmp/libaui_loader_arm64-v8a_deadbeef.so /data/local/tmp/aui_agent_cafebabe.dex"));
+        assert!(deploy.contains("__AUI_DEPLOY_ERR__"));
+        assert!(deploy.contains("cmd activity attach-agent 4321 \"$ARG\" || am attach-agent 'com.demo.app:push' \"$ARG\""));
+    }
+
+    #[test]
+    fn connect_auto_degrades_offline_for_api_below_26_and_release_apps() {
+        let old_device = DeviceInfo {
+            serial: "offline-api25".into(),
+            state: "device".into(),
+            model: "Pixel".into(),
+            abi: "arm64-v8a".into(),
+            sdk_int: 25,
+        };
+        let debug_proc = ProcessInfo {
+            pid: 1234,
+            package_name: "com.demo.debug".into(),
+            debuggable: true,
+            user_id: 0,
+        };
+        let (sess_old, _rx1) = InspectorSession::connect_auto(&old_device, &debug_proc).unwrap();
+        assert!(matches!(
+            sess_old.mode(),
+            ConnectionMode::ReadOnlyFallback { reason } if reason.contains("API 25") && reason.contains("26")
+        ));
+        assert_eq!(
+            sess_old
+                .set_property(1, "alpha", PropertyValue::Float(0.5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(sess_old.fetch_node_properties(1).unwrap().is_empty());
+
+        let modern_device = DeviceInfo {
+            sdk_int: 34,
+            ..old_device
+        };
+        let release_proc = ProcessInfo {
+            debuggable: false,
+            package_name: "com.demo.release".into(),
+            ..debug_proc
+        };
+        let (sess_rel, _rx2) =
+            InspectorSession::connect_auto(&modern_device, &release_proc).unwrap();
+        assert!(matches!(
+            sess_rel.mode(),
+            ConnectionMode::ReadOnlyFallback { reason } if reason.contains("非 Debug 包")
+        ));
+        assert!(sess_rel.probe_handshake().is_none());
+        assert!(sess_rel.probe_mismatch().is_none());
     }
 }

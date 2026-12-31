@@ -20,11 +20,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -f "assets/agent/aui_agent.dex" || ! -f "assets/agent/libaui_loader_arm64-v8a.so" ]]; then
-  ./scripts/build-agent.sh
+./scripts/build-agent.sh --if-needed
+
+if [[ "$PROFILE" == "release" && "$(uname -s)" == "Darwin" ]]; then
+  if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+    CARGO_FLAGS+=(--no-default-features)
+    echo "==> Metal compiler found; building release with precompiled shaders.metallib"
+  else
+    echo "warn: xcrun -sdk macosx metal not found (CommandLineTools only); falling back to runtime-shaders" >&2
+  fi
 fi
 
-cargo build -p inspector-app "${CARGO_FLAGS[@]}"
+cargo build -p inspector-app ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 
 APP_DIR="$ROOT_DIR/target/e2e/AndroidUIInspector.app"
 rm -rf "$APP_DIR"

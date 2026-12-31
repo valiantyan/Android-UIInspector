@@ -50,7 +50,7 @@ public final class FrameIo {
     }
 
     /** Caller must hold writeLock. Writes 5-byte header + payload slice without copying. */
-    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload, int len) throws IOException {
+    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload, int off, int len) throws IOException {
         byte[] header = new byte[]{
                 kind,
                 (byte) ((len >>> 24) & 0xFF),
@@ -60,37 +60,61 @@ public final class FrameIo {
         };
         out.write(header);
         if (len > 0) {
-            out.write(payload, 0, len);
+            out.write(payload, off, len);
         }
         out.flush();
     }
 
+    /** Caller must hold writeLock. Writes 5-byte header + payload prefix without copying. */
+    public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload, int len) throws IOException {
+        writeFrameLocked(out, kind, payload, 0, len);
+    }
+
     public static void writeFrameLocked(OutputStream out, byte kind, byte[] payload) throws IOException {
-        writeFrameLocked(out, kind, payload, payload.length);
+        writeFrameLocked(out, kind, payload, 0, payload.length);
     }
 
     public static void writeFrame(OutputStream out, Object writeLock, byte kind, byte[] payload) throws IOException {
         synchronized (writeLock) {
-            writeFrameLocked(out, kind, payload, payload.length);
+            writeFrameLocked(out, kind, payload, 0, payload.length);
         }
     }
 
     /** Caller must hold writeLock. Compresses JSON payloads >= 1KB using fast zlib when smaller. */
     public static void writeJsonBytesLocked(OutputStream out, byte[] utf8, int len) throws IOException {
+        writeJsonBytesLocked(out, utf8, 0, len);
+    }
+
+    /** Caller must hold writeLock. Compresses JSON payload slice >= 1KB using fast zlib when smaller. */
+    public static void writeJsonBytesLocked(OutputStream out, byte[] utf8, int off, int len) throws IOException {
         if (len >= COMPRESS_THRESHOLD) {
-            byte[] comp = tryCompressFast(utf8, len);
+            byte[] comp = tryCompressFast(utf8, off, len);
             if (comp != null) {
-                int compLen = lastCompressedLen.get();
+                Integer boxedLen = lastCompressedLen.get();
+                int compLen = boxedLen != null ? boxedLen : 0;
                 if (compLen > 0 && compLen < len) {
-                    writeFrameLocked(out, FRAME_JSON_ZLIB, comp, compLen);
+                    writeFrameLocked(out, FRAME_JSON_ZLIB, comp, 0, compLen);
                     return;
                 }
             }
         }
-        writeFrameLocked(out, FRAME_JSON, utf8, len);
+        writeFrameLocked(out, FRAME_JSON, utf8, off, len);
     }
 
-    private static byte[] tryCompressFast(byte[] input, int inputLen) {
+    /** Releases native Deflater z_stream and scratch buffers bound to the current thread. */
+    public static void releaseThreadLocals() {
+        Deflater deflater = DEFLATER.get();
+        if (deflater != null) {
+            DEFLATER.remove();
+            try {
+                deflater.end();
+            } catch (Throwable ignored) {}
+        }
+        COMPRESS_BUF.remove();
+        lastCompressedLen.remove();
+    }
+
+    private static byte[] tryCompressFast(byte[] input, int off, int inputLen) {
         try {
             byte[] buf = COMPRESS_BUF.get();
             if (buf == null || buf.length < inputLen) {
@@ -108,7 +132,7 @@ public final class FrameIo {
             } else {
                 deflater.reset();
             }
-            deflater.setInput(input, 0, inputLen);
+            deflater.setInput(input, off, inputLen);
             deflater.finish();
             int total = 0;
             while (!deflater.finished()) {
@@ -121,6 +145,9 @@ public final class FrameIo {
                     break;
                 }
                 total += n;
+            }
+            if (!deflater.finished()) {
+                return null;
             }
             lastCompressedLen.set(total);
             return buf;

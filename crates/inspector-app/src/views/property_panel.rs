@@ -453,6 +453,9 @@ pub fn render(
                         .children((diff_count > 0).then(|| {
                             div()
                                 .id("btn-toggle-diff")
+                                .role(Role::Button)
+                                .accessibility_id("btn-toggle-diff")
+                                .aria_label(format!("Diff ({diff_count})"))
                                 .px_2p5()
                                 .py_0p5()
                                 .rounded_full()
@@ -1003,15 +1006,27 @@ fn render_property_row(
 
 fn parse_rgba_u32(hex: &str) -> Option<u32> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() == 8 {
-        // Android #AARRGGBB -> GPUI 0xRRGGBBAA
-        let a = u32::from_str_radix(&s[0..2], 16).ok()?;
-        let rgb = u32::from_str_radix(&s[2..8], 16).ok()?;
-        Some((rgb << 8) | a)
-    } else if s.len() == 6 {
-        let rgb = u32::from_str_radix(s, 16).ok()?;
-        Some((rgb << 8) | 0xFF)
-    } else {
-        None
+    let ok = s.is_ascii() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    match (ok, s.len()) {
+        (true, 8) => Some(u32::from_str_radix(s, 16).ok()?.rotate_left(8)),
+        (true, 6) => Some((u32::from_str_radix(s, 16).ok()? << 8) | 0xFF),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rgba_u32_handles_valid_hex_and_rejects_non_ascii_without_panic() {
+        assert_eq!(parse_rgba_u32("#80112233"), Some(0x11223380));
+        assert_eq!(parse_rgba_u32("112233"), Some(0x112233FF));
+        // 8-byte UTF-8 non-ASCII string previously panicked when slicing `&s[0..2]`
+        assert_eq!(parse_rgba_u32("颜色ab"), None);
+        assert_eq!(parse_rgba_u32("#颜色ab"), None);
+        assert_eq!(parse_rgba_u32("色彩"), None);
+        assert_eq!(parse_rgba_u32("#12345"), None);
+        assert_eq!(parse_rgba_u32("#GGGGGG"), None);
     }
 }

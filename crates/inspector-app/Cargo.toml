@@ -5,15 +5,19 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["runtime-shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 async-channel = "2"
 gpui = "0.3.0"
 gpui-component = "1.1.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
 inspector-adb.workspace = true
 inspector-protocol.workspace = true
 inspector-source.workspace = true
-rust_xlsxwriter = "0.107"
+rust_xlsxwriter = { version = "0.107", features = ["streaming"] }
 serde.workspace = true
 serde_json.workspace = true
 

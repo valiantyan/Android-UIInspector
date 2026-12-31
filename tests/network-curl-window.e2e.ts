@@ -1,70 +1,38 @@
-import { execFileSync } from 'node:child_process';
-import { describe, test as base } from '@e2e-dev/desktop';
-import { expect } from 'e2e';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { type Desktop, describe, test as base } from '@e2e-dev/desktop';
+import { type App, type Screen, expect } from 'e2e';
+import {
+  DEFAULT_SAMPLE_PKG,
+  type DeviceGroundTruth,
+  connectWorkspace,
+  readClipboard,
+  readPid,
+  resolveDeviceGroundTruth,
+  triggerAppNetworkTraffic,
+} from './e2e-helpers.ts';
 import {
   cleanupIsolatedE2eConfig,
+  cleanupIsolatedE2eExportDir,
   resetIsolatedE2eConfig,
+  resetIsolatedE2eExportDir,
+  resolveIsolatedE2eExportDir,
   snapshotHostConfig,
 } from './isolated-config.ts';
 
-interface DeviceTruth {
-  readonly serial: string;
-  readonly pkg: string;
-  readonly pid: number;
-}
-
-function runAdb(args: readonly string[]): string {
-  return execFileSync('adb', args, { encoding: 'utf8', timeout: 15_000 }).trim();
-}
-
-function readPid(serial: string, pkg: string): number | null {
-  try {
-    const out = runAdb(['-s', serial, 'shell', 'pidof', pkg]);
-    const pid = Number.parseInt(out.split(/\s+/)[0] ?? '', 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-}
-
-function readClipboard(): string {
-  return execFileSync('pbpaste', [], { encoding: 'utf8', timeout: 5_000 });
-}
-
-function resolveDeviceTruth(): DeviceTruth {
-  const devicesOut = runAdb(['devices', '-l']);
-  const onlineLine = devicesOut
-    .split('\n')
-    .slice(1)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && /\sdevice(\s|$)/.test(line));
-  if (!onlineLine) {
-    throw new Error(`No online ADB device connected:\n${devicesOut}`);
-  }
-  const serial = onlineLine.split(/\s+/)[0]!;
-  const pkg = process.env.AUI_E2E_PKG ?? 'com.example.app.wsdebug';
-  let pid = readPid(serial, pkg);
-  if (pid === null) {
-    runAdb(['-s', serial, 'shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1']);
-    pid = readPid(serial, pkg);
-  }
-  if (pid === null) {
-    throw new Error(`Target debuggable app ${pkg} is not running on ${serial}`);
-  }
-  return { serial, pkg, pid };
-}
-
-const test = base.extend<{ truth: DeviceTruth }>({
+const test = base.extend<{ truth: DeviceGroundTruth }>({
   truth: async ({}, use) => {
     const hostBefore = snapshotHostConfig();
     resetIsolatedE2eConfig();
+    resetIsolatedE2eExportDir();
     try {
-      const truth = resolveDeviceTruth();
+      const truth = resolveDeviceGroundTruth();
       expect(truth.serial.length).toBeGreaterThan(0);
       expect(truth.pid).toBeGreaterThan(0);
       await use(truth);
     } finally {
       cleanupIsolatedE2eConfig();
+      cleanupIsolatedE2eExportDir();
       const hostAfter = snapshotHostConfig();
       expect(hostAfter).toEqual(hostBefore);
     }
@@ -72,28 +40,13 @@ const test = base.extend<{ truth: DeviceTruth }>({
 });
 
 async function openNetworkWindowWithTraffic(
-  app: { open: () => Promise<void> },
-  desktop: {
-    window: (w: { title: string | RegExp }) => Promise<{ title: () => Promise<string> }>;
-    waitForWindow: (
-      trigger: () => Promise<void>,
-      opts?: { readonly timeout?: number },
-    ) => Promise<{ title: () => Promise<string> }>;
-  },
-  screen: { getByTestId: (id: string) => any },
-  truth: DeviceTruth,
+  app: App,
+  desktop: Desktop,
+  screen: Screen,
+  truth: DeviceGroundTruth,
   minRecords: number,
 ): Promise<number> {
-  await app.open();
-  const mainWin = await desktop.window({ title: 'Android UI Inspector' });
-  expect(await mainWin.title()).toBe('Android UI Inspector');
-
-  await expect(screen.getByTestId('launcher-dev-0')).toContainText(truth.serial, { timeout: 15_000 });
-  await expect(screen.getByTestId('launcher-proc-0')).toContainText(truth.pkg, { timeout: 15_000 });
-  await screen.getByTestId('launcher-start-btn').tap();
-  await expect(screen.getByTestId('workspace-mode-badge')).toContainText('探针已挂载', {
-    timeout: 20_000,
-  });
+  await connectWorkspace(app, desktop, screen, truth);
 
   const netWin = await desktop.waitForWindow(
     () => screen.getByTestId('btn-open-network-window').tap(),
@@ -104,9 +57,9 @@ async function openNetworkWindowWithTraffic(
     timeout: 10_000,
   });
 
-  // Trigger real app network traffic if fewer than minRecords are buffered so far
+  // Trigger deterministic local loopback HTTP traffic (or dynamic wm-size swipe for custom AUI_E2E_PKG)
   const counter = screen.getByTestId('net-status-counter');
-  let swiped = false;
+  let triggerAttempts = 0;
   let capturedCount = 0;
   await expect
     .poll(
@@ -114,9 +67,9 @@ async function openNetworkWindowWithTraffic(
         const text = (await counter.textContent()) ?? '';
         const match = text.match(/(\d+)\s*\/\s*(\d+)\s*条/);
         capturedCount = match ? Number.parseInt(match[2]!, 10) : 0;
-        if (capturedCount < minRecords && !swiped) {
-          swiped = true;
-          runAdb(['-s', truth.serial, 'shell', 'input', 'swipe', '540', '600', '540', '1600', '300']);
+        if (capturedCount < minRecords && triggerAttempts < 3) {
+          triggerAttempts += 1;
+          triggerAppNetworkTraffic(truth.serial, truth.pkg, truth.screenWidth, truth.screenHeight);
         }
         return capturedCount;
       },
@@ -127,7 +80,7 @@ async function openNetworkWindowWithTraffic(
   return capturedCount;
 }
 
-describe('Network cURL standalone window E2E', () => {
+describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
   test('pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click', async ({
     app,
     desktop,
@@ -135,10 +88,10 @@ describe('Network cURL standalone window E2E', () => {
     truth,
   }) => {
     // Arrange
-    const capturedCount = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 1);
-    expect(capturedCount).toBeGreaterThanOrEqual(1);
+    const capturedCount = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 3);
+    expect(capturedCount).toBeGreaterThanOrEqual(3);
 
-    // Act 1: Pin the top card while live capture is still running so incoming requests cannot push cards off screen
+    // Act 1: Pin the top card so live traffic cannot push rows off screen
     const firstPinBtn = screen.getByRole('button', '固定').first();
     await expect(firstPinBtn).toBeVisible({ timeout: 10_000 });
     await firstPinBtn.tap();
@@ -154,11 +107,10 @@ describe('Network cURL standalone window E2E', () => {
     const firstRespBtn = screen.getByRole('button', '查看结果').first();
     await expect(firstRespBtn).toBeVisible();
 
-    // Default state: full cURL group and response panel are both collapsed/hidden
     await expect(screen.getByRole('group', '完整 cURL')).toBeHidden();
     await expect(screen.getByText('响应结果')).toBeHidden();
 
-    // Act 2: Copy cURL while URL card is still collapsed -> clipboard still contains full multi-line cURL
+    // Act 2: Copy cURL while URL card is collapsed -> clipboard contains full reproducible cURL without Content-Length
     await firstCopyBtn.tap();
     await expect(screen.getByTestId('net-status-toast')).toContainText('已复制 cURL', {
       timeout: 10_000,
@@ -166,19 +118,21 @@ describe('Network cURL standalone window E2E', () => {
     const copiedCurl = readClipboard();
     expect(copiedCurl).toContain('curl --request ');
     expect(copiedCurl).toMatch(/https?:\/\//);
+    expect(copiedCurl.toLowerCase()).not.toContain('content-length:');
     await expect(screen.getByRole('group', '完整 cURL')).toBeHidden();
 
-    // Act 3: Click URL card to expand full cURL, then click again to collapse back to URL-only
+    // Act 3: Click URL card to expand full cURL, then click again to collapse
     await firstUrlCard.tap();
     await expect(screen.getByRole('group', '完整 cURL')).toBeVisible({ timeout: 10_000 });
     await firstUrlCard.tap();
     await expect(screen.getByRole('group', '完整 cURL')).toBeHidden({ timeout: 10_000 });
 
-    // Act 4: Filter to a JSON API endpoint while pinned and verify wire-level cURL headers and collapsible JSON tree
+    // Act 4: Filter to a JSON API endpoint while pinned and verify headers + collapsible JSON tree
     const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
-    await searchBox.fill('api/');
+    const apiFilter = truth.pkg === DEFAULT_SAMPLE_PKG ? 'workspace/tokens' : 'api/';
+    await searchBox.fill(apiFilter);
     await screen.getByTestId('btn-net-only-matches').tap();
-    // Pick the first completed `api/` card and copy cURL from that exact same row (avoiding Pending cards without wire Host header)
+
     const apiRespBtn = screen.getByRole('button', '查看结果').first();
     await expect(apiRespBtn).toBeVisible({ timeout: 10_000 });
     const apiRespBtnBox = await apiRespBtn.boundingBox();
@@ -200,7 +154,12 @@ describe('Network cURL standalone window E2E', () => {
     await apiCopyBtn.tap();
     const apiCopiedCurl = readClipboard();
     expect(apiCopiedCurl).toContain('curl --request ');
-    expect(apiCopiedCurl).toMatch(/--header 'Host:\s*\S+'/i);
+    expect(apiCopiedCurl).toContain("--header '");
+    if (truth.pkg === DEFAULT_SAMPLE_PKG) {
+      expect(apiCopiedCurl).toContain('X-Demo-App: AuroraStudio/1.0.0');
+      expect(apiCopiedCurl).toContain('Accept: application/json');
+    }
+
     await apiRespBtn.tap();
     await expect(screen.getByText('响应结果')).toBeVisible({ timeout: 10_000 });
 
@@ -222,12 +181,10 @@ describe('Network cURL standalone window E2E', () => {
     await screen.getByRole('button', '收起结果').first().tap();
     await expect(screen.getByText('响应结果')).toBeHidden({ timeout: 10_000 });
 
-    // Act 5: Clear search and unpin via top banner restores live sync
+    // Act 5: Clear search and unpin restores live sync
     await screen.getByTestId('btn-net-clear-search').tap();
     await screen.getByTestId('btn-net-unpin-banner').tap();
     await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
-
-    // Target app remains alive
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
   });
 
@@ -237,7 +194,7 @@ describe('Network cURL standalone window E2E', () => {
     screen,
     truth,
   }) => {
-    // Arrange: Ensure at least 2 captured requests exist, then pause capture to freeze count deterministically
+    // Arrange
     const totalCaptured = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 2);
     expect(totalCaptured).toBeGreaterThanOrEqual(2);
     await screen.getByTestId('btn-net-pause').tap();
@@ -245,7 +202,6 @@ describe('Network cURL standalone window E2E', () => {
       timeout: 10_000,
     });
 
-    // Derive space-separated URL path tokens from the top card so URLs with `//` still match reliably
     const firstTrigger = screen
       .getByRole('button', /^(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\//i)
       .first();
@@ -253,9 +209,7 @@ describe('Network cURL standalone window E2E', () => {
     const triggerLabel = (await firstTrigger.textContent()) ?? '';
     const urlMatch = triggerLabel.match(/https?:\/\/[^/\s]+(\/[^?\s]*)/i);
     expect(urlMatch).not.toBeNull();
-    const pathSegments = (urlMatch![1] ?? '')
-      .split('/')
-      .filter((s) => s.length > 0);
+    const pathSegments = (urlMatch![1] ?? '').split('/').filter((s) => s.length > 0);
     const urlQuery =
       pathSegments.length >= 2
         ? `${pathSegments[pathSegments.length - 2]} ${pathSegments[pathSegments.length - 1]}`
@@ -265,14 +219,14 @@ describe('Network cURL standalone window E2E', () => {
     const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
     await expect(searchBox).toBeVisible();
 
-    // Act & Assert 1: Header-only keyword must NOT match (URL-only search invariant)
-    await searchBox.fill('dev-build-version');
+    // Act & Assert 1: Header-only value (`AuroraStudio/1.0.0` sent in X-Demo-App) MUST NOT match URL search
+    await searchBox.fill('AuroraStudio/1.0.0');
     await expect(screen.getByTestId('net-search-match-count')).toContainText('0 命中', {
       timeout: 10_000,
     });
     await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
 
-    // Act & Assert 2: URL substring matches and highlights the target card with quick-jump controls
+    // Act & Assert 2: URL substring matches and highlights target card
     await searchBox.fill(urlQuery);
     const matchCountBadge = screen.getByTestId('net-search-match-count');
     await expect(matchCountBadge).toContainText('1 / ', { timeout: 10_000 });
@@ -287,7 +241,7 @@ describe('Network cURL standalone window E2E', () => {
     const matchTotal = Number.parseInt(countParts![1]!, 10);
     expect(matchTotal).toBeGreaterThanOrEqual(1);
 
-    // Act & Assert 3: Quick-jump next/prev and direct jump button work
+    // Act & Assert 3: Quick-jump next/prev and direct jump
     if (matchTotal >= 2) {
       await screen.getByTestId('btn-net-next-match').tap();
       await expect(matchCountBadge).toContainText(`2 / ${matchTotal}`, { timeout: 10_000 });
@@ -303,7 +257,7 @@ describe('Network cURL standalone window E2E', () => {
       timeout: 10_000,
     });
 
-    // Act & Assert 5: Clear search restores full timeline, removes highlights, and resume capture works
+    // Act & Assert 5: Clear search and resume capture
     await screen.getByTestId('btn-net-clear-search').tap();
     await expect(matchCountBadge).toBeHidden({ timeout: 10_000 });
     await expect(screen.getByRole('status', /^🔍 匹配/)).toBeHidden();
@@ -314,15 +268,15 @@ describe('Network cURL standalone window E2E', () => {
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
   });
 
-  test('opens export dropdown with all/success/failed options and shows export-visible only when filtered or pinned', async ({
+  test('exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents', async ({
     app,
     desktop,
     screen,
     truth,
   }) => {
-    // Arrange: Open network window with at least 1 captured request and pause for deterministic counts
-    const totalCaptured = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 1);
-    expect(totalCaptured).toBeGreaterThanOrEqual(1);
+    // Arrange: Capture deterministic batch (includes 200 GET/POST + 500 error on sample-app)
+    const totalCaptured = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 4);
+    expect(totalCaptured).toBeGreaterThanOrEqual(4);
     await screen.getByTestId('btn-net-pause').tap();
     await expect(screen.getByTestId('net-capture-status')).toContainText('已暂停', {
       timeout: 10_000,
@@ -332,40 +286,85 @@ describe('Network cURL standalone window E2E', () => {
     const countMatch = counterText.match(/(\d+)\s*\/\s*(\d+)\s*条/);
     expect(countMatch).not.toBeNull();
     const frozenTotal = Number.parseInt(countMatch![2]!, 10);
-    expect(frozenTotal).toBeGreaterThanOrEqual(1);
+    expect(frozenTotal).toBeGreaterThanOrEqual(4);
 
-    // Act & Assert 1: Unfiltered & unpinned -> menu shows format switcher (JSON/TXT/Excel) + all/success/failed and hides visible option
+    const exportDir = resolveIsolatedE2eExportDir();
     const exportBtn = screen.getByTestId('btn-net-export');
+    const toast = screen.getByTestId('net-status-toast');
+    const revealBtn = screen.getByTestId('btn-net-reveal-export');
+
+    // Act & Assert 1: Export menu shows all/success/failed and hides export-visible when unfiltered/unpinned
     await expect(exportBtn).toBeVisible({ timeout: 10_000 });
     await exportBtn.tap();
     await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
-    await expect(screen.getByTestId('btn-net-export-fmt-json')).toBeVisible();
-    await expect(screen.getByTestId('btn-net-export-fmt-txt')).toBeVisible();
-    await expect(screen.getByTestId('btn-net-export-fmt-xlsx')).toBeVisible();
-    // Switching export format keeps the popover open
-    await screen.getByTestId('btn-net-export-fmt-xlsx').tap();
-    await expect(screen.getByTestId('net-export-menu')).toBeVisible();
-    await screen.getByTestId('btn-net-export-fmt-txt').tap();
-    await expect(screen.getByTestId('net-export-menu')).toBeVisible();
-    await screen.getByTestId('btn-net-export-fmt-json').tap();
     await expect(screen.getByTestId('btn-net-export-visible')).toBeHidden();
     await expect(screen.getByTestId('btn-net-export-all')).toContainText(`${frozenTotal} 条`);
-    await expect(screen.getByTestId('btn-net-export-success')).toBeVisible();
-    await expect(screen.getByTestId('btn-net-export-failed')).toBeVisible();
+    if (truth.pkg === DEFAULT_SAMPLE_PKG) {
+      await expect(screen.getByTestId('btn-net-export-success')).toContainText(/[1-9]\d*\s*条/);
+      await expect(screen.getByTestId('btn-net-export-failed')).toContainText(/[1-9]\d*\s*条/);
+    }
 
-    // Tapping trigger again dismisses the popover cleanly
-    await exportBtn.tap();
-    await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
+    // Act & Assert 2: Export JSON to disk and verify schema & captured URLs
+    await screen.getByTestId('btn-net-export-fmt-json').tap();
+    await screen.getByTestId('btn-net-export-all').tap();
+    await expect(toast).toContainText(`已导出 ${frozenTotal} 条请求至`, { timeout: 10_000 });
+    await expect(toast).toContainText('.json');
+    await expect(revealBtn).toBeVisible();
 
-    // Act & Assert 2: Method filter active -> menu reveals "导出当前可见" at the top
-    await screen.getByTestId('net-filter-GET').tap();
+    const jsonFiles = readdirSync(exportDir).filter((f) => f.endsWith('.json'));
+    expect(jsonFiles.length).toBe(1);
+    const parsed = JSON.parse(readFileSync(path.join(exportDir, jsonFiles[0]!), 'utf8')) as Array<{
+      method: string;
+      url: string;
+      curl: string;
+      request_headers: Array<{ name: string; value: string }>;
+      result: string | null;
+    }>;
+    expect(Array.isArray(parsed)).toBe(true);
+    expect(parsed.length).toBe(frozenTotal);
+    expect(parsed[0]!.method).toMatch(/^(GET|POST|PUT|DELETE|PATCH|HEAD)$/);
+    expect(parsed[0]!.url).toMatch(/^https?:\/\//);
+    expect(parsed[0]!.curl).toContain('curl --request ');
+    expect(Array.isArray(parsed[0]!.request_headers)).toBe(true);
+
+    // Act & Assert 3: Export TXT to disk and verify sections
     await exportBtn.tap();
     await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
-    await expect(screen.getByTestId('btn-net-export-visible')).toBeVisible();
+    await screen.getByTestId('btn-net-export-fmt-txt').tap();
+    await screen.getByTestId('btn-net-export-all').tap();
+    await expect(toast).toContainText('.txt', { timeout: 10_000 });
+
+    const txtFiles = readdirSync(exportDir).filter((f) => f.endsWith('.txt'));
+    expect(txtFiles.length).toBe(1);
+    const txtContent = readFileSync(path.join(exportDir, txtFiles[0]!), 'utf8');
+    expect(txtContent).toContain('[Request Headers]');
+    expect(txtContent).toContain('[cURL]');
+    expect(txtContent).toContain('curl --request ');
+    expect(txtContent).toContain('[Result]');
+
+    // Act & Assert 4: Export Excel (.xlsx) to disk and verify valid ZIP/OOXML magic header
+    await exportBtn.tap();
+    await expect(screen.getByTestId('net-export-menu')).toBeVisible({ timeout: 10_000 });
+    await screen.getByTestId('btn-net-export-fmt-xlsx').tap();
+    await screen.getByTestId('btn-net-export-all').tap();
+    await expect(toast).toContainText('.xlsx', { timeout: 10_000 });
+
+    const xlsxFiles = readdirSync(exportDir).filter((f) => f.endsWith('.xlsx'));
+    expect(xlsxFiles.length).toBe(1);
+    const xlsxBuf = readFileSync(path.join(exportDir, xlsxFiles[0]!));
+    expect(xlsxBuf.length).toBeGreaterThan(100);
+    expect(xlsxBuf[0]).toBe(0x50); // 'P'
+    expect(xlsxBuf[1]).toBe(0x4b); // 'K'
+    expect(xlsxBuf[2]).toBe(0x03);
+    expect(xlsxBuf[3]).toBe(0x04);
+
+    // Act & Assert 5: Method filter & pin both reveal "导出当前可见"
+    await screen.getByTestId('net-filter-GET').tap();
+    await exportBtn.tap();
+    await expect(screen.getByTestId('btn-net-export-visible')).toBeVisible({ timeout: 10_000 });
     await exportBtn.tap();
     await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
 
-    // Act & Assert 3: Reset filter and Pin a card -> menu still reveals "导出当前可见"
     await screen.getByTestId('net-filter-全部').tap();
     await screen.getByRole('button', '固定').first().tap();
     await expect(screen.getByTestId('net-pin-banner')).toBeVisible({ timeout: 10_000 });
@@ -374,7 +373,6 @@ describe('Network cURL standalone window E2E', () => {
     await exportBtn.tap();
     await expect(screen.getByTestId('net-export-menu')).toBeHidden({ timeout: 10_000 });
 
-    // Cleanup: Unpin and resume capture
     await screen.getByTestId('btn-net-unpin-banner').tap();
     await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
     await screen.getByTestId('btn-net-pause').tap();

@@ -74,6 +74,15 @@ fn read_fail_message(stream: &mut TcpStream) -> String {
 }
 
 pub fn write_adb_cmd(stream: &mut TcpStream, cmd: &str) -> io::Result<()> {
+    if cmd.len() > 0xFFFF {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ADB command exceeds 65535-byte protocol limit: {} bytes",
+                cmd.len()
+            ),
+        ));
+    }
     let header = format!("{:04x}{cmd}", cmd.len());
     stream.write_all(header.as_bytes())?;
     stream.flush()?;
@@ -584,5 +593,54 @@ mod tests {
                 assert!(err.to_string().contains("unexpected ADB sync reply"));
             },
         );
+    }
+
+    #[test]
+    fn write_adb_cmd_rejects_oversized_payload_and_distinguishes_disconnect_from_timeout() {
+        let oversized = "x".repeat(0x10000);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_s1, _) = listener.accept().unwrap();
+            // Accept second connection and close immediately (disconnect -> UnexpectedEof)
+            let (s2, _) = listener.accept().unwrap();
+            drop(s2);
+            // Accept third connection and hold open silently (timeout -> TimedOut/WouldBlock)
+            let (_s3, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+
+        let mut s1 = connect_raw(addr, Duration::from_secs(2)).unwrap();
+        let err = write_adb_cmd(&mut s1, &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("65535"));
+        drop(s1);
+
+        let mut s2 = connect_raw(addr, Duration::from_secs(2)).unwrap();
+        let disc_err = write_adb_cmd(&mut s2, "host:version").unwrap_err();
+        assert!(
+            matches!(
+                disc_err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ),
+            "expected disconnect error kind, got {:?}",
+            disc_err.kind()
+        );
+        drop(s2);
+
+        let mut s3 = connect_raw(addr, Duration::from_millis(60)).unwrap();
+        let timeout_err = write_adb_cmd(&mut s3, "host:version").unwrap_err();
+        assert!(
+            matches!(
+                timeout_err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "expected TimedOut/WouldBlock, got {:?}",
+            timeout_err.kind()
+        );
+        drop(s3);
+        server.join().unwrap();
     }
 }
