@@ -36,9 +36,9 @@ struct MuxOutbox {
     closed: bool,
 }
 
-/// Single-buffer framed writer throttled accurately to `bytes_per_sec` via cooperative
-/// `Instant` leaky-bucket pacing (`thread::yield_now()` avoids both macOS 26 ~10-12ms `nanosleep`
-/// coalescing and un-yielding 100%-CPU spin starvation on 3-vCPU CI runners).
+/// Single-buffer framed writer throttled accurately to `bytes_per_sec` via `Instant` leaky-bucket
+/// pacing (`std::hint::spin_loop()` avoids macOS 26 virtualized CI's ~10-12ms timer coalescing on
+/// both `nanosleep` and Darwin `sched_yield`/`swtch_pri` priority depression).
 struct ThrottledFrameWriter {
     sock: TcpStream,
     bytes_per_sec: f64,
@@ -76,7 +76,7 @@ impl ThrottledFrameWriter {
         let target = self.next_ready.max(now) + wire_time;
         self.next_ready = target;
         while Instant::now() < target {
-            thread::yield_now();
+            std::hint::spin_loop();
         }
         let overshoot_us = Instant::now().saturating_duration_since(target).as_micros() as u64;
         self.max_overshoot_us
@@ -383,7 +383,7 @@ fn throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_
     // Wait briefly so 32 KB Bulk chunks are actively streaming across the throttled link.
     let warmup_end = Instant::now() + Duration::from_millis(8);
     while Instant::now() < warmup_end {
-        thread::yield_now();
+        std::hint::spin_loop();
     }
 
     // 3. Concurrently fire 100 high-priority GetNodeProperties + 2 single-request timeouts
