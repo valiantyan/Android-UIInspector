@@ -2304,6 +2304,269 @@ public final class AgentPureSelfTest {
         }
     }
 
+    private static BinarySnapshotWriter.FlatNode makeWireNode(
+            long id,
+            int parentIdx,
+            int winIdx,
+            int depth,
+            int kind,
+            int flags,
+            int l, int t, int r, int b,
+            String cls,
+            String smp,
+            String resId,
+            String layoutRes,
+            String frag,
+            String composeSrc,
+            String text,
+            String desc
+    ) {
+        BinarySnapshotWriter.FlatNode n = new BinarySnapshotWriter.FlatNode();
+        n.nodeId = id;
+        n.parentIdx = parentIdx;
+        n.windowIdx = winIdx;
+        n.depth = depth;
+        n.kind = kind;
+        n.flags = flags;
+        n.left = l;
+        n.top = t;
+        n.right = r;
+        n.bottom = b;
+        n.className = cls;
+        n.simpleName = smp;
+        n.resIdName = resId;
+        n.sourceLayoutRes = layoutRes;
+        n.fragmentName = frag;
+        n.composeSource = composeSrc;
+        n.textPreview = text;
+        n.contentDesc = desc;
+        return n;
+    }
+
+    private static void testWireV2BinarySnapshotDeltaMuxAndFixture(Path outPath) throws Exception {
+        // 1. Build base multi-window FlatTree (Activity + Dialog, XML + CustomView + Compose, CJK + emoji)
+        BinarySnapshotWriter.FlatTree base = new BinarySnapshotWriter.FlatTree();
+        base.packageName = "com.example.wirev2";
+        base.pid = 4321;
+        base.screenWidth = 1080;
+        base.screenHeight = 2400;
+        base.density = 2.75f;
+        base.dirtyNodeIds.add(102L);
+
+        BinarySnapshotWriter.FlatWindow w0 = new BinarySnapshotWriter.FlatWindow();
+        w0.windowId = 1L;
+        w0.kind = BinarySnapshotWriter.WIN_ACTIVITY;
+        w0.title = "com.example.wirev2.MainActivity";
+        w0.left = 0; w0.top = 0; w0.right = 1080; w0.bottom = 2400;
+        w0.rootIdx = 0;
+        base.windows.add(w0);
+
+        int r0 = base.addNode(makeWireNode(
+                100L, -1, 0, 0, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 2400, "android.widget.FrameLayout", "FrameLayout",
+                "android:content", "activity_main", null, null, null, null));
+        int n1 = base.addNode(makeWireNode(
+                101L, r0, 0, 1, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 200, "android.widget.LinearLayout", "LinearLayout",
+                "header", "activity_main", "HomeFragment", null, null, null));
+        int n2 = base.addNode(makeWireNode(
+                102L, n1, 0, 2, BinarySnapshotWriter.KIND_CUSTOM_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                16, 20, 400, 120, "com.example.wirev2.TitleBadge", "TitleBadge",
+                "tv_title", "activity_main", null, null, "你好 Wire v2 🚀", "标题描述"));
+        base.finishNode(n2);
+        int n3 = base.addNode(makeWireNode(
+                103L, n1, 0, 2, BinarySnapshotWriter.KIND_XML_VIEW,
+                BinarySnapshotWriter.NODE_FLAG_VISIBLE | BinarySnapshotWriter.NODE_FLAG_TRANSPARENT_BG,
+                420, 20, 600, 120, "android.view.View", "View",
+                "obsolete_spacer", null, null, null, null, null));
+        base.finishNode(n3);
+        base.finishNode(n1);
+        int n4 = base.addNode(makeWireNode(
+                104L, r0, 0, 1, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 220, 1080, 1000, "androidx.compose.ui.node.LayoutNode", "ProfileCard",
+                "profile_card", null, null, "ProfileScreen.kt:42", "Compose 卡片", null));
+        int n5 = base.addNode(makeWireNode(
+                105L, n4, 0, 2, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                24, 260, 300, 340, "androidx.compose.ui.node.LayoutNode", "BuyButton",
+                "btn_buy", null, null, "ProfileScreen.kt:88", "立即购买", "Buy CTA"));
+        base.finishNode(n5);
+        base.finishNode(n4);
+        base.finishNode(r0);
+        w0.nodeCount = base.nodes.size() - w0.rootIdx;
+
+        BinarySnapshotWriter.SessionBaseline baseline = new BinarySnapshotWriter.SessionBaseline();
+        BinarySnapshotWriter.EncodedResult fullRes =
+                BinarySnapshotWriter.encodeWithBaseline(base, baseline, 0L, true);
+        assertFalse(fullRes.isDelta, "initial encode must be full binary snapshot");
+        assertEq(1L, fullRes.snapshotGen, "first snapshot_gen == 1");
+
+        // 2. Build mutated next tree: modify 102 text+bounds, delete 103, add 106 under 101, keep 104+105 subtree intact (COPY_SUBTREE), embed props on 102
+        BinarySnapshotWriter.FlatTree next = new BinarySnapshotWriter.FlatTree();
+        next.packageName = "com.example.wirev2";
+        next.pid = 4321;
+        next.screenWidth = 1080;
+        next.screenHeight = 2400;
+        next.density = 2.75f;
+        next.dirtyNodeIds.add(102L);
+        next.embeddedPropsJson.put(102L,
+                "[{\"key\":\"text\",\"label\":\"Text\",\"group\":\"Typography\",\"value\":{\"type\":\"String\",\"val\":\"已热更 🎉\"},\"editable\":true}]"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        BinarySnapshotWriter.FlatWindow nw0 = new BinarySnapshotWriter.FlatWindow();
+        nw0.windowId = 1L;
+        nw0.kind = BinarySnapshotWriter.WIN_ACTIVITY;
+        nw0.title = "com.example.wirev2.MainActivity";
+        nw0.left = 0; nw0.top = 0; nw0.right = 1080; nw0.bottom = 2400;
+        nw0.rootIdx = 0;
+        next.windows.add(nw0);
+
+        int nr0 = next.addNode(makeWireNode(
+                100L, -1, 0, 0, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 2400, "android.widget.FrameLayout", "FrameLayout",
+                "android:content", "activity_main", null, null, null, null));
+        int nn1 = next.addNode(makeWireNode(
+                101L, nr0, 0, 1, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 0, 1080, 200, "android.widget.LinearLayout", "LinearLayout",
+                "header", "activity_main", "HomeFragment", null, null, null));
+        int nn2 = next.addNode(makeWireNode(
+                102L, nn1, 0, 2, BinarySnapshotWriter.KIND_CUSTOM_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                16, 20, 480, 140, "com.example.wirev2.TitleBadge", "TitleBadge",
+                "tv_title", "activity_main", null, null, "已热更 🎉", "标题描述"));
+        next.finishNode(nn2);
+        int nn6 = next.addNode(makeWireNode(
+                106L, nn1, 0, 2, BinarySnapshotWriter.KIND_XML_VIEW, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                500, 20, 720, 120, "android.widget.Button", "Button",
+                "btn_new", "activity_main", null, null, "新增按钮", null));
+        next.finishNode(nn6);
+        next.finishNode(nn1);
+        int nn4 = next.addNode(makeWireNode(
+                104L, nr0, 0, 1, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                0, 220, 1080, 1000, "androidx.compose.ui.node.LayoutNode", "ProfileCard",
+                "profile_card", null, null, "ProfileScreen.kt:42", "Compose 卡片", null));
+        int nn5 = next.addNode(makeWireNode(
+                105L, nn4, 0, 2, BinarySnapshotWriter.KIND_COMPOSE_NODE, BinarySnapshotWriter.NODE_FLAG_VISIBLE,
+                24, 260, 300, 340, "androidx.compose.ui.node.LayoutNode", "BuyButton",
+                "btn_buy", null, null, "ProfileScreen.kt:88", "立即购买", "Buy CTA"));
+        next.finishNode(nn5);
+        next.finishNode(nn4);
+        next.finishNode(nr0);
+        nw0.nodeCount = next.nodes.size() - nw0.rootIdx;
+
+        BinarySnapshotWriter.EncodedResult deltaRes =
+                BinarySnapshotWriter.encodeWithBaseline(next, baseline, fullRes.snapshotGen, false);
+        assertTrue(deltaRes.isDelta, "second encode with matching base_gen must emit DeltaSnapshot");
+        assertEq(2L, deltaRes.snapshotGen, "second snapshot_gen == 2");
+        byte[] nextFullBytes = BinarySnapshotWriter.encodeFull(next, deltaRes.snapshotGen, false);
+        assertTrue(deltaRes.bytes.length < nextFullBytes.length,
+                "DeltaSnapshot must be smaller than full binary (" + deltaRes.bytes.length + " vs " + nextFullBytes.length + ")");
+
+        // 3. Verify MuxTransport 32 KiB Bulk chunking + deterministic mid-stream Interactive preemption
+        byte[] bigBulk = new byte[80 * 1024];
+        for (int i = 0; i < bigBulk.length; i++) {
+            bigBulk[i] = (byte) ((i * 31 + 7) & 0xFF);
+        }
+        ByteArrayOutputStream muxWire = new ByteArrayOutputStream();
+        AtomicReference<MuxTransport> muxRef = new AtomicReference<>();
+        AtomicInteger flushCounter = new AtomicInteger(0);
+        byte[] hiPayload = "{\"msg\":\"Pong\",\"protocol_version\":2}".getBytes(StandardCharsets.UTF_8);
+        OutputStream interceptOut = new OutputStream() {
+            @Override public void write(int b) { muxWire.write(b); }
+            @Override public void write(byte[] b, int off, int len) { muxWire.write(b, off, len); }
+            @Override public void flush() {
+                if (flushCounter.incrementAndGet() == 1) {
+                    MuxTransport m = muxRef.get();
+                    if (m != null) {
+                        m.enqueueInteractive(0, WireV2Codec.MSG_JSON_RESP, 105, hiPayload);
+                    }
+                }
+            }
+        };
+        MuxTransport mux = new MuxTransport(interceptOut, "AuiTestMux");
+        muxRef.set(mux);
+        mux.enqueueBulk(0, WireV2Codec.MSG_SCREENSHOT_BIN, 104, bigBulk, MuxTransport.COALESCE_SCREENSHOT);
+        mux.drainAndClose(2000);
+
+        byte[] muxBytes = muxWire.toByteArray();
+        ByteArrayInputStream muxIn = new ByteArrayInputStream(muxBytes);
+        WireV2Codec.Frame f1 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f2 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f3 = WireV2Codec.readV2Frame(muxIn);
+        WireV2Codec.Frame f4 = WireV2Codec.readV2Frame(muxIn);
+        assertEq(null, WireV2Codec.readV2Frame(muxIn), "exactly 4 Wire v2 frames emitted");
+        assertEq(WireV2Codec.MSG_SCREENSHOT_BIN, f1.msgType, "frame 1 is first 32KiB bulk chunk");
+        assertEq(WireV2Codec.MUX_BULK_CHUNK_SIZE, f1.payload.length, "chunk 1 == 32 KiB");
+        assertTrue((f1.flags & WireV2Codec.FLAG_MORE_FRAG) != 0, "chunk 1 sets FLAG_MORE_FRAG");
+        assertEq(WireV2Codec.MSG_JSON_RESP, f2.msgType, "frame 2 preempted mid-bulk by high-prio Interactive");
+        assertEq(105, f2.reqId, "frame 2 reqId == 105");
+        assertTrue((f2.flags & WireV2Codec.FLAG_HIGH_PRIO) != 0, "frame 2 sets FLAG_HIGH_PRIO");
+        assertEq(WireV2Codec.MUX_BULK_CHUNK_SIZE, f3.payload.length, "chunk 2 == 32 KiB");
+        assertEq(16 * 1024, f4.payload.length, "chunk 3 == 16 KiB");
+        assertTrue((f4.flags & WireV2Codec.FLAG_MORE_FRAG) == 0, "final chunk clears FLAG_MORE_FRAG");
+
+        WireV2Codec.Reassembler reasm = new WireV2Codec.Reassembler();
+        assertEq(null, reasm.push(f1), "partial chunk 1 buffered");
+        WireV2Codec.Frame hiOut = reasm.push(f2);
+        assertEq(105, hiOut.reqId, "interactive passes through immediately");
+        assertEq(null, reasm.push(f3), "partial chunk 2 buffered");
+        WireV2Codec.Frame fullBulkOut = reasm.push(f4);
+        assertTrue(Arrays.equals(bigBulk, fullBulkOut.payload), "reassembled 80KiB bulk matches byte-for-byte");
+
+        // 4. Verify MuxTransport markCancelled stops remaining bulk chunks & emits CancelReq
+        ByteArrayOutputStream cancelWire = new ByteArrayOutputStream();
+        AtomicReference<MuxTransport> cancelMuxRef = new AtomicReference<>();
+        AtomicInteger cancelFlushes = new AtomicInteger(0);
+        OutputStream cancelIntercept = new OutputStream() {
+            @Override public void write(int b) { cancelWire.write(b); }
+            @Override public void write(byte[] b, int off, int len) { cancelWire.write(b, off, len); }
+            @Override public void flush() {
+                if (cancelFlushes.incrementAndGet() == 1) {
+                    MuxTransport m = cancelMuxRef.get();
+                    if (m != null) m.markCancelled(201);
+                }
+            }
+        };
+        MuxTransport cancelMux = new MuxTransport(cancelIntercept, "AuiTestCancelMux");
+        cancelMuxRef.set(cancelMux);
+        cancelMux.enqueueBulk(0, WireV2Codec.MSG_SCREENSHOT_BIN, 201, bigBulk, null);
+        cancelMux.drainAndClose(2000);
+        ByteArrayInputStream cancelIn = new ByteArrayInputStream(cancelWire.toByteArray());
+        WireV2Codec.Frame cf1 = WireV2Codec.readV2Frame(cancelIn);
+        WireV2Codec.Frame cf2 = WireV2Codec.readV2Frame(cancelIn);
+        assertEq(WireV2Codec.MSG_SCREENSHOT_BIN, cf1.msgType, "cancelled stream stops after first 32KiB chunk");
+        assertEq(WireV2Codec.MSG_CANCEL_REQ, cf2.msgType, "cancelled stream emits 12B CancelReq");
+        assertEq(201, cf2.reqId, "CancelReq carries cancelled reqId");
+        assertEq(null, WireV2Codec.readV2Frame(cancelIn), "no remaining bulk chunks sent after cancel");
+
+        // 5. Verify WireV2Codec rejects bad magic & oversized len
+        boolean badMagicThrew = false;
+        try {
+            WireV2Codec.readV2Frame(new ByteArrayInputStream(new byte[]{0x01, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0}));
+        } catch (IOException expected) {
+            badMagicThrew = true;
+        }
+        assertTrue(badMagicThrew, "WireV2Codec rejects invalid magic");
+
+        // 6. Write cross-language Wire v2 binary contract fixture for Rust inspector-protocol verification
+        if (outPath != null) {
+            if (outPath.getParent() != null) {
+                Files.createDirectories(outPath.getParent());
+            }
+            ByteArrayOutputStream fixture = new ByteArrayOutputStream();
+            WireV2Codec.writeV2Frame(
+                    fixture, WireV2Codec.FLAG_HAS_FOLLOWUP, WireV2Codec.MSG_SNAPSHOT_BIN, 101,
+                    fullRes.bytes, 0, fullRes.bytes.length);
+            WireV2Codec.writeV2Frame(
+                    fixture, WireV2Codec.FLAG_DELTA, WireV2Codec.MSG_DELTA_SNAPSHOT_BIN, 102,
+                    deltaRes.bytes, 0, deltaRes.bytes.length);
+            WireV2Codec.writeV2Frame(
+                    fixture, 0, WireV2Codec.MSG_SNAPSHOT_BIN, 103,
+                    nextFullBytes, 0, nextFullBytes.length);
+            fixture.write(muxBytes);
+            WireV2Codec.writeCancelFrame(fixture, 106);
+            Files.write(outPath, fixture.toByteArray());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testFastJsonWriterPrimitivesAndEscaping();
         testFastJsonWriterDeepNestingAndExposedBaos();
@@ -2318,6 +2581,8 @@ public final class AgentPureSelfTest {
         testFrameIoNodeRegistryAndPropertyMutator();
         testFrameIoBoundariesAndInteropFixture(
                 args.length > 2 && !args[2].isEmpty() ? Path.of(args[2]) : null);
+        testWireV2BinarySnapshotDeltaMuxAndFixture(
+                args.length > 3 && !args[3].isEmpty() ? Path.of(args[3]) : null);
         testViewInspectorPureFunctions();
         testNodeRegistryWeakGcAndReallocation();
         testPropertyMutatorGuardsAndFullResetPaths();

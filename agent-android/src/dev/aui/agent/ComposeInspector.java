@@ -30,7 +30,7 @@ public final class ComposeInspector {
     private static final ConcurrentHashMap<ClassLoader, Object> POSITION_METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, ComposeBindings> LAYOUT_NODE_BINDINGS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, MutableVectorBindings> MV_BINDINGS = new ConcurrentHashMap<>();
-    private static final Map<Object, String> LAST_COMPOSE_SOURCES = Collections.synchronizedMap(new WeakHashMap<>());
+    static final Map<Object, String> LAST_COMPOSE_SOURCES = Collections.synchronizedMap(new WeakHashMap<>());
 
     /** Per-LayoutNode-class pre-resolved reflection handles eliminating per-node string key lookups. */
     static final class ComposeBindings {
@@ -124,7 +124,7 @@ public final class ComposeInspector {
         return created;
     }
 
-    private static Object invokeQuiet(Method m, Object target) {
+    static Object invokeQuiet(Method m, Object target) {
         if (m == null || target == null) return null;
         try {
             return m.invoke(target);
@@ -339,7 +339,7 @@ public final class ComposeInspector {
         w.endObject();
     }
 
-    private static Object findInteropViewHolder(Object layoutNode, ComposeBindings b) {
+    static Object findInteropViewHolder(Object layoutNode, ComposeBindings b) {
         Object holder = invokeQuiet(b.getInteropHolder, layoutNode);
         if (holder == null) {
             holder = readQuiet(b.interopHolderField, layoutNode);
@@ -347,7 +347,7 @@ public final class ComposeInspector {
         return holder;
     }
 
-    private static Object getRootLayoutNode(View composeView) {
+    static Object getRootLayoutNode(View composeView) {
         Object root = invokeZeroArg(composeView, "getRoot");
         if (root == null) {
             root = readField(composeView, "root");
@@ -577,7 +577,7 @@ public final class ComposeInspector {
         return found;
     }
 
-    private static int[] extractBounds(Object layoutNode, ComposeBindings b, int hostLeft, int hostTop) {
+    static int[] extractBounds(Object layoutNode, ComposeBindings b, int hostLeft, int hostTop) {
         int left = hostLeft;
         int top = hostTop;
         int width = 0;

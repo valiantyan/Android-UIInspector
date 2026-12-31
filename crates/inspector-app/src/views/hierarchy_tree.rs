@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::Sizable as _;
 use gpui_component::input::Input;
 use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
-use inspector_protocol::{NodeKind, Snapshot, SnapshotIndex, WindowKind};
+use inspector_protocol::{NodeKind, Snapshot, WindowKind};
 use std::sync::Arc;
 
 const TREE_ROW_HEIGHT: f32 = 26.0;
@@ -50,7 +50,6 @@ impl Render for HierarchyTreePanel {
             match_count,
             widest_idx,
             snapshot_arc,
-            index_arc,
             dirty_nodes,
             hover_entity,
             tree_uniform_scroll,
@@ -70,7 +69,6 @@ impl Render for HierarchyTreePanel {
             let model = {
                 let params = crate::state::tree_model::TreeBuildParams {
                     snapshot: app.snapshot.snapshot.as_deref(),
-                    snapshot_index: app.snapshot.snapshot_index.as_deref(),
                     snapshot_gen: app.snapshot.snapshot_gen,
                     collapsed_gen: app.selection.collapsed_gen,
                     collapsed_nodes: &app.selection.collapsed_nodes,
@@ -103,19 +101,12 @@ impl Render for HierarchyTreePanel {
             let breadcrumb_items: Vec<(u64, String)> = app
                 .selection
                 .selected_node_id
-                .and_then(|id| {
-                    let snap = app.snapshot.snapshot.as_ref()?;
-                    if let Some(idx) = &app.snapshot.snapshot_index {
-                        idx.node_path_with_window(snap, id)
-                    } else {
-                        snap.node_path_with_window(id)
-                    }
-                })
+                .and_then(|id| app.snapshot.snapshot.as_ref()?.node_path_with_window(id))
                 .map(|(_, chain)| {
                     chain
                         .into_iter()
                         .rev()
-                        .map(|n| (n.node_id, n.simple_name.clone()))
+                        .map(|n| (n.node_id(), n.simple_name().to_string()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -136,7 +127,6 @@ impl Render for HierarchyTreePanel {
                 match_count,
                 widest_idx,
                 app.snapshot.snapshot.clone(),
-                app.snapshot.snapshot_index.clone(),
                 Arc::clone(&app.edits.dirty_nodes),
                 app.canvas_hover.clone(),
                 app.tree_uniform_scroll.clone(),
@@ -160,7 +150,6 @@ impl Render for HierarchyTreePanel {
             let win_roots_for_list = window_root_ids.clone();
             let app_for_list = app_entity.clone();
             let snap_for_list = snapshot_arc.clone();
-            let idx_for_list = index_arc.clone();
             div()
                 .relative()
                 .flex_1()
@@ -186,7 +175,6 @@ impl Render for HierarchyTreePanel {
                                         p,
                                         item,
                                         snap,
-                                        idx_for_list.as_deref(),
                                         &row_ids_for_list,
                                         &win_roots_for_list,
                                         selected_id,
@@ -449,7 +437,6 @@ fn render_indexed_row(
     p: GlassPalette,
     item: TreeRowItem,
     snap: &Snapshot,
-    index: Option<&SnapshotIndex>,
     row_node_ids: &[u64],
     window_root_ids: &[u64],
     selected_id: Option<u64>,
@@ -467,10 +454,12 @@ fn render_indexed_row(
         let root_id = window_root_ids
             .get(w_idx)
             .copied()
-            .unwrap_or(win.root.node_id);
-        let fqcn = inspector_source::normalize_fqcn(&win.title);
+            .or_else(|| snap.window_root_id(win))
+            .unwrap_or(win.window_id);
+        let title = snap.window_title(win);
+        let fqcn = inspector_source::normalize_fqcn(title);
         return render_window_header(
-            p, w_idx, root_id, win.kind, &win.title, &fqcn, has_source, app_entity,
+            p, w_idx, root_id, win.kind, title, &fqcn, has_source, app_entity,
         )
         .into_any_element();
     }
@@ -478,11 +467,7 @@ fn render_indexed_row(
     let Some(&node_id) = row_node_ids.get(item.node_idx as usize) else {
         return div().h(px(TREE_ROW_HEIGHT)).into_any_element();
     };
-    let node = match index {
-        Some(idx) => idx.get_node(snap, node_id),
-        None => snap.find_node(node_id),
-    };
-    let Some(node) = node else {
+    let Some(node) = snap.get_node(node_id) else {
         return div().h(px(TREE_ROW_HEIGHT)).into_any_element();
     };
 
@@ -490,11 +475,11 @@ fn render_indexed_row(
         p,
         node_id,
         item.depth as usize,
-        &node.simple_name,
-        node.res_id_name.as_deref(),
-        node.fragment_name.as_deref(),
-        node.text_preview.as_deref(),
-        node.kind,
+        node.simple_name(),
+        node.res_id_name(),
+        node.fragment_name(),
+        node.text_preview(),
+        node.kind(),
         item.is_visible(),
         item.has_children(),
         item.is_collapsed(),

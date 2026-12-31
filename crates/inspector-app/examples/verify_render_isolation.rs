@@ -22,28 +22,147 @@ use inspector_app::state::render_profiler::{
 use inspector_app::state::screenshot::decode_screenshot_surface;
 use inspector_app::state::{InspectorApp, PanelMask, StatusLevel};
 use inspector_protocol::{
-    NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
-    WindowNode,
+    NO_IDX, NodeBuildInput, NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot,
+    SnapshotBuilder, WindowKind,
 };
 use std::sync::Arc;
 use std::time::Duration;
 
 fn build_500_node_snapshot() -> (Snapshot, Vec<u64>) {
     let mut node_ids = Vec::with_capacity(500);
-    let mut children = Vec::with_capacity(496);
     let mut next_id = 10u64;
+
+    let mut b = SnapshotBuilder::new("com.example.inspectordemo", 4242, 1080, 2400, 3.0);
+    let w = b.begin_window(
+        1,
+        WindowKind::Activity,
+        "com.example.inspectordemo.MainActivity",
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1080,
+            bottom: 2400,
+        },
+    );
+    let decor = b.push_node(
+        w,
+        NO_IDX,
+        0,
+        NodeBuildInput {
+            node_id: 1,
+            kind: NodeKind::XmlView,
+            class_name: "com.android.internal.policy.DecorView",
+            simple_name: "DecorView",
+            res_id_name: None,
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            visible: true,
+        },
+        Vec::new(),
+    );
+    let content = b.push_node(
+        w,
+        decor,
+        1,
+        NodeBuildInput {
+            node_id: 2,
+            kind: NodeKind::XmlView,
+            class_name: "androidx.appcompat.widget.ContentFrameLayout",
+            simple_name: "ContentFrameLayout",
+            res_id_name: Some("android:content"),
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            visible: true,
+        },
+        Vec::new(),
+    );
+    let root_container = b.push_node(
+        w,
+        content,
+        2,
+        NodeBuildInput {
+            node_id: 3,
+            kind: NodeKind::XmlView,
+            class_name: "android.widget.FrameLayout",
+            simple_name: "FrameLayout",
+            res_id_name: Some("bench_root"),
+            source_layout_res: Some("activity_bench"),
+            fragment_name: Some("com.example.BenchFragment"),
+            compose_source: None,
+            text_preview: None,
+            content_desc: None,
+            transparent_bg: false,
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1080,
+                bottom: 2400,
+            },
+            visible: true,
+        },
+        Vec::new(),
+    );
 
     for row in 0..124usize {
         let top = (row as i32) * 18;
         let bottom = (top + 16).min(2400);
-        let mut row_children = Vec::with_capacity(3);
+        let container_id = next_id;
+        next_id += 1;
+        node_ids.push(container_id);
+        let row_res = format!("row_{row}");
+        let row_idx = b.push_node(
+            w,
+            root_container,
+            3,
+            NodeBuildInput {
+                node_id: container_id,
+                kind: NodeKind::XmlView,
+                class_name: "android.widget.LinearLayout",
+                simple_name: "LinearLayout",
+                res_id_name: Some(&row_res),
+                source_layout_res: Some("activity_bench"),
+                fragment_name: None,
+                compose_source: None,
+                text_preview: None,
+                content_desc: None,
+                transparent_bg: false,
+                bounds: Rect {
+                    left: 0,
+                    top,
+                    right: 1080,
+                    bottom,
+                },
+                visible: true,
+            },
+            Vec::new(),
+        );
         for col in 0..3usize {
             let id = next_id;
             next_id += 1;
             node_ids.push(id);
             let left = (col as i32) * 340 + 16;
             let right = left + 310;
-            let props = if id == 10 {
+            let props = if id == 11 {
                 vec![
                     PropertyItem {
                         key: "width".into(),
@@ -81,150 +200,50 @@ fn build_500_node_snapshot() -> (Snapshot, Vec<u64>) {
             } else {
                 Vec::new()
             };
-            row_children.push(UiNode {
-                node_id: id,
-                kind: match col {
-                    1 => NodeKind::CustomView,
-                    2 => NodeKind::ComposeNode,
-                    _ => NodeKind::XmlView,
+            let cls = format!("com.example.widget.CellView{col}");
+            let smp = format!("CellView{col}");
+            let res_id = format!("cell_{row}_{col}");
+            let txt = format!("Row {row} Col {col}");
+            let c_idx = b.push_node(
+                w,
+                row_idx,
+                4,
+                NodeBuildInput {
+                    node_id: id,
+                    kind: match col {
+                        1 => NodeKind::CustomView,
+                        2 => NodeKind::ComposeNode,
+                        _ => NodeKind::XmlView,
+                    },
+                    class_name: &cls,
+                    simple_name: &smp,
+                    res_id_name: Some(&res_id),
+                    source_layout_res: Some("activity_bench"),
+                    fragment_name: None,
+                    compose_source: (col == 2).then_some("BenchScreen.kt:42"),
+                    text_preview: Some(&txt),
+                    content_desc: None,
+                    transparent_bg: false,
+                    bounds: Rect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    visible: true,
                 },
-                class_name: format!("com.example.widget.CellView{col}"),
-                simple_name: format!("CellView{col}"),
-                res_id_name: Some(format!("cell_{row}_{col}")),
-                source_layout_res: Some("activity_bench".into()),
-                fragment_name: None,
-                compose_source: (col == 2).then(|| "BenchScreen.kt:42".into()),
-                text_preview: Some(format!("Row {row} Col {col}")),
-                content_desc: None,
-                transparent_bg: false,
-                bounds: Rect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-                visible: true,
-                properties: props,
-                children: Vec::new(),
-            });
+                props,
+            );
+            b.finish_node(c_idx);
         }
-        let container_id = next_id;
-        next_id += 1;
-        node_ids.push(container_id);
-        children.push(UiNode {
-            node_id: container_id,
-            kind: NodeKind::XmlView,
-            class_name: "android.widget.LinearLayout".into(),
-            simple_name: "LinearLayout".into(),
-            res_id_name: Some(format!("row_{row}")),
-            source_layout_res: Some("activity_bench".into()),
-            fragment_name: None,
-            compose_source: None,
-            text_preview: None,
-            content_desc: None,
-            transparent_bg: false,
-            bounds: Rect {
-                left: 0,
-                top,
-                right: 1080,
-                bottom,
-            },
-            visible: true,
-            properties: Vec::new(),
-            children: row_children,
-        });
+        b.finish_node(row_idx);
     }
 
-    let root_container = UiNode {
-        node_id: 3,
-        kind: NodeKind::XmlView,
-        class_name: "android.widget.FrameLayout".into(),
-        simple_name: "FrameLayout".into(),
-        res_id_name: Some("bench_root".into()),
-        source_layout_res: Some("activity_bench".into()),
-        fragment_name: Some("com.example.BenchFragment".into()),
-        compose_source: None,
-        text_preview: None,
-        content_desc: None,
-        transparent_bg: false,
-        bounds: Rect {
-            left: 0,
-            top: 0,
-            right: 1080,
-            bottom: 2400,
-        },
-        visible: true,
-        properties: Vec::new(),
-        children,
-    };
-    let content = UiNode {
-        node_id: 2,
-        kind: NodeKind::XmlView,
-        class_name: "androidx.appcompat.widget.ContentFrameLayout".into(),
-        simple_name: "ContentFrameLayout".into(),
-        res_id_name: Some("android:content".into()),
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: None,
-        content_desc: None,
-        transparent_bg: false,
-        bounds: Rect {
-            left: 0,
-            top: 0,
-            right: 1080,
-            bottom: 2400,
-        },
-        visible: true,
-        properties: Vec::new(),
-        children: vec![root_container],
-    };
-    let decor = UiNode {
-        node_id: 1,
-        kind: NodeKind::XmlView,
-        class_name: "com.android.internal.policy.DecorView".into(),
-        simple_name: "DecorView".into(),
-        res_id_name: None,
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: None,
-        content_desc: None,
-        transparent_bg: false,
-        bounds: Rect {
-            left: 0,
-            top: 0,
-            right: 1080,
-            bottom: 2400,
-        },
-        visible: true,
-        properties: Vec::new(),
-        children: vec![content],
-    };
-
-    let snap = Snapshot {
-        package_name: "com.example.inspectordemo".into(),
-        pid: 4242,
-        screen_width: 1080,
-        screen_height: 2400,
-        density: 3.0,
-        read_only_mode: false,
-        truncated: false,
-        dirty_node_ids: Vec::new(),
-        windows: vec![WindowNode {
-            window_id: 1,
-            kind: WindowKind::Activity,
-            title: "com.example.inspectordemo.MainActivity".into(),
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 1080,
-                bottom: 2400,
-            },
-            root: decor,
-        }],
-    };
-    (snap, node_ids)
+    b.finish_node(root_container);
+    b.finish_node(content);
+    b.finish_node(decor);
+    b.end_window(w);
+    (b.build(), node_ids)
 }
 
 fn build_synthetic_nv12_surface() -> Arc<inspector_app::state::screenshot::ScreenshotSurface> {
@@ -337,7 +356,7 @@ fn main() {
             let app_view = cx.new(|cx| InspectorApp::new_offline(window, cx));
             app_view.update(cx, |this, cx| {
                 this.install_synthetic_workspace(snap_for_win, Some(surf_for_win.clone()), window, cx);
-                this.select_node(10, window, cx);
+                this.select_node(11, window, cx);
             });
 
             let root = cx.new(|cx| Root::new(app_view.clone(), window, cx));

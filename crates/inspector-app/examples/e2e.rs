@@ -10,7 +10,7 @@ use inspector_adb::{
     ConnectionMode, InspectorSession, ProcessInfo, SessionEvent, list_devices, list_processes,
     run_adb,
 };
-use inspector_protocol::{NodeKind, PROTOCOL_VERSION, PropertyValue, Snapshot, UiNode};
+use inspector_protocol::{NodeKind, NodeRef, PROTOCOL_VERSION, PropertyValue, Snapshot};
 use inspector_source::{SourceIndex, is_framework_class};
 use std::path::PathBuf;
 use std::thread;
@@ -217,7 +217,14 @@ fn main() {
     }
 
     let t_snap = Instant::now();
-    let (snap, shot) = session.fetch_snapshot().expect("fetch_snapshot");
+    let prog1 = session
+        .fetch_snapshot_progressive(None, true)
+        .expect("fetch_snapshot_progressive #1");
+    let tree1_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
+    let first_wire_bytes = prog1.wire_bytes;
+    let (snap, shot) = prog1
+        .into_complete(Duration::from_secs(8))
+        .expect("progressive screenshot #1");
     let first_snap_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
     assert!(!snap.windows.is_empty(), "Snapshot has 0 windows");
     assert!(
@@ -225,16 +232,14 @@ fn main() {
         "Screenshot is neither valid JPEG nor PNG ({} bytes)",
         shot.len()
     );
-    let mut nodes = Vec::new();
-    for w in &snap.windows {
-        collect_nodes(&w.root, &mut nodes);
-    }
+    let nodes: Vec<NodeRef<'_>> = snap.iter_nodes().collect();
     assert!(
-        nodes.iter().all(|n| n.properties.is_empty()),
+        nodes.iter().all(|n| n.properties().is_empty()),
         "Skeleton GetSnapshot should omit properties on all nodes when property_node_id is None"
     );
     println!(
-        "[4] Skeleton Snapshot OK in {first_snap_ms:.1}ms: {} windows, {} nodes, screen {}x{} @{}x, shot={}KB",
+        "[4] Wire v2 Progressive Snapshot OK (wire_v2={}): tree={tree1_ms:.1}ms ({first_wire_bytes}B), full={first_snap_ms:.1}ms, {} windows, {} nodes, screen {}x{} @{}x, shot={}KB",
+        session.is_wire_v2(),
         snap.windows.len(),
         nodes.len(),
         snap.screen_width,
@@ -243,22 +248,48 @@ fn main() {
         shot.len() / 1024
     );
 
-    let compose_nodes: Vec<&&UiNode> = nodes
+    // 3b. Verify DeltaSnapshot on 2nd consecutive Wire v2 snapshot
+    if session.is_wire_v2() {
+        let t_delta = Instant::now();
+        let prog_delta = session
+            .fetch_snapshot_progressive(None, false)
+            .expect("fetch_snapshot_progressive delta");
+        let delta_ms = t_delta.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[4a] Wire v2 DeltaSnapshot OK in {delta_ms:.1}ms: used_delta={}, wire_bytes={}B (vs full {}B), nodes={}",
+            prog_delta.used_delta,
+            prog_delta.wire_bytes,
+            first_wire_bytes,
+            prog_delta.snapshot.nodes.len()
+        );
+        assert!(
+            prog_delta.used_delta,
+            "Expected second Wire v2 snapshot to use DeltaSnapshot"
+        );
+        assert_eq!(
+            prog_delta.snapshot.windows.len(),
+            snap.windows.len(),
+            "DeltaSnapshot window count mismatch"
+        );
+    }
+
+    let compose_nodes: Vec<NodeRef<'_>> = nodes
         .iter()
-        .filter(|n| n.kind == NodeKind::ComposeNode)
+        .copied()
+        .filter(|n| n.kind() == NodeKind::ComposeNode)
         .collect();
     if !compose_nodes.is_empty() {
         let named = compose_nodes
             .iter()
-            .filter(|n| n.simple_name != "ComposeNode")
+            .filter(|n| n.simple_name() != "ComposeNode")
             .count();
         let with_text = compose_nodes
             .iter()
-            .filter(|n| n.text_preview.is_some())
+            .filter(|n| n.text_preview().is_some())
             .count();
         let with_tag = compose_nodes
             .iter()
-            .filter(|n| n.res_id_name.is_some())
+            .filter(|n| n.res_id_name().is_some())
             .count();
         println!(
             "[4b] Compose nodes: total={}, named={}, with_text={}, with_test_tag={}",
@@ -270,7 +301,10 @@ fn main() {
         for n in compose_nodes.iter().take(25) {
             println!(
                 "     compose: {} id={:?} text={:?} src={:?}",
-                n.simple_name, n.res_id_name, n.text_preview, n.compose_source
+                n.simple_name(),
+                n.res_id_name(),
+                n.text_preview(),
+                n.compose_source()
             );
         }
         assert!(
@@ -294,7 +328,7 @@ fn main() {
     // On-demand GetNodeProperties latency
     let t_props = Instant::now();
     let sample_props = session
-        .fetch_node_properties(nodes[0].node_id)
+        .fetch_node_properties(nodes[0].node_id())
         .expect("fetch_node_properties");
     let props_ms = t_props.elapsed().as_secs_f64() * 1000.0;
     assert!(
@@ -354,11 +388,13 @@ fn main() {
 
     let pick_target = nodes
         .iter()
-        .find(|n| is_on_screen(n, &snap) && n.res_id_name.is_some() && n.children.is_empty())
-        .or_else(|| nodes.iter().find(|n| is_on_screen(n, &snap)))
+        .copied()
+        .find(|&n| is_on_screen(n, &snap) && n.res_id_name().is_some() && !n.has_children())
+        .or_else(|| nodes.iter().copied().find(|&n| is_on_screen(n, &snap)))
         .expect("No visible on-screen node found");
-    let cx = (pick_target.bounds.left + pick_target.bounds.right) / 2;
-    let cy = (pick_target.bounds.top + pick_target.bounds.bottom) / 2;
+    let pb = pick_target.bounds();
+    let cx = (pb.left + pb.right) / 2;
+    let cy = (pb.top + pb.bottom) / 2;
     assert!(
         snap.hit_test(cx, cy).is_some(),
         "hit_test({cx}, {cy}) returned None"
@@ -367,7 +403,7 @@ fn main() {
 
     // 4. Read-only Guard (`res_id`)
     let ro_err = session.set_property(
-        pick_target.node_id,
+        pick_target.node_id(),
         "res_id",
         PropertyValue::String("hacked".into()),
     );
@@ -411,21 +447,22 @@ fn main() {
     }
 
     if !args.quick {
-        // 5. Live Property Mutation & Exact Reset (XML View)
+        // 5. Live Property Mutation & Exact Reset (XML View) + Compound SetPropertyAndSync
         let mut_target = nodes
             .iter()
-            .find(|n| {
+            .copied()
+            .find(|&n| {
                 is_on_screen(n, &snap)
-                    && n.kind != NodeKind::ComposeNode
+                    && n.kind() != NodeKind::ComposeNode
                     && session
-                        .fetch_node_properties(n.node_id)
+                        .fetch_node_properties(n.node_id())
                         .ok()
                         .is_some_and(|ps| ps.iter().any(|p| p.key == "alpha" && p.editable))
             })
             .expect("No mutable View node found");
         verify_mutations_and_reset(
             &session,
-            mut_target.node_id,
+            mut_target.node_id(),
             &[
                 ("alpha", PropertyValue::Float(0.45)),
                 ("padding_left", PropertyValue::Int(24)),
@@ -434,23 +471,60 @@ fn main() {
         );
         println!("[7] Live mutation + single-node reset verified");
 
+        // 5a. Compound SetPropertyAndSync (single Wire v2 round-trip edit + Delta/Full tree + shot)
+        let t_sync_edit = Instant::now();
+        let (sync_snap, sync_shot, sync_delta) = session
+            .set_property_and_sync(
+                mut_target.node_id(),
+                "alpha",
+                PropertyValue::Float(0.65),
+                true,
+            )
+            .expect("set_property_and_sync");
+        let sync_edit_ms = t_sync_edit.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            is_valid_image(&sync_shot),
+            "SetPropertyAndSync screenshot invalid"
+        );
+        let synced_alpha = sync_snap
+            .node_properties(mut_target.node_id())
+            .iter()
+            .find(|p| p.key == "alpha")
+            .map(|p| &p.value);
+        assert_eq!(
+            synced_alpha,
+            Some(&PropertyValue::Float(0.65)),
+            "SetPropertyAndSync must return updated node properties in the same round-trip"
+        );
+        assert_eq!(
+            session
+                .reset_property(mut_target.node_id(), "alpha")
+                .expect("reset alpha after SetPropertyAndSync"),
+            1
+        );
+        println!(
+            "[7a] Compound SetPropertyAndSync verified in {sync_edit_ms:.1}ms (delta={sync_delta}, shot={}KB)",
+            sync_shot.len() / 1024
+        );
+
         // 5b. Native Single-Property Reset (`ResetProperty`) preserving sibling edits
-        verify_single_property_reset(&session, mut_target.node_id);
+        verify_single_property_reset(&session, mut_target.node_id());
         println!("[7b] Native ResetProperty single-property restore verified");
 
         // 6. Optional CustomView Mutation
         if let Some(custom) = nodes
             .iter()
-            .find(|n| n.kind == NodeKind::CustomView && is_on_screen(n, &snap))
+            .copied()
+            .find(|&n| n.kind() == NodeKind::CustomView && is_on_screen(n, &snap))
         {
             verify_mutations_and_reset(
                 &session,
-                custom.node_id,
+                custom.node_id(),
                 &[("scale_x", PropertyValue::Float(1.08))],
             );
             println!(
                 "[8] CustomView mutation + reset verified ({})",
-                custom.simple_name
+                custom.simple_name()
             );
         }
 
@@ -466,9 +540,9 @@ fn main() {
             let idx_ms = t_idx.elapsed().as_secs_f64() * 1000.0;
             let t_res = Instant::now();
             let mut resolved = 0usize;
-            for n in nodes
+            for &n in nodes
                 .iter()
-                .filter(|n| n.res_id_name.is_some() || !is_framework_class(&n.class_name))
+                .filter(|n| n.res_id_name().is_some() || !is_framework_class(n.class_name()))
                 .take(10)
             {
                 if idx.resolve_node_source(n, None).is_some() {
@@ -492,17 +566,19 @@ fn main() {
     if let Some(tap_id) = &args.tap_id {
         let btn = nodes
             .iter()
-            .find(|n| n.res_id_name.as_deref() == Some(tap_id.as_str()) && is_on_screen(n, &snap))
+            .copied()
+            .find(|&n| n.res_id_name() == Some(tap_id.as_str()) && is_on_screen(n, &snap))
             .unwrap_or_else(|| {
                 eprintln!(
                     "error: --tap-id '{tap_id}' not found among {} visible on-screen nodes",
-                    nodes.iter().filter(|n| is_on_screen(n, &snap)).count()
+                    nodes.iter().filter(|&&n| is_on_screen(n, &snap)).count()
                 );
                 std::process::exit(1);
             });
         while event_rx.try_recv().is_ok() {}
-        let tx = (btn.bounds.left + btn.bounds.right) / 2;
-        let ty = (btn.bounds.top + btn.bounds.bottom) / 2;
+        let bb = btn.bounds();
+        let tx = (bb.left + bb.right) / 2;
+        let ty = (bb.top + bb.bottom) / 2;
         run_adb(&[
             "-s",
             &dev.serial,
@@ -780,19 +856,13 @@ fn is_valid_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\xFF\xD8\xFF") || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
-fn collect_nodes<'a>(node: &'a UiNode, out: &mut Vec<&'a UiNode>) {
-    out.push(node);
-    for c in &node.children {
-        collect_nodes(c, out);
-    }
-}
-
-fn is_on_screen(n: &UiNode, snap: &Snapshot) -> bool {
-    n.visible
-        && n.bounds.width() > 20
-        && n.bounds.height() > 20
-        && n.bounds.left >= 0
-        && n.bounds.top >= 0
-        && n.bounds.right <= snap.screen_width
-        && n.bounds.bottom <= snap.screen_height
+fn is_on_screen(n: NodeRef<'_>, snap: &Snapshot) -> bool {
+    let b = n.bounds();
+    n.visible()
+        && b.width() > 20
+        && b.height() > 20
+        && b.left >= 0
+        && b.top >= 0
+        && b.right <= snap.screen_width
+        && b.bottom <= snap.screen_height
 }

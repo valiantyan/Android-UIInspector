@@ -411,7 +411,7 @@ impl InspectorApp {
                 self.snapshot
                     .snapshot
                     .as_ref()
-                    .map(|s| s.package_name.clone())
+                    .map(|s| s.package_name().to_string())
             })
             .or_else(|| self.session.last_connected_pkg.clone())
     }

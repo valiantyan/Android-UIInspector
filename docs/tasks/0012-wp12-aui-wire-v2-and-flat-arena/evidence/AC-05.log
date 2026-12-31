@@ -1,0 +1,48 @@
+[e2e-project] step=wp12-pfgm00-desktop-e2e-regression mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/desktop-inspector.e2e.ts tests/wp02-desktop-fixes.e2e.ts tests/wp09-render-isolation.e2e.ts tests/wp11-registry-and-self-healing.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp12-pfgm00-desktop-e2e-regression-11w21jvm
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cabf-9310-73d4-98ba-f62b05117b11 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 1.49s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.48s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.76s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.70s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.95s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.79s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 2.03s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 2.48s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 1.92s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 2.37s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.65s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=129ms, 5x refresh=[115,115,116,118,123]ms (median=116ms), filter=132ms, target_pss=96312KB->116251KB, host_rss=118288KB->150944KB (delta=32656KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 3.00s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 24.61s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 2.62s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 2.70s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 2.82s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 8.14s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > Click-to-Edit keeps idle properties as static pills, activates single input on click, cancels on Esc, commits live pixel delta on Enter, and resets cleanly 2.74s
+stderr | |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+stdout | |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state
+[WP-09 E2E] Network window reuse latency = 1.98 ms
+[WP-09 E2E] ADB window reuse latency = 2.71 ms
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state 4.86s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > keeps canvas/tree high-frequency hover, ColorReadoutBadge, and deferred toolbar popovers responsive and unclipped 2.99s
+ ✓ |desktop| tests/wp09-render-isolation.e2e.ts (3 tests) 10.60s
+   ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts > WP-11 DeviceRegistry, Smart Socket command runner, and SessionSupervisor self-healing > auto-heals workspace session and refreshes snapshot after unexpected live-process disconnect 2.26s
+   ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts > WP-11 DeviceRegistry, Smart Socket command runner, and SessionSupervisor self-healing > executes ADB Command Center Smart Socket shell command and preserves launcher registry metadata 1.94s
+ ✓ |desktop| tests/wp11-registry-and-self-healing.e2e.ts (2 tests) 4.20s
+
+ Test Files  4 passed (4)
+      Tests  20 passed (20)
+   Start at  14:18:02
+   Duration  47.70s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=20 passed=20 failed=0 flaky=0 skipped=0 interrupted=0

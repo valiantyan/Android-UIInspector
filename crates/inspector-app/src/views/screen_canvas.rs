@@ -102,7 +102,7 @@ impl Render for ScreenCanvasPanel {
 
         let selected_bounds = app
             .selected_node()
-            .map(|n| (n.bounds, n.simple_name.clone()));
+            .map(|n| (n.bounds(), n.simple_name().to_string()));
 
         let co = p.canvas_overlay;
         let bounds_overlay = app.selection.show_all_bounds.then(|| {
@@ -185,18 +185,13 @@ impl Render for ScreenCanvasPanel {
                 let items: Vec<_> = ids
                     .iter()
                     .filter_map(|&nid| {
-                        let n = if let Some(idx) = &app.snapshot.snapshot_index {
-                            idx.get_node(snap, nid)?
-                        } else {
-                            snap.find_node(nid)?
-                        };
+                        let n = snap.get_node(nid)?;
                         let can_hide_node =
-                            can_hide_views && n.kind != inspector_protocol::NodeKind::ComposeNode;
+                            can_hide_views && n.kind() != inspector_protocol::NodeKind::ComposeNode;
                         let label = n
-                            .res_id_name
-                            .as_deref()
-                            .map(|id| format!("{} @id/{id}", n.simple_name))
-                            .unwrap_or_else(|| n.simple_name.clone());
+                            .res_id_name()
+                            .map(|id| format!("{} @id/{id}", n.simple_name()))
+                            .unwrap_or_else(|| n.simple_name().to_string());
                         let hover_item = hover_for_stack.clone();
                         let app_select = app_entity.clone();
                         let app_hide = app_entity.clone();

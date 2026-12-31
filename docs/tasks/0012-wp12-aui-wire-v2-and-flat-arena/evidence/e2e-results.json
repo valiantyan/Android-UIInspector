@@ -1,0 +1,43 @@
+{
+  "runner": "command+desktop+probe",
+  "command": "./scripts/e2e-project.sh docs/tasks/0012-wp12-aui-wire-v2-and-flat-arena",
+  "executed_at": "2026-12-31T06:19:18Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Release 模式 CountingAlloc 微基准与 500 轮随机树增删改移 Fuzz 全绿：1,500 节点二进制骨架解码堆分配 <= 10 次、解码 < 0.2 ms、Drop < 5 µs，500 轮随机变更严格满足 apply_delta(base) == full_snapshot"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "inspector-adb 离线单测全绿（47/47）：13.6 MB/s 限速混合压测下 GetNodeProperties P99 < 6 ms 且单次超时发 12B CancelReq 零误断连，v1 老探针平滑回落 JSON 线协议，v2 握手升级 MuxClient + 渐进 Delta + CancelReq 全部通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Host-JVM AgentPureSelfTest（457 断言）产出真实 Wire v2 全量/Delta/32 KiB 多路复用分片/CancelReq 二进制夹具，并经 Rust 全量工作区单测反向全字段解码校验通过"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测 Wire v2 探针 E2E 全绿：验证 protocol_version=2 握手、渐进树图交付、DeltaSnapshot 增量生效与 SetPropertyAndSync 单轮热改同步"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "物理真机 PFGM00（com.example.inspectordemo）实测通过 4 套核心桌面 E2E 回归（20/20：desktop-inspector / wp02-desktop-fixes / wp09-render-isolation / wp11-registry-and-self-healing），平铺 Arena 与渐进树图交付零回归"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "./scripts/build-agent.sh 重建三架构 16KB 对齐零 @plt .so 与 aui_agent.dex 且 CI=true ./scripts/check-project.sh (--locked) 全绿：ADR-0008 替代 ADR-0003、架构与不变量文档同步、版本 3.4.1、Cargo.lock 零新增外部 crate、全仓生产文件 < 1,000 行"
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 use crate::index::{
     SourceIndex, is_layout_dir, is_main_source_set, is_primary_layout_dir, strip_xml_comments,
 };
-use inspector_protocol::{NodeKind, UiNode};
+use inspector_protocol::{NodeKind, NodeSourceRef};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -43,11 +43,11 @@ pub fn normalize_fqcn(raw: &str) -> String {
 }
 
 impl SourceIndex {
-    /// Resolves the best matching local source file and 1-based line number for a `UiNode`,
+    /// Resolves the best matching local source file and 1-based line number for a node,
     /// using optional `owner_fqcn` (enclosing Activity/Fragment) for multi-module disambiguation.
-    pub fn resolve_node_source(
+    pub fn resolve_node_source<'a>(
         &self,
-        node: &UiNode,
+        node: impl Into<NodeSourceRef<'a>>,
         owner_fqcn: Option<&str>,
     ) -> Option<SourceLocation> {
         self.resolve_node_source_with_ancestors(node, &[], owner_fqcn)
@@ -55,12 +55,13 @@ impl SourceIndex {
 
     /// Resolves source location for `node`, falling back up `ancestors` (nearest parent first)
     /// when `node` originates from a third-party/framework AAR layout not present locally.
-    pub fn resolve_node_source_with_ancestors(
+    pub fn resolve_node_source_with_ancestors<'a>(
         &self,
-        node: &UiNode,
-        ancestors: &[&UiNode],
+        node: impl Into<NodeSourceRef<'a>>,
+        ancestors: &[NodeSourceRef<'a>],
         owner_fqcn: Option<&str>,
     ) -> Option<SourceLocation> {
+        let node = node.into();
         let module_hint = owner_fqcn.and_then(|fqcn| self.module_prefix_for_fqcn(fqcn));
 
         // 1. Compose nodes resolve direct compose_source / testTag, then backtrack ancestors
@@ -71,7 +72,7 @@ impl SourceIndex {
             {
                 return Some(loc);
             }
-            for anc in ancestors {
+            for &anc in ancestors {
                 if anc.kind == NodeKind::ComposeNode {
                     if let Some(mut loc) =
                         self.resolve_compose_node_direct(anc, module_hint.as_deref(), owner_fqcn)
@@ -85,9 +86,8 @@ impl SourceIndex {
                     loc.reason = format!(
                         "外层 View {} ({})",
                         anc.res_id_name
-                            .as_deref()
                             .map(|id| format!("@id/{id}"))
-                            .unwrap_or_else(|| anc.simple_name.clone()),
+                            .unwrap_or_else(|| anc.simple_name.to_string()),
                         loc.reason
                     );
                     return Some(loc);
@@ -108,17 +108,16 @@ impl SourceIndex {
         }
 
         // 3. Ancestor fallback for third-party/AAR internal widgets (e.g. Material BottomNavigation item)
-        let missing_layout_hint = node.source_layout_res.as_deref();
-        for anc in ancestors {
+        let missing_layout_hint = node.source_layout_res;
+        for &anc in ancestors {
             if let Some(mut loc) = self.resolve_view_node_direct(anc, module_hint.as_deref(), None)
             {
                 if let Some(missing) = missing_layout_hint {
                     loc.reason = format!(
                         "第三方/系统布局 {missing}.xml 本地未找到，已定位父控件 {} ({})",
                         anc.res_id_name
-                            .as_deref()
                             .map(|id| format!("@id/{id}"))
-                            .unwrap_or_else(|| anc.simple_name.clone()),
+                            .unwrap_or_else(|| anc.simple_name.to_string()),
                         loc.reason
                     );
                 }
@@ -131,7 +130,7 @@ impl SourceIndex {
             && !is_framework_class(&normalize_fqcn(owner))
             && let Some(mut loc) = self.resolve_class_fqcn(owner, "Page")
         {
-            if let Some(res_id) = node.res_id_name.as_deref()
+            if let Some(res_id) = node.res_id_name
                 && !res_id.starts_with("android:")
                 && let Some(usage_line) = find_resource_id_usage_line(&loc.path, res_id)
             {
@@ -146,39 +145,38 @@ impl SourceIndex {
 
     fn resolve_view_node_direct(
         &self,
-        node: &UiNode,
+        node: NodeSourceRef<'_>,
         module_hint: Option<&Path>,
         owner_fqcn: Option<&str>,
     ) -> Option<SourceLocation> {
-        if let Some(layout_res) = node.source_layout_res.as_deref()
+        if let Some(layout_res) = node.source_layout_res
             && !layout_res.starts_with("android:")
-            && let Some(loc) =
-                self.resolve_xml_layout(layout_res, node.res_id_name.as_deref(), module_hint)
+            && let Some(loc) = self.resolve_xml_layout(layout_res, node.res_id_name, module_hint)
         {
             return Some(loc);
         }
 
-        if let Some(res_id) = node.res_id_name.as_deref()
+        if let Some(res_id) = node.res_id_name
             && !res_id.starts_with("android:")
             && let Some(loc) = self.resolve_xml_by_id(res_id, module_hint)
         {
             return Some(loc);
         }
 
-        if let Some(frag) = node.fragment_name.as_deref()
+        if let Some(frag) = node.fragment_name
             && let Some(loc) = self.resolve_class_fqcn(frag, "Fragment")
         {
             return Some(loc);
         }
 
-        if !is_framework_class(&node.class_name)
-            && let Some(loc) = self.resolve_class_fqcn(&node.class_name, "Class")
+        if !is_framework_class(node.class_name)
+            && let Some(loc) = self.resolve_class_fqcn(node.class_name, "Class")
         {
             return Some(loc);
         }
 
         if let Some(owner) = owner_fqcn
-            && let Some(res_id) = node.res_id_name.as_deref()
+            && let Some(res_id) = node.res_id_name
             && !res_id.starts_with("android:")
             && let Some(mut loc) = self.resolve_class_fqcn(owner, "Page")
             && let Some(usage_line) = find_resource_id_usage_line(&loc.path, res_id)
@@ -345,16 +343,16 @@ impl SourceIndex {
 
     fn resolve_compose_node_direct(
         &self,
-        node: &UiNode,
+        node: NodeSourceRef<'_>,
         module_hint: Option<&Path>,
         owner_fqcn: Option<&str>,
     ) -> Option<SourceLocation> {
-        if let Some(src) = node.compose_source.as_deref()
+        if let Some(src) = node.compose_source
             && let Some(loc) = self.resolve_compose_source(src, module_hint)
         {
             return Some(loc);
         }
-        if let Some(tag) = node.res_id_name.as_deref()
+        if let Some(tag) = node.res_id_name
             && let Some(loc) = self.resolve_compose_test_tag(tag, owner_fqcn, module_hint)
         {
             return Some(loc);
@@ -503,7 +501,10 @@ impl SourceIndex {
 }
 
 /// Convenience one-shot wrapper for callers without a cached `SourceIndex`.
-pub fn resolve_node_source(project_root: &Path, node: &UiNode) -> Option<SourceLocation> {
+pub fn resolve_node_source<'a>(
+    project_root: &Path,
+    node: impl Into<NodeSourceRef<'a>>,
+) -> Option<SourceLocation> {
     if !project_root.is_dir() {
         return None;
     }

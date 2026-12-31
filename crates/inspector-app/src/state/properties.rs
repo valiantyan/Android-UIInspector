@@ -1,4 +1,4 @@
-use super::snapshot::fetch_snapshot_with_selected_props;
+use super::snapshot::{fetch_snapshot_with_selected_props, set_property_and_sync_prepared};
 use super::{ActivePropertyEditor, EditDiffRecord, InspectorApp, PanelMask, StatusLevel};
 use gpui::{AppContext as _, Context, Focusable, Window};
 use gpui_component::input::{InputEvent, InputState};
@@ -13,13 +13,12 @@ pub(crate) fn resolve_property_edit_origin(
     node_id: u64,
     key: &str,
 ) -> Option<(String, PropertyValue)> {
-    let node = snap?.find_node(node_id)?;
+    let node = snap?.get_node(node_id)?;
     let label = node
-        .res_id_name
-        .as_deref()
-        .map(|id| format!("{} @id/{id}", node.simple_name))
-        .unwrap_or_else(|| node.simple_name.clone());
-    if let Some(prop) = node.properties.iter().find(|p| p.key == key) {
+        .res_id_name()
+        .map(|id| format!("{} @id/{id}", node.simple_name()))
+        .unwrap_or_else(|| node.simple_name().to_string());
+    if let Some(prop) = node.properties().iter().find(|p| p.key == key) {
         return Some((label, prop.value.clone()));
     }
     if let Some(cached) = prop_cache.get(&node_id)
@@ -27,10 +26,14 @@ pub(crate) fn resolve_property_edit_origin(
     {
         return Some((label, prop.value.clone()));
     }
-    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible`
+    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible()`
     // so Hit Stack quick-hide always lands in the Diff Drawer and supports single-property restore.
     if key == "visibility" {
-        let orig = if node.visible { "VISIBLE" } else { "INVISIBLE" };
+        let orig = if node.visible() {
+            "VISIBLE"
+        } else {
+            "INVISIBLE"
+        };
         return Some((label, PropertyValue::String(orig.to_string())));
     }
     None
@@ -238,7 +241,7 @@ impl InspectorApp {
         let Some(prop) = self
             .selected_node()
             .and_then(|n| {
-                n.properties
+                n.properties()
                     .iter()
                     .find(|p| p.key == active_key && p.editable)
             })
@@ -307,7 +310,7 @@ impl InspectorApp {
         if !is_active_key {
             if let Some(prop) = self
                 .selected_node()
-                .and_then(|n| n.properties.iter().find(|p| p.key == key && p.editable))
+                .and_then(|n| n.properties().iter().find(|p| p.key == key && p.editable))
                 .cloned()
             {
                 self.activate_property_editor(node_id, &prop, window, cx);
@@ -459,6 +462,15 @@ impl InspectorApp {
         self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
 
         let task = cx.background_executor().spawn(async move {
+            if session.is_wire_v2() {
+                if seq_counter.load(Ordering::Acquire) != seq {
+                    let _ = session.set_property(node_id, &key, value)?;
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let prepared =
+                    set_property_and_sync_prepared(&session, node_id, &key, value, true)?;
+                return Ok(Some(prepared));
+            }
             let _ = session.set_property(node_id, &key, value)?;
             if seq_counter.load(Ordering::Acquire) != seq {
                 return Ok::<_, std::io::Error>(None);
@@ -851,47 +863,42 @@ mod tests {
 
     #[test]
     fn records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup() {
-        use inspector_protocol::{NodeKind, Rect, UiNode, WindowKind, WindowNode};
+        use inspector_protocol::{
+            NO_IDX, NodeBuildInput, NodeKind, Rect, SnapshotBuilder, WindowKind,
+        };
 
-        let skeleton_node = UiNode {
-            node_id: 9,
-            kind: NodeKind::XmlView,
-            class_name: "android.widget.ImageView".into(),
-            simple_name: "ImageView".into(),
-            res_id_name: Some("banner".into()),
-            source_layout_res: None,
-            fragment_name: None,
-            compose_source: None,
-            text_preview: None,
-            content_desc: None,
-            transparent_bg: false,
-            bounds: Rect {
-                left: 0,
-                top: 0,
-                right: 100,
-                bottom: 100,
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let mut builder = SnapshotBuilder::new("com.demo", 1, 1080, 2400, 3.0);
+        let win_idx = builder.begin_window(1, WindowKind::Activity, "Main", bounds);
+        let idx = builder.push_node(
+            win_idx,
+            NO_IDX,
+            0,
+            NodeBuildInput {
+                node_id: 9,
+                kind: NodeKind::XmlView,
+                class_name: "android.widget.ImageView",
+                simple_name: "ImageView",
+                res_id_name: Some("banner"),
+                source_layout_res: None,
+                fragment_name: None,
+                compose_source: None,
+                text_preview: None,
+                content_desc: None,
+                transparent_bg: false,
+                bounds,
+                visible: true,
             },
-            visible: true,
-            properties: Vec::new(),
-            children: Vec::new(),
-        };
-        let snap = Snapshot {
-            package_name: "com.demo".into(),
-            pid: 1,
-            screen_width: 1080,
-            screen_height: 2400,
-            density: 3.0,
-            read_only_mode: false,
-            truncated: false,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                kind: WindowKind::Activity,
-                title: "Main".into(),
-                bounds: skeleton_node.bounds,
-                root: skeleton_node,
-            }],
-        };
+            Vec::new(),
+        );
+        builder.finish_node(idx);
+        builder.end_window(win_idx);
+        let snap = builder.build();
 
         let prop_cache = HashMap::new();
         let origin = resolve_property_edit_origin(Some(&snap), &prop_cache, 9, "visibility");

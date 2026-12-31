@@ -7,10 +7,10 @@
 | 层级 | 路径 | 职责说明 | 允许依赖 |
 | --- | --- | --- | --- |
 | 桌面 UI 应用 | `crates/inspector-app` | GPUI 窗口生命周期、状态编排、异步事件泵、各业务视图渲染与 E2E 示例 | `inspector-adb`, `inspector-source`, `inspector-protocol` |
-| ADB 与探针会话 | `crates/inspector-adb` | Smart Socket 首查健康检查、常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推）、单 `shell:` 原子冷部署与直连重连、探针二进制内嵌与 Socket RPC 会话、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与 Smart Socket/CLI 双路径流式执行器 | `inspector-protocol` |
-| 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
-| 跨端协议模型 | `crates/inspector-protocol` | `Snapshot`（含 `truncated` 截断标志）、`UiNode`、`Rect`、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含多行 POSIX cURL 格式化、2MB 零 DOM 边界预览与 JSON 美化）、`AgentRequest`/`AgentMessage`、帧编解码与坐标命中测试 | 无内部 crate 依赖 |
-| Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`NativeBridge`、`WindowCollector`（含浮窗节点保底预算）、`FastJsonWriter`、`ViewInspector`、`ComposeInspector`、`ComposeNodeNamer`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
+| ADB 与探针会话 | `crates/inspector-adb` | Smart Socket 首查健康检查、常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推）、单 `shell:` 原子冷部署与直连重连、探针二进制内嵌、Wire v2 全双工多路复用客户端 `MuxClient`（含 32 KiB 分片、树图拆帧、Delta 基线自动恢复与非破坏性 `CancelReq`）及 v1 兼容回退 `LegacyV1Client`、logcat 实时监听、纯 ADB 只读降级、全量 ADB 命令目录与 Smart Socket/CLI 双路径流式执行器 | `inspector-protocol` |
+| 源码索引与跳转 | `crates/inspector-source` | 本地 Android 源码定位（基于 `NodeSourceRef`/`NodeSourceInfo`：Compose / XML Layout / `@+id` / Fragment / 自定义类）、IDE 唤起、`config.json` 持久化 | `inspector-protocol` |
+| 跨端协议模型 | `crates/inspector-protocol` | AUI Wire v2 12 字节多路复用分片帧与有界 `FragmentReassembler`（`frame.rs`）、72 字节 `UiNodeFlat` 连续 Arena `Snapshot`/`FlatSnapshot` 与前序 `subtree_end` O(1) 剪枝（`snapshot.rs` / `snapshot_builder.rs`）、零依赖二进制快照与 64-bit 指纹增量 `DeltaSnapshot` 编解码（`wire_v2.rs` / `wire_v2_delta.rs`）、`PropertyItem`/`PropertyValue`、`NetworkRecord`（含多行 POSIX cURL 格式化、2MB 零 DOM 边界预览与 JSON 美化）、`AgentRequest`/`AgentMessage`（含 `SetPropertyAndSync` 与 v1 兼容反序列化） | 无内部 crate 依赖 |
+| Android 端侧 Java 探针 | `agent-android/` | `AgentEntry`、`WireV2Session`、`WireV2Codec`、`MuxTransport`、`BinarySnapshotWriter`、`FlatTreeCollector`、`NativeBridge`、`WindowCollector`（含浮窗节点保底预算）、`FastJsonWriter`（v1 兼容）、`ViewInspector`、`ComposeInspector`、`ComposeNodeNamer`、`PropertyMutator`、`PageChangeObserver`、`ScreenCapturer`、`NetworkCaptureManager`、`OkHttpHook`、`UrlConnectionHook`、`FrameIo`、`NodeRegistry` | Android Framework API（无第三方依赖） |
 | Android 端侧 Native 加载器 | `agent-native/` | `jvmti_loader.c`：零 PLT、16KB 页对齐 JVMTI 入口与堆实例发现桥接，加载 `aui_agent.dex` 并启动 `AgentEntry` | JVMTI / JNI 标准头文件 |
 
 ### 硬性架构约束
@@ -28,7 +28,7 @@
 - `crates/inspector-source/src/`（源码索引与跳转层）：后台并行构建 XML `@+id` 倒排索引与惰性 `.kt` `testTag` 索引、定位 Compose（含祖先回溯）/Layout/类源码、`config.json` 原子持久化与跨平台 IDE 自动发现及唤起。
 - `crates/inspector-app/examples/{e2e,verify_render_isolation,bench_wp11}.rs`：端侧探针参数化实机冒烟入口、真实 macOS GPUI Metal 窗口渲染隔离验证示例与 WP-11 常驻发现/单 Shell 冷部署/直连自愈真机基准；桌面自动化 E2E 规范见 `docs/e2e-testing.md`。
 
-**运行时主链路**：桌面端通过 `check_adb_health` Smart Socket 首查与常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推内容哈希 `.so`/`.dex` 至 `/data/local/tmp/` 跨 App 复用）实现 `< 0.2 ms` 热发现；冷附着以单 `shell:` 完成 ABI 探测、原子只读拷贝至目标 `code_cache`（`.so` `555` / `.dex` `444`）与 `attach-agent`，并经紧凑轮询建立 `localabstract:aui_<pid>` 连接；会话意外闪断时由 `SessionSupervisor` 按 `[200, 500, 1000]ms` 退避自动恢复。端侧采集 **Skeleton Snapshot** 经 `FastJsonWriter` 与可选 Zlib 帧回传，选中节点后按需拉取 **Node Properties**；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**。
+**运行时主链路**：桌面端通过 `check_adb_health` Smart Socket 首查与常驻 `DeviceRegistry`（`host:track-devices-l` + 静态 `getprop` 缓存 + 常驻 `track-jdwp` + 后台单 `sync:` 预推内容哈希 `.so`/`.dex` 至 `/data/local/tmp/` 跨 App 复用）实现 `< 0.2 ms` 热发现；冷附着以单 `shell:` 完成 ABI 探测、原子只读拷贝至目标 `code_cache`（`.so` `555` / `.dex` `444`）与 `attach-agent`，经 `Ping("wire_v2":true)`/`Pong` 协商升级为 **AUI Wire v2**（老进程驻留 v1 探针自动回落 `LegacyV1Client`）；会话意外闪断时由 `SessionSupervisor` 按 `[200, 500, 1000]ms` 退避自动恢复。端侧 `WireV2Session` + `FlatTreeCollector` + `BinarySnapshotWriter` + `MuxTransport` 采用树图拆帧渐进交付（先发零依赖二进制骨架或 64-bit 指纹 `DeltaSnapshot` 直入桌面 72B `UiNodeFlat` Arena，再以 32 KiB 分片异步回传 `MSG_SCREENSHOT_BIN`，每片让锁给高优 `Interactive` 请求）；选中节点以单槽 Latest-Wins 拉取 **Node Properties** 并对被取代旧请求发 12B `CancelReq`，属性热改走复合 `SetPropertyAndSync`；网络层通过双层 OkHttp 代理与 `URL.handlers` 异步上报并在完成时以 **Delta Update** 覆盖 **Wire Request Headers**（详见 `docs/adr/0008-aui-wire-v2-multiplexed-binary-and-flat-arena.md`）。
 
 ## 3. 端侧构建、图标与发布产物
 

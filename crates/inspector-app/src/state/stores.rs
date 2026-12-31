@@ -7,7 +7,7 @@ use crate::views::theme::GlassThemeMode;
 use gpui::{Entity, Subscription};
 use gpui_component::input::InputState;
 use inspector_adb::{AdbHealthReport, AdbLogEntry, DeviceInfo, InspectorSession, ProcessInfo};
-use inspector_protocol::{PropertyItem, PropertyValue, Rect, Snapshot, SnapshotIndex};
+use inspector_protocol::{PropertyItem, PropertyValue, Rect, Snapshot};
 use inspector_source::{SourceConfig, SourceIndex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -235,16 +235,16 @@ pub struct SessionStore {
     pub supervisor: SessionSupervisor,
 }
 
-/// Domain Store 2: Immutable `Arc<Snapshot>` / `Arc<SnapshotIndex>`, property cache, and zero-copy
-/// screenshot surface.
+/// Domain Store 2: Immutable flat Arena `Arc<Snapshot>` (built-in `id_to_idx` & `subtree_end`),
+/// property cache, single-slot Latest-Wins `in_flight_prop_req_id`, and zero-copy screenshot surface.
 #[derive(Default)]
 pub struct SnapshotStore {
     pub snapshot: Option<Arc<Snapshot>>,
-    pub snapshot_index: Option<Arc<SnapshotIndex>>,
     pub cached_visible_rects: Arc<Vec<Rect>>,
     pub snapshot_gen: u64,
     pub prop_cache: HashMap<u64, Vec<PropertyItem>>,
     pub prop_fetch_gen: u64,
+    pub in_flight_prop_req_id: Option<u32>,
     pub cached_page_badges: Vec<PageBadge>,
     pub screenshot: Option<Arc<ScreenshotSurface>>,
 }

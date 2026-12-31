@@ -48,36 +48,36 @@ impl Render for PropertyPanel {
             .filter(|&d| d > 0.0)
             .unwrap_or(3.0);
 
-        let id_raw = node.res_id_name.clone();
+        let id_raw = node.res_id_name().map(str::to_string);
         let id_display = id_raw
             .as_deref()
             .map(|id| format!("@id/{id}"))
             .unwrap_or_else(|| "无资源 ID".into());
 
-        let w_px = node.bounds.width();
-        let h_px = node.bounds.height();
+        let node_bounds = node.bounds();
+        let w_px = node_bounds.width();
+        let h_px = node_bounds.height();
         let w_dp = (w_px as f32 / density).round() as i32;
         let h_dp = (h_px as f32 / density).round() as i32;
         let bounds_display = format!(
             "{w_dp}×{h_dp} dp ({w_px}×{h_px} px @{density:.1}x · [{}, {}])",
-            node.bounds.left, node.bounds.top
+            node_bounds.left, node_bounds.top
         );
         let bounds_copy = bounds_display.clone();
 
-        let source_hint = if let Some(cs) = &node.compose_source {
+        let source_hint = if let Some(cs) = node.compose_source() {
             Some(format!("Compose: {cs}"))
-        } else if let Some(layout) = &node.source_layout_res {
+        } else if let Some(layout) = node.source_layout_res() {
             Some(format!("Layout: {layout}.xml"))
         } else {
-            node.fragment_name
-                .as_ref()
-                .map(|frag| format!("Fragment: {frag}"))
+            node.fragment_name().map(|frag| format!("Fragment: {frag}"))
         };
 
-        let class_name_full = node.class_name.clone();
+        let node_id = node.node_id();
+        let class_name_full = node.class_name().to_string();
         let class_name_copy = class_name_full.clone();
         let is_node_dirty =
-            app.edits.dirty_nodes.contains(&node.node_id) && app.session.session.is_some();
+            app.edits.dirty_nodes.contains(&node_id) && app.session.session.is_some();
         let owner_page = app.selected_owner_page();
 
         let id_value_el = if let Some(raw_id) = id_raw {
@@ -115,7 +115,7 @@ impl Render for PropertyPanel {
             .as_ref()
             .is_some_and(|s| s.read_only_mode);
         let has_source = app.has_valid_source_root();
-        let is_framework_node = is_framework_class(&node.class_name);
+        let is_framework_node = is_framework_class(node.class_name());
         let jump_class_label = if is_framework_node {
             if has_source {
                 "跳转所属页 ↗"
@@ -127,8 +127,8 @@ impl Render for PropertyPanel {
         } else {
             "跳转类"
         };
-        let on_click_listener_cls = node
-            .properties
+        let node_props = node.properties();
+        let on_click_listener_cls = node_props
             .iter()
             .find(|prop| prop.key == "on_click_listener")
             .map(|prop| prop.value.display_text());
@@ -395,8 +395,7 @@ impl Render for PropertyPanel {
 
         let mut group_blocks = Vec::new();
         for (grp, title) in groups {
-            let items: Vec<&PropertyItem> = node
-                .properties
+            let items: Vec<&PropertyItem> = node_props
                 .iter()
                 .filter(|prop| {
                     prop.group == grp
@@ -432,7 +431,7 @@ impl Render for PropertyPanel {
                     block = block.child(spacing_grid::render_compact_spacing_grid(
                         app_entity.clone(),
                         app,
-                        node.node_id,
+                        node_id,
                         "Padding",
                         &paddings,
                         density,
@@ -443,7 +442,7 @@ impl Render for PropertyPanel {
                     block = block.child(spacing_grid::render_compact_spacing_grid(
                         app_entity.clone(),
                         app,
-                        node.node_id,
+                        node_id,
                         "Margin",
                         &margins,
                         density,
@@ -458,7 +457,7 @@ impl Render for PropertyPanel {
                 rows.push(render_property_row(
                     app_entity.clone(),
                     app,
-                    node.node_id,
+                    node_id,
                     item,
                     density,
                     cx,

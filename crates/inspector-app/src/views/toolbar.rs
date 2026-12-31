@@ -82,7 +82,7 @@ impl Render for ToolbarPanel {
                 app.snapshot
                     .snapshot
                     .as_ref()
-                    .map(|s| format!("{} (PID {})", s.package_name, s.pid))
+                    .map(|s| format!("{} (PID {})", s.package_name(), s.pid))
             })
             .unwrap_or_else(|| "未选择应用".into());
 

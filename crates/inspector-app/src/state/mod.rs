@@ -563,7 +563,6 @@ impl InspectorApp {
                         self.notify_panels(PanelMask::TREE, cx);
                     } else if let Some(parent_id) = visible_parent_id(
                         self.snapshot.snapshot.as_deref(),
-                        self.snapshot.snapshot_index.as_deref(),
                         self.selection.compact_system_tree,
                         self.selection.selected_node_id,
                         id,

@@ -24,7 +24,7 @@ impl InspectorApp {
         self.set_active_session(None, cx);
         self.event_rx = None;
         self.snapshot.snapshot = None;
-        self.snapshot.snapshot_index = None;
+        self.snapshot.in_flight_prop_req_id = None;
         self.snapshot.cached_visible_rects = Arc::new(Vec::new());
         self.snapshot.snapshot_gen = self.snapshot.snapshot_gen.wrapping_add(1);
         self.snapshot.prop_cache.clear();
@@ -251,7 +251,7 @@ impl InspectorApp {
                                 this.sync_network_history_from_session(cx);
                                 this.config.source_config.last_device_serial = Some(dev_serial);
                                 this.config.source_config.last_package_name =
-                                    Some(prepared.snapshot.package_name.clone());
+                                    Some(prepared.snapshot.package_name().to_string());
                                 this.save_source_config(cx);
                                 this.apply_prepared_snapshot(prepared, window, cx);
                                 this.session.screen = AppScreen::Workspace;
