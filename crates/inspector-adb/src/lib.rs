@@ -9,6 +9,7 @@ mod fallback;
 mod logcat;
 mod probe_deploy;
 mod session;
+mod shell_helper;
 mod transport_v1;
 mod transport_v2;
 
@@ -42,6 +43,7 @@ pub use session::{
     AttachPhaseBreakdown, ConnectionMode, InspectorSession, ProbeHandshake, SessionEvent,
     check_probe_mismatch,
 };
+pub use shell_helper::ShellSnapshotTelemetry;
 pub use transport_v2::{NodePropsHandle, ProgressiveSnapshot, ScreenshotUpdate};
 
 #[doc(hidden)]

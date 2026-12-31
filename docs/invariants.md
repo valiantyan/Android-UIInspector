@@ -19,7 +19,8 @@
 - 只读边界不可破坏：控件 ID（`res_id`）及不可变 Compose 私有状态必须明确标记 `editable = false` 并提供只读说明。
 
 ## 4. 纯 ADB 只读降级安全
-- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（`screencap` + `uiautomator`），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
+- 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（API 26+ 优先复用单一 `aui_agent.dex` 以 `uid=2000 (shell)` 独立运行 `app_process` Helper 提供 `< 100 ms` `UiAutomation` 多窗口树 + `VirtualDisplay`/`SurfaceControl` JPEG 85 与防抖只读刷新，详见 [`docs/adr/0009-shell-uid-app-process-readonly-fallback.md`](./adr/0009-shell-uid-app-process-readonly-fallback.md)），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
+- **双层无感回退与零僵尸进程**：`shell` Helper 严禁侵入目标 App 进程或依赖 Root，严禁删除 `fallback.rs` 既有 `uiautomator dump` + `screencap -p` 兜底路径；当 `VirtualDisplay`/`SurfaceControl` 遭遇 OEM `SecurityException`、不支持方法、超时或全黑帧时，必须保留高速 `UiAutomation` 树并无感回退至 `screencap | gzip -1` / `screencap -p`；当 Helper 无法启动或异常崩溃时，必须无感回退至传统 `uiautomator dump` + `screencap -p`；会话关闭或超时后 Helper 必须释放 `UiAutomation`、`VirtualDisplay`/`ImageReader` 与套接字并立即退出，严禁残留僵尸 `app_process` 或 FD 泄漏。
 
 ## 5. 源码跳转、持久化索引与配置向后兼容
 - 源码索引与增量更新（含 FSEvents 与目录重扫）必须跳过 `build/`、`.git/`、`src/test/`、`src/androidTest/` 等构建/忽略目录，防止误跳转到生成的中间文件。

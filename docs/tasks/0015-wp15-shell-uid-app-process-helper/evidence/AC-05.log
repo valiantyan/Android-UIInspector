@@ -1,0 +1,35 @@
+[e2e-project] step=wp15-device-desktop-e2e-regression mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/coverage-gaps.e2e.ts tests/desktop-inspector.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp15-device-desktop-e2e-regression-kbp9yzuw
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cb5b-18d1-77a9-ac85-8d3c0d4bdc81 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > opens SetupGuide health check page, verifies ADB health, copies brew command, rechecks, and returns to Launcher 2.07s
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > degrades gracefully to Read-Only Fallback when attaching to non-debuggable Release sample app 3.12s
+ ✓ |desktop| tests/coverage-gaps.e2e.ts (2 tests) 5.19s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 1.18s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.80s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.90s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.89s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.81s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.83s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 1.98s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 3.26s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 2.11s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 2.35s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.63s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=127ms, 5x refresh=[114,115,116,117,117]ms (median=116ms), filter=125ms, target_pss=65881KB->85183KB, host_rss=118800KB->138736KB (delta=19936KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 3.03s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 25.78s
+
+ Test Files  2 passed (2)
+      Tests  14 passed (14)
+   Start at  17:07:54
+   Duration  31.12s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=14 passed=14 failed=0 flaky=0 skipped=0 interrupted=0

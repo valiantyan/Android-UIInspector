@@ -1,0 +1,43 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0015-wp15-shell-uid-app-process-helper",
+  "executed_at": "2026-12-31T09:08:54Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "单一 aui_agent.dex 增量打包 dev/aui/shell/（无新增 DEX）且 Host-JVM AgentPureSelfTest 全绿覆盖 ShellHelper 协议、树映射、recycle()、黑帧检测、拒权降级与生命周期守卫"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "inspector-protocol 与 inspector-adb 离线单测全绿：ShellHelperClient 回环往返、VirtualDisplay 拒权回退 screencap、Helper 崩溃兜底 uiautomator、screencap | gzip -1 RGBA 转 PNG 与 Shutdown 清理"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Android 物理真机 PFGM00 连接公开 com.example.inspectordemo.release 连续 6 帧命中 shell-helper + VirtualDisplay，热帧 p50 < 100 ms，断连后 0 僵尸 ShellHelperEntry 进程"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "Android 物理真机 PFGM00 对 com.example.inspectordemo.release 触发 force_display_denied 故障注入，无感降级 screencap 返回有效 UiAutomation 树 + 有效 PNG 且 0 报错、0 僵尸进程"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "Android 物理真机 PFGM00 桌面 E2E 回归（tests/coverage-gaps.e2e.ts Release 只读降级 + tests/desktop-inspector.e2e.ts Debug 探针，仅使用公开 sample-app）全绿通过"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "ADR-0009 与 architecture.md / invariants.md 同步更新、Cargo.lock 零新增外部 crate、版本号 3.4.1、全仓生产文件 < 1,000 行且 CI=true ./scripts/check-project.sh (--locked) 全绿"
+    }
+  ]
+}
