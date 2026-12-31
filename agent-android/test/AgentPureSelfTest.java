@@ -508,10 +508,14 @@ public final class AgentPureSelfTest {
         assertTrue(NetworkCaptureManager.isBinaryContentType("application/stream+json"), "stream+json excluded");
 
         // 2. SSE response passes through in <5ms without invoking peekBody
+        // Warm up OkHttpHook and test-fixture class loading before timing so CI cold <clinit> does not skew latency.
+        FakeSseResponse fakeSseResp = new FakeSseResponse();
+        FakeSseResponseBody fakeSseBody = new FakeSseResponseBody();
+        OkHttpHook.peekResponseBodySafe(fakeSseResp, fakeSseBody, "text/event-stream; charset=utf-8", null);
         long t0 = System.nanoTime();
         NetworkCaptureManager.DecodedBody sseBody = OkHttpHook.peekResponseBodySafe(
-                new FakeSseResponse(),
-                new FakeSseResponseBody(),
+                fakeSseResp,
+                fakeSseBody,
                 "text/event-stream; charset=utf-8",
                 null
         );
