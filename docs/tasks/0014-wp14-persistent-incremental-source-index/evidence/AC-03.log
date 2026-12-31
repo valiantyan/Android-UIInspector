@@ -1,0 +1,30 @@
+[e2e-project] step=wp14-concurrency-lru-freshness-fsevents mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-source --lib tests::in_flight_deduplicates_10_concurrent_threads_and_lru_evicts_fifth_root -- --exact --nocapture; cargo test --locked -p inspector-source --lib tests::freshness_dual_verification_uses_git_fast_path_and_dir_mtime_fallback -- --exact --nocapture; cargo test --locked -p inspector-source --lib tests::macos_fsevents_incrementally_updates_create_modify_delete_and_stops_cleanly -- --exact --nocapture; echo '"'"'WP14_AC03_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/6e9f41b8d0d2a1ad/out/inspector_source-6e9f41b8d0d2a1ad)
+
+running 1 test
+test tests::in_flight_deduplicates_10_concurrent_threads_and_lru_evicts_fifth_root ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.09s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/6e9f41b8d0d2a1ad/out/inspector_source-6e9f41b8d0d2a1ad)
+
+running 1 test
+test tests::freshness_dual_verification_uses_git_fast_path_and_dir_mtime_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/6e9f41b8d0d2a1ad/out/inspector_source-6e9f41b8d0d2a1ad)
+
+running 1 test
+test tests::macos_fsevents_incrementally_updates_create_modify_delete_and_stops_cleanly ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.46s
+
+WP14_AC03_OK
+
+[e2e-project] exit_code=0

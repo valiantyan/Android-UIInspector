@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp14-200k-real-disk-release-bench",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; AUI_BENCH_200K=1 cargo test --release --locked -p inspector-source --test large_repo_bench real_disk_200k_enterprise_android_monorepo_benchmark -- --exact --nocapture; if compgen -G \"${TMPDIR:-/tmp}/aui_wp14_bench_*\" >/dev/null; then echo 'ERROR: leftover bench temp dir found' >&2; exit 1; fi; echo 'WP14_AC01_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*WP14_200K_BENCH_RESULT: files=200000)(?=[\\s\\S]*test real_disk_200k_enterprise_android_monorepo_benchmark \\.\\.\\. ok)(?=[\\s\\S]*WP14_AC01_OK)",
+      "summary": "Release 200,000 文件真实合成 Android 多模块仓库基准全绿：热启 mmap < 2.0 ms、XML ID 查询 < 0.05 ms、单文件增量 < 3.0 ms、索引常驻内存 < 25 MiB，临时目录清理干净"
+    },
+    {
+      "id": "wp14-offline-correctness-and-fast-200k-cache",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-source -- --nocapture; echo 'WP14_AC02_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*xml_scanner_indexes_inline_comment_followed_by_id_and_excludes_constraint_refs \\.\\.\\. ok)(?=[\\s\\S]*file_declares_package_reads_only_first_4kb_and_code_scanner_extracts_symbols \\.\\.\\. ok)(?=[\\s\\S]*corrupt_truncated_and_version_mismatched_cache_recovers_cleanly_without_panic \\.\\.\\. ok)(?=[\\s\\S]*\\[WP-14 Debug 200K Cache\\] files=200000)(?=[\\s\\S]*test debug_fast_200k_binary_cache_and_small_disk_repo_roundtrip \\.\\.\\. ok)(?=[\\s\\S]*WP14_AC02_OK)",
+      "summary": "离线正确性与快速 200K 二进制缓存验证全绿：同行注释后 ID、约束属性排除、4 KiB 包头读取、损坏/截断/版本错配安全恢复与 Debug 200K mmap 缓存全绿"
+    },
+    {
+      "id": "wp14-concurrency-lru-freshness-fsevents",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-source --lib tests::in_flight_deduplicates_10_concurrent_threads_and_lru_evicts_fifth_root -- --exact --nocapture; cargo test --locked -p inspector-source --lib tests::freshness_dual_verification_uses_git_fast_path_and_dir_mtime_fallback -- --exact --nocapture; cargo test --locked -p inspector-source --lib tests::macos_fsevents_incrementally_updates_create_modify_delete_and_stops_cleanly -- --exact --nocapture; echo 'WP14_AC03_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*in_flight_deduplicates_10_concurrent_threads_and_lru_evicts_fifth_root \\.\\.\\. ok)(?=[\\s\\S]*freshness_dual_verification_uses_git_fast_path_and_dir_mtime_fallback \\.\\.\\. ok)(?=[\\s\\S]*macos_fsevents_incrementally_updates_create_modify_delete_and_stops_cleanly \\.\\.\\. ok)(?=[\\s\\S]*WP14_AC03_OK)",
+      "summary": "并发去重与增量监听全绿：10 线程 in_flight 仅建库 1 次、LruCache(4) 淘汰停表、Git/目录 mtime 双校验与 macOS FSEvents 增改删实时增量及干净停止全绿"
+    },
+    {
+      "id": "wp14-device-probe-source-index-e2e",
+      "mode": "probe",
+      "ac_ids": ["AC-04"],
+      "args": ["--pkg", "com.example.inspectordemo", "--repo", "sample-app"],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*\\[10\\] SourceIndex verified.*resolved [1-9]\\d* sample nodes under sample-app)(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)",
+      "summary": "Android 物理真机 PFGM00（com.example.inspectordemo）探针 E2E 全绿，实机页面节点经 SourceIndex 在 sample-app 中准确解析"
+    },
+    {
+      "id": "wp14-device-desktop-e2e-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": [
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*15 passed)",
+      "summary": "Android 物理真机 PFGM00（com.example.inspectordemo）核心桌面 E2E 回归（15/15：desktop-inspector + wp02-desktop-fixes）全绿零回归"
+    },
+    {
+      "id": "wp14-docs-lock-and-ci-check-project",
+      "mode": "command",
+      "ac_ids": ["AC-06"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; grep -q 'idx-<hash>-v1.bin' docs/architecture.md; grep -q 'LruCache(4)' docs/architecture.md; grep -q 'idx-<hash>-v1.bin' docs/invariants.md; grep -q 'LruCache(4)' docs/invariants.md; if git diff c3c4b73 -- Cargo.lock | grep -q '^+\\[\\[package\\]\\]'; then echo 'ERROR: new external crate added to Cargo.lock' >&2; exit 1; fi; CI=true ./scripts/check-project.sh; echo 'WP14_AC06_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[4-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP14_AC06_OK)",
+      "summary": "docs/architecture.md 与 docs/invariants.md 同步更新、Cargo.lock 零新增外部 crate、版本号 3.4.1、全仓 Rust 生产文件 < 1,000 行且 CI=true ./scripts/check-project.sh (--locked) 全绿"
+    }
+  ]
+}

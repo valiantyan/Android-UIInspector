@@ -21,8 +21,10 @@
 ## 4. 纯 ADB 只读降级安全
 - 当目标进程为 Release 包、ROM 限制 `run-as`/`attach-agent` 或探针握手失败时，会话必须安全降级为 `ConnectionMode::ReadOnlyFallback`（`screencap` + `uiautomator`），并在 UI 状态栏、工具栏可点击降级原因入口与日志面板明确提示降级原因，拔线或设备离线时主动标记断连，禁止静默失败或崩溃。
 
-## 5. 源码跳转与配置向后兼容
-- 源码索引必须跳过 `build/`、`.git/` 等构建/忽略目录（依赖 `ignore::WalkBuilder`），防止误跳转到生成的中间文件。
+## 5. 源码跳转、持久化索引与配置向后兼容
+- 源码索引与增量更新（含 FSEvents 与目录重扫）必须跳过 `build/`、`.git/`、`src/test/`、`src/androidTest/` 等构建/忽略目录，防止误跳转到生成的中间文件。
+- 持久化二进制索引缓存（`idx-<hash>-v1.bin`）必须通过原子临时文件 + `rename` 落盘，且 `mmap` 加载时必须严格校验魔数、版本、头尾 CRC32 与全量段边界；任何损坏、截断或版本漂移须安全丢弃并无感重建，绝不 panic 或 UB。
+- 源码索引内存池严格有界（`LruCache(4)` + `in_flight` 并发去重），切目录、淘汰或 Drop 时须同步停止并释放 macOS FSEvents 监听流（`Stop -> Invalidate -> serial queue barrier -> Release`），严禁泄漏线程或文件描述符；所有冷扫、磁盘缓存读写、新鲜度校验与 FSEvents 增量更新必须在后台线程执行，严禁阻塞 GPUI 主线程。
 - `SourceConfig` 的 JSON 序列化字段必须带 `#[serde(default)]`，保证未来新增字段不破坏用户既有 `config.json`。
 
 ## 6. 渲染流畅度与内存安全（宿主 + 端侧）

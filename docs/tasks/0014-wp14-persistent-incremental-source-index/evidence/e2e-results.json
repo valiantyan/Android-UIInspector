@@ -1,0 +1,43 @@
+{
+  "runner": "command+desktop+probe",
+  "command": "./scripts/e2e-project.sh docs/tasks/0014-wp14-persistent-incremental-source-index",
+  "executed_at": "2026-12-31T08:46:26Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "Release 200,000 文件真实合成 Android 多模块仓库基准全绿：热启 mmap < 2.0 ms、XML ID 查询 < 0.05 ms、单文件增量 < 3.0 ms、索引常驻内存 < 25 MiB，临时目录清理干净"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "离线正确性与快速 200K 二进制缓存验证全绿：同行注释后 ID、约束属性排除、4 KiB 包头读取、损坏/截断/版本错配安全恢复与 Debug 200K mmap 缓存全绿"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "并发去重与增量监听全绿：10 线程 in_flight 仅建库 1 次、LruCache(4) 淘汰停表、Git/目录 mtime 双校验与 macOS FSEvents 增改删实时增量及干净停止全绿"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "Android 物理真机 PFGM00（com.example.inspectordemo）探针 E2E 全绿，实机页面节点经 SourceIndex 在 sample-app 中准确解析"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "Android 物理真机 PFGM00（com.example.inspectordemo）核心桌面 E2E 回归（15/15：desktop-inspector + wp02-desktop-fixes）全绿零回归"
+    },
+    {
+      "ac_id": "AC-06",
+      "status": "PASS",
+      "log": "evidence/AC-06.log",
+      "summary": "docs/architecture.md 与 docs/invariants.md 同步更新、Cargo.lock 零新增外部 crate、版本号 3.4.1、全仓 Rust 生产文件 < 1,000 行且 CI=true ./scripts/check-project.sh (--locked) 全绿"
+    }
+  ]
+}
