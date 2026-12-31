@@ -12,7 +12,6 @@
 //! (`0.00 ms`), proving GPUI's `Entity::cached(StyleRefinement)` firewall is truly active.
 
 use gpui::{AppContext as _, QuitMode};
-use gpui_component::Root;
 use image::{Rgb, RgbImage};
 use inspector_app::platform;
 use inspector_app::state::render_profiler::{
@@ -344,7 +343,6 @@ fn main() {
 
     let app = gpui_platform::application().with_quit_mode(QuitMode::Default);
     app.run(move |cx| {
-        gpui_component::init(cx);
         let mut options = platform::main_window_options(cx);
         options.kind = gpui::WindowKind::PopUp;
         options.focus = false;
@@ -359,7 +357,7 @@ fn main() {
                 this.select_node(11, window, cx);
             });
 
-            let root = cx.new(|cx| Root::new(app_view.clone(), window, cx));
+            let root = app_view.clone();
 
             // Spawn real-frame verification driver on this live Metal window
             let hover_entity = app_view.read(cx).canvas_hover.clone();

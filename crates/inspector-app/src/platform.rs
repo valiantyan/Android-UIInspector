@@ -156,10 +156,16 @@ pub fn show_and_focus_window(window: &Window) {
     // SAFETY: `ns_window_for` returns a live NSWindow pointer on the main thread.
     unsafe {
         if let Some(ns_window) = ns_window_for(window) {
+            let content_view: *mut objc2::runtime::AnyObject =
+                objc2::msg_send![ns_window, contentView];
+            if !content_view.is_null() {
+                let _: () = objc2::msg_send![content_view, setNeedsDisplay: true];
+            }
             let _: () = objc2::msg_send![
                 ns_window,
                 makeKeyAndOrderFront: std::ptr::null::<objc2::runtime::AnyObject>()
             ];
+            return;
         }
     }
     window.activate_window();
@@ -187,3 +193,69 @@ pub fn is_window_visible(window: &Window) -> bool {
 pub fn is_window_visible(_window: &Window) -> bool {
     true
 }
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct MacPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl objc2::Encode for MacPoint {
+    const ENCODING: objc2::Encoding =
+        objc2::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn window_accessibility_hit_test(
+    this: &objc2::runtime::AnyObject,
+    _cmd: objc2::runtime::Sel,
+    point: MacPoint,
+) -> *mut objc2::runtime::AnyObject {
+    // SAFETY: `this` is a valid NSWindow instance; forwarding `accessibilityHitTest:` to its
+    // AccessKit-subclassed `contentView` makes macOS `AXUIElementCopyElementAtPosition` resolve
+    // individual controls instead of stopping at `AXWindow`.
+    unsafe {
+        let content_view: *mut objc2::runtime::AnyObject = objc2::msg_send![this, contentView];
+        if content_view.is_null() {
+            std::ptr::null_mut()
+        } else {
+            objc2::msg_send![content_view, accessibilityHitTest: point]
+        }
+    }
+}
+
+/// Installs an Objective-C `accessibilityHitTest:` forwarder on the window's `NSWindow` subclass
+/// so macOS accessibility hit-testing delegates into GPUI's AccessKit-subclassed `contentView`.
+#[cfg(target_os = "macos")]
+pub fn install_accessibility_hit_test_forwarder(window: &Window) {
+    use objc2::runtime::{AnyObject, Imp, Sel};
+    use objc2::{ffi, sel};
+
+    // SAFETY: `ns_window_for` returns a live NSWindow pointer on the main thread; `class_addMethod`
+    // is idempotent once added and matches Objective-C encoding `@@:{CGPoint=dd}`.
+    unsafe {
+        let Some(ns_window) = ns_window_for(window) else {
+            return;
+        };
+        let cls = ffi::object_getClass(ns_window.cast_const()).cast_mut();
+        if cls.is_null() {
+            return;
+        }
+        let imp: Imp = std::mem::transmute::<
+            unsafe extern "C" fn(&AnyObject, Sel, MacPoint) -> *mut AnyObject,
+            Imp,
+        >(window_accessibility_hit_test);
+        let _ = ffi::class_addMethod(
+            cls,
+            sel!(accessibilityHitTest:),
+            imp,
+            c"@@:{CGPoint=dd}".as_ptr(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_accessibility_hit_test_forwarder(_window: &Window) {}

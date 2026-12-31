@@ -16,6 +16,7 @@ pub mod status_bar;
 pub mod theme;
 pub mod toolbar;
 mod toolbar_popovers;
+pub mod ui;
 
 pub use crate::platform::window_kind_label;
 

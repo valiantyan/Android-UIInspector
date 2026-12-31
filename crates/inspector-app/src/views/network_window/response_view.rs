@@ -9,12 +9,12 @@ use super::json_tree::{
 };
 use super::store::{CachedCurlPreview, CachedResponseBody, CurlPreviewRow};
 use crate::views::theme::{GlassPalette, GlassRadius, GlassType, MONO_FONT};
+use crate::views::ui::{ScrollableElement as _, ScrollbarAxis};
 use gpui::{
     AnyElement, Entity, FontWeight, InteractiveElement, IntoElement, ListHorizontalSizingBehavior,
     ParentElement, Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
-use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_protocol::{CurlDisplayLine, NetworkRecord, format_byte_size};
 use std::sync::Arc;
 

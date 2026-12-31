@@ -28,22 +28,22 @@ pub use stores::{
 };
 
 use crate::views;
+use crate::views::adb_window::AdbWindowView;
 use crate::views::canvas_overlay::{CanvasHoverOverlay, CanvasOverlayGeometry, ColorReadoutBadge};
 use crate::views::hierarchy_tree::HierarchyTreePanel;
+use crate::views::network_window::NetworkWindowView;
 use crate::views::optimistic_overlay::OptimisticCanvasOverlay;
 use crate::views::property_panel::PropertyPanel;
 use crate::views::screen_canvas::ScreenCanvasPanel;
 use crate::views::status_bar::{STATUS_BAR_HEIGHT_PX, StatusBarPanel};
 use crate::views::theme::{GlassPalette, GlassThemeMode, apply_gpui_theme};
 use crate::views::toolbar::{TOOLBAR_HEIGHT_PX, ToolbarPanel};
+use crate::views::ui::{InputEvent, InputState, h_resizable, resizable_panel};
 use gpui::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, Styled,
     Subscription, UniformListScrollHandle, Window, WindowHandle, div, px,
 };
-use gpui_component::Root;
-use gpui_component::input::{InputEvent, InputState};
-use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
     AdbLogEntry, ConnectionMode, DeviceRegistry, DeviceRegistryEvent, InspectorSession, LogLevel,
     LogcatWatcher, SessionEvent, set_custom_adb_path,
@@ -86,11 +86,11 @@ pub struct InspectorApp {
     pub network_version: u64,
     pub network_session_epoch: u64,
     pub network_signal: Entity<NetworkSignal>,
-    pub network_window: Option<WindowHandle<Root>>,
+    pub network_window: Option<WindowHandle<NetworkWindowView>>,
     pub network_window_visible: bool,
     pub last_network_reopen_us: Option<u64>,
 
-    pub adb_window: Option<WindowHandle<Root>>,
+    pub adb_window: Option<WindowHandle<AdbWindowView>>,
     pub adb_window_visible: bool,
     pub last_adb_reopen_us: Option<u64>,
     pub adb_history: VecDeque<Arc<AdbHistoryEntry>>,

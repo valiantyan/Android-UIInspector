@@ -562,12 +562,23 @@ impl InspectorApp {
         if idx >= self.session.devices.len() {
             return;
         }
+        let already_selected = self.session.selected_device_idx == Some(idx);
+        if already_selected
+            && self.session.devices[idx].is_online()
+            && !self.session.all_processes.is_empty()
+            && !self.is_busy()
+        {
+            // Keep the already-loaded process list and Start button interactive when the user
+            // clicks the currently active device chip (use `重新扫描` for an explicit rescan).
+            return;
+        }
         self.session.selected_device_idx = Some(idx);
         self.session.selected_process_idx = None;
+        self.session.all_processes.clear();
+        self.session.processes.clear();
         self.session.devices_version = self.session.devices_version.wrapping_add(1);
         self.clear_workspace_session(window, cx);
         if !self.session.devices[idx].is_online() {
-            self.session.processes.clear();
             self.stop_logcat();
             let msg = if self.session.devices[idx].state == "unauthorized" {
                 "该设备尚未授权：请在手机端点击「允许 USB 调试」后重新扫描".into()

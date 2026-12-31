@@ -20,8 +20,13 @@
    - 废弃 `gpui::Image::to_image_data`；macOS 路径以 `zune-jpeg` 平面输出（`decode_into_planes_strided`）将 4:2:0 JPEG 直接解码至单份 IOSurface-backed `CVPixelBuffer(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)` 并经 `window.paint_surface()` 零拷贝直绘 Metal（864×1920 截屏常驻内存由 13.28 MB 降至 ~2.49 MB，降幅 > 80%），配合精确 BT.601 全范围吸色；非 macOS 及 PNG/WebP 走 `zune-jpeg ColorSpace::BGRA` 单遍直出 `RenderImage`。
 5. **浮层与嵌套滚动**：
    - 工具栏与画布弹窗统一采用 `deferred + anchored + occlude` 搭配 `on_mouse_down` 避免竞态且不被 `.cached()` 边界裁切；响应正文嵌套滚动区禁用 `.occlude()` 并在滚动边缘把滚轮增量交接给外层列表。
+6. **彻底剥离 `gpui-component 1.1.0`，改用 4 项轻量原生 GPUI 0.3 原语（WP-16）**：
+   - 从 `crates/inspector-app/Cargo.toml` 与 `Cargo.lock` 彻底移除 `gpui-component 1.1.0` 及其 69 个独占传递依赖（0 新增外部 crate），消灭启动期 17 处子模块 `init()` 与全部 `gpui_component::Root` 窗体包裹，Release 二进制与宿主内存均显著瘦身。
+   - 在 `crates/inspector-app/src/views/ui/` 实现 4 项原生原语：单行 `TextInput`/`InputState`/`InputEvent`（基于 GPUI 0.3 `EntityInputHandler` / `ElementInputHandler`，支持 macOS 中文拼音 IME 组合下划线、UTF-8/UTF-16 字符安全选区、词跳转、剪贴板、128 步有界 Undo/Redo 及 AccessKit `Role::TextInput`/`SetValue`）、水平分栏拖拽器 `h_resizable`/`resizable_panel`（支持 3 栏工作区与 2 栏 ADB 窗平滑拖拽、最小/最大宽度夹紧且与 `.cached()` 面板 100% 兼容）、轻量叠加滚动条 `ScrollableElement`/`ScrollbarHandle`（适配 `ScrollHandle`/`UniformListScrollHandle`/`ListState`）及 `views/theme.rs` 原生 `ThemeState` 全局态。
+   - 在 `platform::install_accessibility_hit_test_forwarder` 复用既有 `objc2`/`raw-window-handle` 为三个窗口安装 `NSWindow.accessibilityHitTest:` → `contentView` 转发，在脱离 `gpui_base::Root` 后保持 macOS 辅助功能坐标命中测试与桌面 E2E 指针悬停/点击完全一致。
 
 ## 备选方案（Considered Options）
+- 继续依赖全量 `gpui-component 1.1.0`（已弃用：全项目仅用 4 项基础原语却引入 69 个独占传递 crate、17 处启动期子模块初始化与 `Root` 叠加层开销，显著推高 Release 二进制体积与基础 RSS）。
 - 仅隔离 `CanvasHoverOverlay` / `NetworkSignal` 而不给主工作区面板加 `.cached()`（已弃用：任一局部状态更新仍重绘 5 个工作区面板，无法实现 `0.00 ms` 渲染防火墙）。
 - 在可滚动 JSON/纯文本响应区外层加 `.occlude()`（已弃用：内层滚到顶部或底部后会吞掉滚轮，无法继续滚动外层请求列表）。
 - 保留 `gpui::Image::to_image_data` 或通过 3 条 `bridge_with_wake` 转发线程桥接 `mpsc`（已弃用：3 遍图像拷贝 + 双份常驻内存 + 3 条多余阻塞 OS 线程）。

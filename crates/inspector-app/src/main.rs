@@ -1,5 +1,4 @@
 use gpui::{App, AppContext as _, KeyBinding, Menu, MenuItem, QuitMode, actions};
-use gpui_component::Root;
 use inspector_app::{ActiveSessionGlobal, platform, state::InspectorApp};
 
 actions!(inspector_app, [Quit]);
@@ -34,9 +33,9 @@ fn open_main_window(cx: &mut App) {
                 true
             }
         });
+        platform::install_accessibility_hit_test_forwarder(window);
         window.activate_window();
-        let view = cx.new(|cx| InspectorApp::new(window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| InspectorApp::new(window, cx))
     });
 
     cx.spawn(async move |cx| match opening.await {
@@ -76,7 +75,6 @@ fn main() {
             }
         })
         .detach();
-        gpui_component::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

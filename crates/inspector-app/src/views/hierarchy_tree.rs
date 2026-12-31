@@ -3,15 +3,13 @@ use crate::state::tree_model::{TreeRowItem, ensure_tree_model};
 use crate::state::{CanvasHoverState, InspectorApp, PanelMask, TreeQuickFilter};
 use crate::views::glass_chrome::{glass_empty_state, glass_icon_btn};
 use crate::views::theme::{GlassBtnKind, GlassPalette, GlassType, glass_chip};
+use crate::views::ui::{Input, ScrollableElement as _, ScrollbarAxis};
 use crate::views::{panel_frame, window_kind_style};
 use gpui::{
     AnyElement, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ListHorizontalSizingBehavior, ParentElement, Render, Role, ScrollStrategy, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgba, uniform_list,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::Input;
-use gpui_component::scroll::{ScrollableElement as _, ScrollbarAxis};
 use inspector_protocol::{NodeKind, Snapshot, WindowKind};
 use std::sync::Arc;
 

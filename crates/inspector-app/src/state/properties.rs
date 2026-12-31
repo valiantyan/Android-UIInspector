@@ -4,8 +4,8 @@ use super::snapshot::{
     fetch_snapshot_tree_only, fetch_snapshot_with_selected_props, set_property_and_sync_prepared,
 };
 use super::{ActivePropertyEditor, EditDiffRecord, InspectorApp, PanelMask, StatusLevel};
+use crate::views::ui::{InputEvent, InputState};
 use gpui::{AppContext as _, Context, Focusable, Window};
-use gpui_component::input::{InputEvent, InputState};
 use inspector_protocol::{PropertyItem, PropertyValue, Snapshot};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

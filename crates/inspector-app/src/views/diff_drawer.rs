@@ -5,11 +5,11 @@ use crate::state::{InspectorApp, PanelMask};
 use crate::views::action_btn;
 use crate::views::glass_chrome::glass_empty_state;
 use crate::views::theme::{GlassBtnKind, GlassRadius, GlassType};
+use crate::views::ui::ScrollableElement as _;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
-use gpui_component::scroll::ScrollableElement as _;
 
 pub fn render(app: &InspectorApp, cx: &mut Context<InspectorApp>) -> impl IntoElement {
     let p = app.palette();

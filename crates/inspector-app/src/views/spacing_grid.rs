@@ -2,11 +2,11 @@ use crate::state::InspectorApp;
 use crate::state::properties::format_editor_value;
 use crate::views::glass_chrome::glass_icon_btn;
 use crate::views::theme::{GlassBtnKind, GlassPalette, GlassRadius, GlassType};
+use crate::views::ui::Input;
 use gpui::{
     App, Entity, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, px, rgba,
 };
-use gpui_component::Sizable as _;
 use inspector_protocol::{PropertyItem, PropertyValue};
 
 pub fn render_compact_spacing_grid(
@@ -60,7 +60,7 @@ pub fn render_compact_spacing_grid(
                         div()
                             .flex_1()
                             .min_w(px(28.0))
-                            .child(gpui_component::input::Input::new(&entry.input).small())
+                            .child(Input::new(&entry.input).small())
                             .into_any_element(),
                     )
                 }

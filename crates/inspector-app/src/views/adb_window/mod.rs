@@ -14,14 +14,13 @@ use crate::state::{
 use crate::views::action_btn;
 use crate::views::glass_chrome::{TOAST_AUTO_DISMISS, ToastState, ToastTone, window_status_bar};
 use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode};
+use crate::views::ui::{InputEvent, InputState, h_resizable, resizable_panel};
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, Role,
     StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, point,
     px,
 };
-use gpui_component::input::{InputEvent, InputState};
-use gpui_component::resizable::{h_resizable, resizable_panel};
 use inspector_adb::{
     AdbCategory, AdbCommandSpec, AdbRunEvent, CommandOutputMode, DeviceInfo, OutputLine,
     OutputStreamKind, ParamKind, default_params_for, find_command,
