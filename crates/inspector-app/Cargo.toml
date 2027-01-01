@@ -5,17 +5,29 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["runtime-shaders"]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 async-channel = "2"
 gpui = "0.3.0"
-gpui-component = "1.1.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 inspector-adb.workspace = true
 inspector-protocol.workspace = true
 inspector-source.workspace = true
-rust_xlsxwriter = "0.107"
+rust_xlsxwriter = { version = "0.107", features = ["streaming"] }
 serde.workspace = true
 serde_json.workspace = true
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["CFBase", "CFDictionary"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+raw-window-handle = "0.6"
 
 [lints]
 workspace = true

@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp16-dep-removal-and-ci-check",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ! grep -rnE 'gpui-component|gpui_component' Cargo.toml Cargo.lock crates/; python3 -c \"import re, subprocess; cur=len(re.findall(r'^\\[\\[package\\]\\]', open('Cargo.lock').read(), re.M)); base=len(re.findall(r'^\\[\\[package\\]\\]', subprocess.check_output(['git','show','38c268e:Cargo.lock'], text=True), re.M)); delta=base-cur; print(f'CARGO_LOCK_DELTA base={base} cur={cur} removed={delta}'); assert delta >= 65, f'expected >=65 removed, got {delta}'\"; grep -q 'views/ui/' docs/architecture.md; grep -q 'gpui-component 1.1.0' docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md; CI=true ./scripts/check-project.sh; echo 'WP16_AC01_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*CARGO_LOCK_DELTA base=662 cur=593 removed=69)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP16_AC01_OK)",
+      "summary": "彻底剥离 gpui-component 1.1.0（源码/Cargo.toml/Cargo.lock 0 引用，Cargo.lock 662->593 净减 69 包且 0 新增），architecture.md 与 ADR-0005 已同步，CI=true ./scripts/check-project.sh (--locked) 全绿且全仓 Rust 文件 < 1,000 行"
+    },
+    {
+      "id": "wp16-native-ui-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib views::ui -- --nocapture; cargo test --locked -p inspector-app --lib views::theme::tests -- --nocapture; echo 'WP16_AC02_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*chinese_pinyin_ime_composition_commit_unmark_and_single_step_undo \\.\\.\\. ok)(?=[\\s\\S]*mixed_cjk_ascii_and_emoji_utf8_utf16_cursor_and_selection_never_panic \\.\\.\\. ok)(?=[\\s\\S]*key_command_supports_copy_cut_paste_undo_redo_enter_blur_and_escape_propagation \\.\\.\\. ok)(?=[\\s\\S]*undo_redo_stack_is_bounded_and_clears_redo_on_new_edit \\.\\.\\. ok)(?=[\\s\\S]*workspace_split_distributes_widths_at_default_narrow_and_zero_containers \\.\\.\\. ok)(?=[\\s\\S]*handle_drag_clamps_both_panes_to_min_max_and_preserves_total_width \\.\\.\\. ok)(?=[\\s\\S]*thumb_geometry_hides_without_overflow_and_clamps_size_and_position \\.\\.\\. ok)(?=[\\s\\S]*thumb_drag_inverse_mapping_roundtrips_and_guards_zero_travel \\.\\.\\. ok)(?=[\\s\\S]*dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers \\.\\.\\. ok)(?=[\\s\\S]*WP16_AC02_OK)",
+      "summary": "原生 GPUI 原语离线单测全绿：中文拼音 IME 组合态/上屏/取消与单步撤销、UTF-8/UTF-16 混排安全选区、剪贴板与有界 Undo/Redo、Enter/Blur/Change 事件、分栏最小/最大宽度夹紧与零宽保护、滚动条几何及双主题 WCAG AA 全部通过"
+    },
+    {
+      "id": "wp16-metal-render-isolation",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "inspector-app",
+        "--example",
+        "verify_render_isolation"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*window\\.is_a11y_active\\(\\) = false)(?=[\\s\\S]*Phase 1: 20x Canvas Hover)(?=[\\s\\S]*Phase 2: 20x Tree Hover)(?=[\\s\\S]*Phase 3: 10x Color Picker Move)(?=[\\s\\S]*Phase 4: 5x StatusBar-Only Updates)(?=[\\s\\S]*\\[WP-09 Verify\\] PASS: all \\.cached\\(\\) render firewalls verified at exact 0\\.00 ms!)",
+      "summary": "剥离 gpui-component::Root 改用原生原语后，真实 macOS GPUI Metal 窗口 500 节点工作区四阶段验证通过，非活跃 .cached() 防火墙面板重绘仍精确为 0 / 0.00 ms"
+    },
+    {
+      "id": "wp16-all-10-desktop-e2e-suites",
+      "mode": "desktop",
+      "ac_ids": ["AC-04"],
+      "test": "tests/desktop-inspector.e2e.ts",
+      "args": [
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "tests/wp07-ui-chrome.e2e.ts",
+        "tests/wp08-ux-features.e2e.ts",
+        "tests/wp09-render-isolation.e2e.ts",
+        "tests/wp11-registry-and-self-healing.e2e.ts",
+        "tests/wp13-optimistic-overlay.e2e.ts",
+        "tests/network-curl-window.e2e.ts",
+        "tests/adb-command-center.e2e.ts",
+        "tests/coverage-gaps.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 900,
+      "pass_pattern": "(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*tests/wp07-ui-chrome\\.e2e\\.ts)(?=[\\s\\S]*tests/wp08-ux-features\\.e2e\\.ts)(?=[\\s\\S]*tests/wp09-render-isolation\\.e2e\\.ts)(?=[\\s\\S]*tests/wp11-registry-and-self-healing\\.e2e\\.ts)(?=[\\s\\S]*tests/wp13-optimistic-overlay\\.e2e\\.ts)(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*tests/adb-command-center\\.e2e\\.ts)(?=[\\s\\S]*tests/coverage-gaps\\.e2e\\.ts)(?=[\\s\\S]*36 passed)",
+      "summary": "在线 Android 设备（com.example.inspectordemo / .release）10 套核心桌面 E2E 全部 36/36 通过（0 fail / 0 skip / 0 flaky）"
+    },
+    {
+      "id": "wp16-release-rss-and-binary-diet",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/release-baseline.e2e.ts",
+      "args": ["--reporter", "list"],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*\\[Release Baseline\\] profile=release binary_bytes=[0-9]+)(?=[\\s\\S]*host_launcher: footprint=[\\d.]+MB rss=[\\d.]+MB)(?=[\\s\\S]*host_workspace_before: footprint=[\\d.]+MB rss=[\\d.]+MB)(?=[\\s\\S]*host_workspace_after_20x: footprint=[\\d.]+MB rss=[\\d.]+MB)(?=[\\s\\S]*1 passed)",
+      "summary": "Release 基线实测通过：二进制 17.73MB（较 WP-00 31.98MB 降 44.6%），冷启/切屏/20x p95 全面加速，剔除 runtime-shaders 49MB 瞬态池后活跃工作区 footprint 降 35% 且稳态空闲 footprint 41MB/55MB（较 WP-00 降 57%/60%），零触碰宿主机 config.json"
+    }
+  ]
+}

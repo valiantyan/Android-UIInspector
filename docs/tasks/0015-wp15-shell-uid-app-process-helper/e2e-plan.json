@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp15-agent-dex-and-host-jvm-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ./scripts/build-agent.sh; dex_count=$(ls -1 assets/agent/*.dex | wc -l | tr -d ' '); test \"$dex_count\" -eq 1; JAVA_BIN=\"${JAVA_HOME:-/Applications/Android Studio.app/Contents/jbr/Contents/Home}/bin\"; if [ ! -x \"$JAVA_BIN/java\" ]; then JAVA_BIN=\"$(dirname \"$(command -v java)\")\"; fi; SDK=\"${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}\"; AJAR=\"$SDK/platforms/android-35/android.jar\"; if [ ! -f \"$AJAR\" ]; then AJAR=\"$(ls -d \"$SDK\"/platforms/android-*/android.jar | sort -V | tail -n 1)\"; fi; TDIR=target/agent-test-classes; SDIR=target/agent-test-shim-classes; rm -rf \"$TDIR\" \"$SDIR\"; mkdir -p \"$TDIR\" \"$SDIR\"; JAVA_SRCS=(); while IFS= read -r -d '' f; do JAVA_SRCS+=(\"$f\"); done < <(find agent-android/src agent-android/test -name '*.java' ! -path 'agent-android/test/org/*' -print0); SHIM_SRCS=(); while IFS= read -r -d '' f; do SHIM_SRCS+=(\"$f\"); done < <(find agent-android/test/org -name '*.java' -print0); \"$JAVA_BIN/javac\" --release 11 -Xlint:unchecked -Werror -cp \"$AJAR\" -d \"$TDIR\" \"${JAVA_SRCS[@]}\"; \"$JAVA_BIN/javac\" --release 11 -Xlint:unchecked -Werror -d \"$SDIR\" \"${SHIM_SRCS[@]}\"; \"$JAVA_BIN/java\" -cp \"$SDIR:$TDIR:$AJAR\" dev.aui.agent.AgentPureSelfTest; echo \"WP15_AC01_OK dex_count=$dex_count\""
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*aui_agent\\.dex)(?=[\\s\\S]*AgentPureSelfTest passed \\(\\d+ assertions\\))(?=[\\s\\S]*WP15_AC01_OK dex_count=1)",
+      "summary": "单一 aui_agent.dex 增量打包 dev/aui/shell/（无新增 DEX）且 Host-JVM AgentPureSelfTest 全绿覆盖 ShellHelper 协议、树映射、recycle()、黑帧检测、拒权降级与生命周期守卫"
+    },
+    {
+      "id": "wp15-rust-adb-offline-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-protocol -p inspector-adb -- --nocapture; echo 'WP15_AC02_OK'"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*shell_helper_client_loopback_roundtrip_page_push_display_denial_and_shutdown \\.\\.\\. ok)(?=[\\s\\S]*fallback_controller_degrades_seamlessly_to_legacy_uiautomator_when_helper_crashes \\.\\.\\. ok)(?=[\\s\\S]*decodes_raw_screencap_12b_and_16b_headers_into_valid_png_and_rejects_corrupt_inputs \\.\\.\\. ok)(?=[\\s\\S]*gzip_bounded_decompress_and_rgba_png_encode_roundtrip \\.\\.\\. ok)(?=[\\s\\S]*WP15_AC02_OK)",
+      "summary": "inspector-protocol 与 inspector-adb 离线单测全绿：ShellHelperClient 回环往返、VirtualDisplay 拒权回退 screencap、Helper 崩溃兜底 uiautomator、screencap | gzip -1 RGBA 转 PNG 与 Shutdown 清理"
+    },
+    {
+      "id": "wp15-device-release-bench",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo run --locked -p inspector-app --example e2e_release_fallback -- --pkg com.example.inspectordemo.release --frames 6"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*shell_helper=true \\| virtual_display=true)(?=[\\s\\S]*WP15_RELEASE_BENCH: frames=6)(?=[\\s\\S]*WP15_ZOMBIE_CHECK_OK: remaining_shell_helpers=0)(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)",
+      "summary": "Android 物理真机 PFGM00 连接公开 com.example.inspectordemo.release 连续 6 帧命中 shell-helper + VirtualDisplay，热帧 p50 < 100 ms，断连后 0 僵尸 ShellHelperEntry 进程"
+    },
+    {
+      "id": "wp15-device-display-denied-fault",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo run --locked -p inspector-app --example e2e_release_fallback -- --pkg com.example.inspectordemo.release --force-display-denied"
+      ],
+      "timeout_sec": 180,
+      "pass_pattern": "(?=[\\s\\S]*WP15_DENIED_FALLBACK_OK:)(?=[\\s\\S]*png=true)(?=[\\s\\S]*backend=denied)(?=[\\s\\S]*WP15_ZOMBIE_CHECK_OK: remaining_shell_helpers=0)(?=[\\s\\S]*=== E2E PASSED \\(target PID \\d+ alive\\) ===)",
+      "summary": "Android 物理真机 PFGM00 对 com.example.inspectordemo.release 触发 force_display_denied 故障注入，无感降级 screencap 返回有效 UiAutomation 树 + 有效 PNG 且 0 报错、0 僵尸进程"
+    },
+    {
+      "id": "wp15-device-desktop-e2e-regression",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/coverage-gaps.e2e.ts",
+      "args": [
+        "tests/desktop-inspector.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/coverage-gaps\\.e2e\\.ts)(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*[1-9]\\d* passed)",
+      "summary": "Android 物理真机 PFGM00 桌面 E2E 回归（tests/coverage-gaps.e2e.ts Release 只读降级 + tests/desktop-inspector.e2e.ts Debug 探针，仅使用公开 sample-app）全绿通过"
+    },
+    {
+      "id": "wp15-adr-docs-lock-and-ci-check",
+      "mode": "command",
+      "ac_ids": ["AC-06"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; test -f docs/adr/0009-shell-uid-app-process-readonly-fallback.md; grep -q 'ShellHelperClient' docs/architecture.md; grep -q 'dev.aui.shell' docs/architecture.md; grep -q '0009-shell-uid-app-process-readonly-fallback.md' docs/invariants.md; if git diff 3275138 -- Cargo.lock | grep -q '^+\\[\\[package\\]\\]'; then echo 'ERROR: new external crate added to Cargo.lock' >&2; exit 1; fi; CI=true ./scripts/check-project.sh; echo 'WP15_AC06_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[5-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP15_AC06_OK)",
+      "summary": "ADR-0009 与 architecture.md / invariants.md 同步更新、Cargo.lock 零新增外部 crate、版本号 3.4.1、全仓生产文件 < 1,000 行且 CI=true ./scripts/check-project.sh (--locked) 全绿"
+    }
+  ]
+}

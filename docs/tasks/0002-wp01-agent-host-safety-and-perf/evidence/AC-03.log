@@ -1,0 +1,31 @@
+[e2e-project] step=native-elf-and-agent-build mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=python3 -c 'import glob, os, subprocess; subprocess.run(['"'"'./scripts/build-agent.sh'"'"'], check=True); sdk = os.environ.get('"'"'ANDROID_HOME'"'"') or os.environ.get('"'"'ANDROID_SDK_ROOT'"'"') or os.path.expanduser('"'"'~/Library/Android/sdk'"'"'); ndk = sorted(glob.glob(os.path.join(sdk, '"'"'ndk'"'"', '"'"'*'"'"')))[-1]; tc = glob.glob(os.path.join(ndk, '"'"'toolchains/llvm/prebuilt/*/bin'"'"'))[0]; readelf = os.path.join(tc, '"'"'llvm-readelf'"'"'); objdump = os.path.join(tc, '"'"'llvm-objdump'"'"'); biz = {'"'"'Agent_OnAttach'"'"','"'"'load_and_start'"'"','"'"'init_jvmti'"'"','"'"'spin_lock'"'"','"'"'spin_unlock'"'"','"'"'native_find_instances_of_class'"'"','"'"'native_get_static_object_field'"'"','"'"'tag_instance_callback'"'"','"'"'register_native_bridge'"'"','"'"'get_app_class_loader'"'"','"'"'zero_bytes'"'"','"'"'check_and_clear_exception'"'"'}; sos = sorted(glob.glob('"'"'assets/agent/libaui_loader_*.so'"'"')); assert len(sos) == 3, sos
+for so in sos:
+ ph = subprocess.check_output([readelf, '"'"'-l'"'"', so], text=True)
+ loads = [l.strip() for l in ph.splitlines() if l.strip().startswith('"'"'LOAD'"'"')]
+ assert loads and all(l.split()[-1] == '"'"'0x4000'"'"' for l in loads), f'"'"'{so}: {loads}'"'"'
+ assert '"'"'Agent_OnAttach'"'"' in subprocess.check_output([readelf, '"'"'--dyn-syms'"'"', so], text=True)
+ dis = subprocess.check_output([objdump, '"'"'-d'"'"', so], text=True)
+ fn = None
+ plts = []
+ for line in dis.splitlines():
+  if line.endswith('"'"'>:'"'"') and '"'"'<'"'"' in line: fn = line.split('"'"'<'"'"',1)[1].split('"'"'>'"'"',1)[0]
+  elif fn in biz and '"'"'@plt'"'"' in line: plts.append((fn, line.strip()))
+ assert not plts, f'"'"'{so} biz @plt: {plts}'"'"'
+ print(f'"'"'OK {so}: PT_LOAD={len(loads)} align=0x4000 Agent_OnAttach=exported biz_@plt=0'"'"')
+print('"'"'ALL 3 NATIVE LOADERS PASSED: 16KB align + Agent_OnAttach + ZERO business-function @plt!'"'"')'
+[1/2] Compiling native JVMTI loaders (API 26+, zero-PLT, 16KB page aligned)...
+[2/2] Compiling Java agent (min-api 26) -> aui_agent.dex...
+注: /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/agent-android/src/dev/aui/agent/WindowCollector.java使用或覆盖了已过时的 API。
+注: 有关详细信息, 请使用 -Xlint:deprecation 重新编译。
+-rw-r--r--@ 1 yanhao  staff   171K 12月 30 20:39 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/aui_agent.dex
+-rwxr-xr-x@ 1 yanhao  staff    14K 12月 30 20:39 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_arm64-v8a.so
+-rwxr-xr-x@ 1 yanhao  staff   9.3K 12月 30 20:39 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_armeabi-v7a.so
+-rwxr-xr-x@ 1 yanhao  staff    10K 12月 30 20:39 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/assets/agent/libaui_loader_x86_64.so
+OK assets/agent/libaui_loader_arm64-v8a.so: PT_LOAD=4 align=0x4000 Agent_OnAttach=exported biz_@plt=0
+OK assets/agent/libaui_loader_armeabi-v7a.so: PT_LOAD=4 align=0x4000 Agent_OnAttach=exported biz_@plt=0
+OK assets/agent/libaui_loader_x86_64.so: PT_LOAD=4 align=0x4000 Agent_OnAttach=exported biz_@plt=0
+ALL 3 NATIVE LOADERS PASSED: 16KB align + Agent_OnAttach + ZERO business-function @plt!
+
+[e2e-project] exit_code=0

@@ -1,0 +1,37 @@
+{
+  "runner": "command+probe",
+  "command": "./scripts/e2e-project.sh docs/tasks/0002-wp01-agent-host-safety-and-perf",
+  "executed_at": "2026-12-30T12:40:12Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/host-jvm-and-contracts.log",
+      "summary": "Host-JVM 自测通过网络宿主零伤害全项校验（SSE <5ms、50MB 未知长度上传拒绝、URL.equals、UrlConnectionHook 隐式建连/204/404/释放缓冲、CJK 精确计费、满 2MB UTF-8 截断、截断 gzip/deflate 与 16 MiB 队列上限）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/host-jvm-and-contracts.log",
+      "summary": "Host-JVM 自测通过树采集与序列化快赢全项校验（150 层深树 FastJsonWriter、无锁 ExposedBaos 前缀预留与缩容、TextView charAt 截断、O(1) 坐标与裁剪算法、ComposeBindings 直读 MutableVector.content[] 与去全树 modifier.toString()）"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "三架构 JVMTI 加载器与 aui_agent.dex 构建通过，ELF 检验全部满足 PT_LOAD 16KB 对齐、导出 Agent_OnAttach 与业务函数零 @plt"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "Rust 协议与 ADB 单测全绿（Pong 向后兼容与失配检测、ResetProperty 往返编解码、控制命令 AgentMessage::Error 校验与 AuiAgentNet:V logcat 过滤）"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "在线模拟器公开包 NowInAndroid 跑通探针 E2E（Pong 握手与单客户端抢占、ResetProperty 原生单属性还原、fastPath>=80% 且 verifyMismatches=0、50× 重连零 FD 泄漏与 AuiAgentNet 日志可见）"
+    }
+  ]
+}

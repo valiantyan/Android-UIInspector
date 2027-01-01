@@ -1,0 +1,21 @@
+[e2e-project] step=desktop-network-sticky-pin-dock-e2e mode=desktop ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/network-sticky-pin-dock.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-network-sticky-pin-dock-e2e-6l_garph
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cd6d-6490-705b-af05-4827edb7d6d6 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+stderr | |desktop| tests/network-sticky-pin-dock.e2e.ts > Network sticky pin dock & adaptive response height (Task 0019) > docks pinned request at top with auto-expanded full-height response, supports maximize/restore, streams live traffic below without drift, survives filters, replaces on new pin, and unpins cleanly
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/network-sticky-pin-dock.e2e.ts > Network sticky pin dock & adaptive response height (Task 0019) > docks pinned request at top with auto-expanded full-height response, supports maximize/restore, streams live traffic below without drift, survives filters, replaces on new pin, and unpins cleanly 4.07s
+ ✓ |desktop| tests/network-sticky-pin-dock.e2e.ts (1 test) 4.07s
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  02:47:08
+   Duration  4.20s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=1 passed=1 failed=0 flaky=0 skipped=0 interrupted=0

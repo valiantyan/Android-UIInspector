@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wire-curl-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "cargo",
+        "test",
+        "-p",
+        "inspector-protocol",
+        "--lib",
+        "--",
+        "--nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*formats_reproducible_multiline_curl_with_pretty_json_and_escaping \\.\\.\\. ok)(?=[\\s\\S]*wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method \\.\\.\\. ok)",
+      "summary": "Wire cURL 单元测试全绿（过滤 Content-Length/Transfer-Encoding、gzip/deflate/br 追加 --compressed、多行原始体无续行空格与恶意 method 防注入）"
+    },
+    {
+      "id": "desktop-wp02-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-02", "AC-03", "AC-04"],
+      "test": "tests/wp02-desktop-fixes.e2e.ts",
+      "args": [],
+      "env": {
+        "AUI_E2E_PKG": "com.google.samples.apps.nowinandroid.demo.debug"
+      },
+      "pass_patterns": {
+        "AC-02": "diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff",
+        "AC-03": "network window retains captured requests and export actions after target app is force-stopped",
+        "AC-04": "closing ADB window during device refresh never deadlocks main window scanning state"
+      },
+      "summaries": {
+        "AC-02": "在线模拟器公开包 NowInAndroid 桌面 E2E 验证 Diff 抽屉原生单项还原条目彻底消失且目标 App 存活",
+        "AC-03": "在线模拟器公开包 NowInAndroid 桌面 E2E 验证强杀目标 App 断连后网络窗保持列表不白屏、复制 cURL 与导出菜单均可用",
+        "AC-04": "在线模拟器桌面 E2E 验证关闭 ADB 子窗口期间触发刷新设备不锁死主窗口扫描状态"
+      }
+    },
+    {
+      "id": "workspace-unit-and-gate-checks",
+      "mode": "command",
+      "ac_ids": ["AC-05"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "(?=[\\s\\S]*parse_rgba_u32_handles_valid_hex_and_rejects_non_ascii_without_panic \\.\\.\\. ok)(?=[\\s\\S]*run_cli_reaped_does_not_deadlock_on_large_stderr_output \\.\\.\\. ok)(?=[\\s\\S]*concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption \\.\\.\\. ok)(?=[\\s\\S]*drain_logcat_batch_rearms_wake_signal_until_300_entry_burst_is_completely_drained \\.\\.\\. ok)(?=[\\s\\S]*rpc_distinguishes_disconnected_from_timed_out \\.\\.\\. ok)(?=[\\s\\S]*write_adb_cmd_rejects_oversized_payload_and_distinguishes_disconnect_from_timeout \\.\\.\\. ok)(?=[\\s\\S]*adb_run_state_run_gen_rejects_stale_cancel_callbacks_without_killing_new_run \\.\\.\\. ok)(?=[\\s\\S]*terminal_shell_cmd_rejects_newline_and_control_serials_and_omits_posix_quotes_on_windows \\.\\.\\. ok)(?=[\\s\\S]*disconnect_keeping_network_epoch_preserves_display_rows_expanded_state_and_export_records \\.\\.\\. ok)(?=[\\s\\S]*history_replay_sorts_descending_by_request_id_and_pending_never_overwrites_terminal_state \\.\\.\\. ok)(?=[\\s\\S]*records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup \\.\\.\\. ok)(?=[\\s\\S]*status_color_uses_explicit_level_without_substring_guessing \\.\\.\\. ok)(?=[\\s\\S]*All checks passed)",
+      "summary": "全量安全/死锁/并发/状态栏单元测试、LOC 基线、rustfmt、clippy 与 Host-JVM 自测全部通过"
+    }
+  ]
+}

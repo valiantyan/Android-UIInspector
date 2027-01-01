@@ -4,6 +4,7 @@ import android.app.Application;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Choreographer;
+import android.view.View;
 
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
@@ -14,17 +15,28 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 public final class NodeRegistry {
-    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static volatile Handler mainHandler;
     private static final AtomicLong NEXT_ID = new AtomicLong(1);
     private static final ReferenceQueue<Object> REF_QUEUE = new ReferenceQueue<>();
     private static final HashMap<Object, Long> OBJECT_TO_ID = new HashMap<>();
     private static final ConcurrentHashMap<Long, WeakIdentityKey> ID_TO_OBJECT = new ConcurrentHashMap<>();
     private static final LookupKey LOOKUP_KEY = new LookupKey();
     private static volatile Application cachedApp = null;
+
+    private static Handler getMainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            h = new Handler(Looper.getMainLooper());
+            mainHandler = h;
+        }
+        return h;
+    }
 
     /** Zero-allocation lookup probe reused exclusively under `synchronized NodeRegistry.idFor`. */
     private static final class LookupKey {
@@ -90,6 +102,11 @@ public final class NodeRegistry {
 
     private NodeRegistry() {}
 
+    /** Expunges GC'd WeakIdentityKeys once per snapshot instead of on every idFor() lookup. */
+    public static synchronized void expungeStale() {
+        expungeStaleEntries();
+    }
+
     private static void expungeStaleEntries() {
         Reference<?> ref;
         while ((ref = REF_QUEUE.poll()) != null) {
@@ -105,7 +122,6 @@ public final class NodeRegistry {
 
     public static synchronized long idFor(Object target) {
         if (target == null) return 0L;
-        expungeStaleEntries();
         LOOKUP_KEY.set(target);
         try {
             Long existing = OBJECT_TO_ID.get(LOOKUP_KEY);
@@ -116,6 +132,9 @@ public final class NodeRegistry {
             LOOKUP_KEY.clear();
         }
         long id = NEXT_ID.getAndIncrement();
+        if ((id & 0xFFL) == 0L) {
+            expungeStaleEntries();
+        }
         WeakIdentityKey key = new WeakIdentityKey(target, REF_QUEUE);
         key.assignedId = id;
         OBJECT_TO_ID.put(key, id);
@@ -133,30 +152,54 @@ public final class NodeRegistry {
         return obj;
     }
 
-    public static <T> T runOnMainThread(Callable<T> task, long timeoutMs) throws Exception {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            try {
-                return task.call();
-            } catch (Exception e) {
-                throw e;
-            } catch (Throwable t) {
-                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : t.toString(), t);
-            }
-        }
+    /** Executes {@code task} via {@code poster} with a cancellation guard and circuit-breaker tracking. */
+    static <T> T runWithTimeout(Consumer<Runnable> poster, Callable<T> task, long timeoutMs) throws Exception {
+        return runWithTimeout(poster, task, timeoutMs, null, false);
+    }
+
+    static <T> T runWithTimeout(
+            Consumer<Runnable> poster,
+            Callable<T> task,
+            long timeoutMs,
+            String breakerOp,
+            boolean trackBreaker
+    ) throws Exception {
+        AtomicBoolean cancelled = new AtomicBoolean(false);
         AtomicReference<T> result = new AtomicReference<>();
         AtomicReference<Throwable> error = new AtomicReference<>();
         CountDownLatch latch = new CountDownLatch(1);
-        MAIN_HANDLER.post(() -> {
+        poster.accept(() -> {
+            if (cancelled.get()) {
+                latch.countDown();
+                return;
+            }
             try {
-                result.set(task.call());
+                T val = task.call();
+                if (!cancelled.get()) {
+                    result.set(val);
+                }
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                if (!cancelled.get()) {
+                    error.set(oom);
+                }
             } catch (Throwable t) {
-                error.set(t);
+                if (!cancelled.get()) {
+                    error.set(t);
+                }
             } finally {
                 latch.countDown();
             }
         });
         if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            cancelled.set(true);
+            if (trackBreaker) {
+                ProbeCircuitBreaker.recordTimeout(breakerOp);
+            }
             throw new IllegalStateException("Main thread task timed out after " + timeoutMs + "ms");
+        }
+        if (trackBreaker) {
+            ProbeCircuitBreaker.recordSuccess();
         }
         Throwable t = error.get();
         if (t != null) {
@@ -168,21 +211,80 @@ public final class NodeRegistry {
         return result.get();
     }
 
-    /** Waits for one Choreographer frame tick (capped at timeoutMs) so mutated layout/draw settles cleanly. */
+    public static <T> T runOnMainThread(Callable<T> task, long timeoutMs) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                return task.call();
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                throw oom;
+            } catch (Exception e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : t.toString(), t);
+            }
+        }
+        return runWithTimeout(r -> getMainHandler().post(r), task, timeoutMs, null, false);
+    }
+
+    /** Executes on main thread under the 150 ms hard timeout tracked by {@link ProbeCircuitBreaker}. */
+    public static <T> T runOnMainThreadHardBudget(String op, Callable<T> task) throws Exception {
+        return runOnMainThreadHardBudget(op, task, ProbeCircuitBreaker.HARD_TIMEOUT_MS);
+    }
+
+    public static <T> T runOnMainThreadHardBudget(String op, Callable<T> task, long timeoutMs) throws Exception {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                T val = task.call();
+                ProbeCircuitBreaker.recordSuccess();
+                return val;
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
+                throw oom;
+            } catch (Exception e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new RuntimeException(t.getMessage() != null ? t.getMessage() : t.toString(), t);
+            }
+        }
+        return runWithTimeout(r -> getMainHandler().post(r), task, timeoutMs, op, true);
+    }
+
+    /**
+     * Waits until the next Choreographer traversal has completed AND committed its frame to
+     * RenderThread (not merely CALLBACK_ANIMATION, which precedes ViewRootImpl.doTraversal()).
+     */
     public static void awaitNextFrame(long timeoutMs) {
+        awaitNextFramePostTraversal(null, timeoutMs);
+    }
+
+    public static void awaitNextFramePostTraversal(View targetView, long timeoutMs) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return;
         }
+        long cappedTimeout = Math.max(timeoutMs, 16L);
         CountDownLatch latch = new CountDownLatch(1);
-        MAIN_HANDLER.post(() -> {
+        Handler h = getMainHandler();
+        h.post(() -> {
             try {
-                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> latch.countDown());
+                // Choreographer.postFrameCallback runs in CALLBACK_ANIMATION BEFORE CALLBACK_TRAVERSAL.
+                // Posting a runnable to the main Handler FROM inside the frame callback schedules it
+                // strictly AFTER Choreographer.doFrame() finishes CALLBACK_TRAVERSAL & syncAndDrawFrame().
+                Choreographer.getInstance().postFrameCallback(frameTimeNanos -> h.post(() -> {
+                    if (targetView != null && targetView.isAttachedToWindow() && targetView.isDirty()) {
+                        try {
+                            Choreographer.getInstance().postFrameCallback(t2 -> h.post(latch::countDown));
+                            return;
+                        } catch (Throwable ignored) {}
+                    }
+                    latch.countDown();
+                }));
             } catch (Throwable ignored) {
                 latch.countDown();
             }
         });
         try {
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+            latch.await(cappedTimeout, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {}
     }
 

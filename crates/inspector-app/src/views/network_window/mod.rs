@@ -1,27 +1,38 @@
 mod export;
+pub mod json_tape;
+mod json_tape_view;
 mod json_tree;
+mod pin_dock;
 mod request_card;
 mod response_view;
 mod store;
 
 use self::export::{render_export_control, render_reveal_export_btn};
-use self::json_tree::{ListSyncAction, MethodFilter};
+use self::json_tree::{ListSyncAction, MethodFilter, compute_adaptive_response_max_height};
+use self::pin_dock::{StickyDockHeightState, StickyPinDockCtx, render_sticky_pin_dock};
 use self::request_card::{CardRenderCtx, render_empty_list, render_request_card};
 use self::store::{
     CachedResponseBody, NetworkWindowStore, ResponseCacheLookup, parse_response_body,
 };
-use crate::state::InspectorApp;
+use crate::platform;
+use crate::state::{InspectorApp, NetworkSignal, PanelMask};
 use crate::views::action_btn;
-use crate::views::theme::{GlassBtnKind, GlassPalette, GlassThemeMode, macos_traffic_light_gutter};
-use gpui::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Render, Role, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window,
-    WindowControlArea, div, list, prelude::FluentBuilder as _, px,
+use crate::views::glass_chrome::{
+    TOAST_AUTO_DISMISS, ToastTone, glass_icon_btn, glass_segment_item, window_status_bar,
+    window_titlebar_frame,
 };
-use gpui_component::Sizable as _;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
+use crate::views::theme::{
+    GlassBtnKind, GlassPalette, GlassThemeMode, GlassType, glass_chip, glass_segment_track,
+    theme_toggle_pill,
+};
+use crate::views::ui::{Input, InputEvent, InputState, ScrollableElement as _};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, list,
+    px,
+};
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{NetworkRecord, format_byte_size};
 use std::collections::{HashMap, HashSet};
@@ -31,42 +42,14 @@ use std::sync::Arc;
 const COLLAPSED_CARD_ESTIMATE_H: f32 = 108.0;
 const LIST_OVERDRAW_PX: f32 = 240.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ObservedAppState {
-    network_version: u64,
-    network_capturing: bool,
-    is_connected: bool,
-    is_read_only: bool,
-    session_gen: u64,
-    glass_theme: GlassThemeMode,
-    selected_process_idx: Option<usize>,
-    has_snapshot: bool,
-}
-
-impl ObservedAppState {
-    fn from_app(app: &InspectorApp) -> Self {
-        Self {
-            network_version: app.network_version,
-            network_capturing: app.network_capturing,
-            is_connected: app.session.is_some(),
-            is_read_only: matches!(
-                app.connection_mode(),
-                Some(ConnectionMode::ReadOnlyFallback { .. })
-            ),
-            session_gen: app.session_gen,
-            glass_theme: app.glass_theme,
-            selected_process_idx: app.selected_process_idx,
-            has_snapshot: app.snapshot.is_some(),
-        }
-    }
-}
-
 struct AppSnapshot {
     p: GlassPalette,
-    session_gen: u64,
+    glass_theme: GlassThemeMode,
+    network_session_epoch: u64,
     is_read_only: bool,
     is_connected: bool,
     capturing: bool,
+    hooked_okhttp_count: u32,
     total_records: usize,
     total_body_bytes: usize,
     target_label: String,
@@ -75,31 +58,40 @@ struct AppSnapshot {
 
 pub struct NetworkWindowView {
     app: Entity<InspectorApp>,
-    _app_obs: Subscription,
     _net_sig_obs: Subscription,
-    observed_app: ObservedAppState,
+    observed_signal: NetworkSignal,
+    focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     _search_sub: Subscription,
+    last_match_count: usize,
     store: NetworkWindowStore,
     list_state: ListState,
     resp_scroll_handles: HashMap<u64, UniformListScrollHandle>,
+    curl_scroll_handles: HashMap<u64, UniformListScrollHandle>,
+    pinned_resp_scroll: UniformListScrollHandle,
+    pinned_curl_scroll: UniformListScrollHandle,
+    dock_height: StickyDockHeightState,
+    body_avail_height: f32,
+}
+
+impl Focusable for NetworkWindowView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl NetworkWindowView {
     pub fn new(app: Entity<InspectorApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_observed = ObservedAppState::from_app(app.read(cx));
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let net_sig = app.read(cx).network_signal.clone();
-        let net_sig_obs = cx.observe(&net_sig, |this, _, cx| {
-            let next = ObservedAppState::from_app(this.app.read(cx));
-            if next != this.observed_app {
-                this.observed_app = next;
-                cx.notify();
-            }
-        });
-        let app_obs = cx.observe(&app, |this, app, cx| {
-            let next = ObservedAppState::from_app(app.read(cx));
-            if next != this.observed_app {
-                this.observed_app = next;
+        let initial_signal = *net_sig.read(cx);
+        // Observe ONLY `NetworkSignal` so unrelated tree/canvas/property/logcat updates on the
+        // main window never wake the standalone Network window.
+        let net_sig_obs = cx.observe(&net_sig, |this, sig, cx| {
+            let next = *sig.read(cx);
+            if next != this.observed_signal {
+                this.observed_signal = next;
                 cx.notify();
             }
         });
@@ -113,89 +105,141 @@ impl NetworkWindowView {
                 this.store.pending_scroll_to_match = !this.store.search_text.trim().is_empty();
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } if !this.store.search_text.trim().is_empty() => {
-                this.store.active_match_cursor = this.store.active_match_cursor.saturating_add(1);
-                this.store.pending_scroll_to_match = true;
-                cx.notify();
+            InputEvent::PressEnter { shift, .. } if !this.store.search_text.trim().is_empty() => {
+                this.step_match(!shift, cx);
             }
             _ => {}
         });
 
         Self {
             app,
-            _app_obs: app_obs,
             _net_sig_obs: net_sig_obs,
-            observed_app: initial_observed,
+            observed_signal: initial_signal,
+            focus_handle,
             search_input,
             _search_sub: search_sub,
+            last_match_count: 0,
             store: NetworkWindowStore::default(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             resp_scroll_handles: HashMap::new(),
+            curl_scroll_handles: HashMap::new(),
+            pinned_resp_scroll: UniformListScrollHandle::new(),
+            pinned_curl_scroll: UniformListScrollHandle::new(),
+            dock_height: StickyDockHeightState::default(),
+            body_avail_height: 560.0,
         }
     }
 
-    pub(super) fn copy_text(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.store
-            .set_toast(format!("✓ 已复制{label}到剪贴板"), false);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_curl(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.toggle_curl(request_id);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_response(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        if !self.store.toggle_response(request_id) {
-            self.resp_scroll_handles.remove(&request_id);
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.last_match_count > 0 {
+            let step = if forward {
+                1
+            } else {
+                self.last_match_count - 1
+            };
+            self.store.active_match_cursor =
+                (self.store.active_match_cursor + step) % self.last_match_count;
+            self.store.pending_scroll_to_match = true;
+            cx.notify();
         }
-        cx.notify();
     }
 
-    pub(super) fn toggle_headers(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.toggle_headers(request_id);
-        cx.notify();
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let primary = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
+        if primary && key.eq_ignore_ascii_case("f") {
+            self.search_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("g") {
+            self.step_match(!ev.keystroke.modifiers.shift, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if primary && key.eq_ignore_ascii_case("w") {
+            self.store.show_export_menu = false;
+            if platform::hide_window(window) {
+                self.app.update(cx, |app, cx| {
+                    app.mark_network_window_hidden(cx);
+                });
+            } else {
+                self.app.update(cx, |app, cx| {
+                    app.network_window = None;
+                    app.network_window_visible = false;
+                    app.notify_panels(PanelMask::TOOLBAR, cx);
+                });
+                window.remove_window();
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" {
+            if self.store.show_export_menu {
+                self.store.show_export_menu = false;
+                cx.notify();
+            } else if !self.store.search_text.is_empty() {
+                self.store.search_text.clear();
+                self.store.active_match_cursor = 0;
+                self.store.pending_scroll_to_match = false;
+                self.search_input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            } else if self.store.only_failed
+                || self.store.only_matches
+                || self.store.method_filter != MethodFilter::All
+            {
+                self.store.only_failed = false;
+                self.store.only_matches = false;
+                self.store.method_filter = MethodFilter::All;
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+            cx.stop_propagation();
+        }
     }
 
-    pub(super) fn toggle_json_node(
+    fn sync_scroll_handles(&mut self, reset_all: bool, evicted_ids: &[u64]) {
+        if reset_all {
+            self.resp_scroll_handles.clear();
+            self.curl_scroll_handles.clear();
+            return;
+        }
+        for id in evicted_ids {
+            self.resp_scroll_handles.remove(id);
+            self.curl_scroll_handles.remove(id);
+        }
+        self.resp_scroll_handles
+            .retain(|id, _| self.store.expanded_resp_ids.contains(id));
+        self.curl_scroll_handles
+            .retain(|id, _| self.store.expanded_curl_ids.contains(id));
+    }
+
+    pub(super) fn schedule_toast_dismiss(&self, gen_id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_AUTO_DISMISS).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.store.dismiss_toast_if_current(gen_id) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn show_toast(
         &mut self,
-        request_id: u64,
-        path: String,
+        msg: impl Into<String>,
+        tone: ToastTone,
         cx: &mut Context<Self>,
     ) {
-        self.store.toggle_json_node(request_id, path);
+        let gen_id = self.store.set_toast(msg, tone);
         cx.notify();
-    }
-
-    pub(super) fn expand_all_json(
-        &mut self,
-        request_id: u64,
-        rec: &Arc<NetworkRecord>,
-        cx: &mut Context<Self>,
-    ) {
-        self.store.expand_all_json(request_id, rec);
-        cx.notify();
-    }
-
-    pub(super) fn collapse_all_json(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        self.store.collapse_all_json(request_id);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_pin(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        let snapshot = if self.store.pinned_request_id.is_none() {
-            self.app.read(cx).network_records_snapshot()
-        } else {
-            Vec::new()
-        };
-        self.store.toggle_pin(request_id, snapshot);
-        cx.notify();
-    }
-
-    fn unpin(&mut self, cx: &mut Context<Self>) {
-        self.store.unpin();
-        cx.notify();
+        self.schedule_toast_dismiss(gen_id, cx);
     }
 
     fn ensure_cached_response(
@@ -207,12 +251,12 @@ impl NetworkWindowView {
             ResponseCacheLookup::Ready(body) => body,
             ResponseCacheLookup::StartAsync {
                 expand_gen,
-                expanded_paths,
+                expanded_nodes,
             } => {
                 let req_id = rec.request_id;
                 let rec_for_bg = rec.clone();
                 let task = cx.background_executor().spawn(async move {
-                    let body = parse_response_body(&rec_for_bg, expand_gen, &expanded_paths);
+                    let body = parse_response_body(&rec_for_bg, expand_gen, &expanded_nodes);
                     (rec_for_bg, body)
                 });
                 cx.spawn(async move |this, cx| {
@@ -237,24 +281,28 @@ impl NetworkWindowView {
             Some(ConnectionMode::ReadOnlyFallback { .. })
         );
         let target_label = app_ref
+            .session
             .selected_process_idx
-            .and_then(|i| app_ref.processes.get(i))
+            .and_then(|i| app_ref.session.processes.get(i))
             .map(|proc_info| format!("{} (PID {})", proc_info.package_name, proc_info.pid))
             .or_else(|| {
                 app_ref
                     .snapshot
+                    .snapshot
                     .as_ref()
-                    .map(|s| format!("{} (PID {})", s.package_name, s.pid))
+                    .map(|s| format!("{} (PID {})", s.package_name(), s.pid))
             })
             .unwrap_or_else(|| "未连接进程".into());
         AppSnapshot {
             p,
-            session_gen: app_ref.session_gen,
+            glass_theme: app_ref.config.glass_theme,
+            network_session_epoch: app_ref.network_session_epoch,
             is_read_only,
-            is_connected: app_ref.session.is_some(),
+            is_connected: app_ref.session.session.is_some(),
             capturing: app_ref.network_capturing,
+            hooked_okhttp_count: app_ref.network_hooked_okhttp_count,
             total_records: app_ref.network_record_count(),
-            total_body_bytes: app_ref.network_total_body_bytes,
+            total_body_bytes: app_ref.network_buffer.total_body_bytes(),
             target_label,
             live_records: app_ref.network_records_snapshot(),
         }
@@ -334,9 +382,11 @@ impl NetworkWindowView {
             )
         };
         let capturing = snap.capturing;
+        let app_for_rescan = self.app.clone();
         let app_for_pause = self.app.clone();
         let app_for_clear = self.app.clone();
-        let has_records = snap.total_records > 0 || self.store.pinned_request_id.is_some();
+        let app_for_theme = self.app.clone();
+        let has_records = snap.total_records > 0 || self.store.pinned_record.is_some();
         let export_control = render_export_control(
             p,
             &self.store,
@@ -346,44 +396,35 @@ impl NetworkWindowView {
             cx,
         );
 
-        div()
-            .flex_shrink_0()
-            .w_full()
-            .min_h(px(44.0))
-            .pl(px(macos_traffic_light_gutter()))
-            .pr_3p5()
-            .py_1p5()
-            .bg(p.chrome_bar_bg)
-            .border_b_1()
-            .border_color(p.divider)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .window_control_area(WindowControlArea::Drag)
+        window_titlebar_frame(p)
+            .id("net-window-titlebar")
+            .accessibility_id("net-window-titlebar")
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .min_w_0()
                     .child(
                         div()
-                            .text_sm()
+                            .flex_shrink_0()
+                            .text_size(px(GlassType::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("网络请求"),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w(px(240.0))
                             .px_2p5()
                             .py_0p5()
                             .rounded_full()
                             .bg(p.accent_soft_bg)
                             .border_1()
                             .border_color(p.accent_soft_border)
-                            .text_xs()
+                            .text_size(px(GlassType::BODY))
                             .text_color(p.accent_text)
                             .truncate()
                             .child(snap.target_label.clone()),
@@ -394,13 +435,14 @@ impl NetworkWindowView {
                             .role(Role::Status)
                             .accessibility_id("net-capture-status")
                             .aria_label(state_label)
+                            .flex_shrink_0()
                             .px_2()
                             .py_0p5()
                             .rounded_full()
                             .bg(state_bg)
                             .border_1()
                             .border_color(state_border)
-                            .text_xs()
+                            .text_size(px(GlassType::CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(state_fg)
                             .child(state_label),
@@ -408,9 +450,25 @@ impl NetworkWindowView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
+                    .child(action_btn(
+                        p,
+                        "btn-net-rescan",
+                        "重扫客户端",
+                        GlassBtnKind::Secondary,
+                        snap.is_connected && !snap.is_read_only,
+                        cx.listener(move |this, _, _, cx| {
+                            app_for_rescan.update(cx, |app, cx| app.rescan_network_clients(cx));
+                            this.show_toast(
+                                "已触发重扫目标进程 OkHttp 客户端",
+                                ToastTone::Info,
+                                cx,
+                            );
+                        }),
+                    ))
                     .child(action_btn(
                         p,
                         "btn-net-pause",
@@ -441,13 +499,17 @@ impl NetworkWindowView {
                         cx.listener(move |this, _, _, cx| {
                             this.store.reset_all(true);
                             this.resp_scroll_handles.clear();
+                            this.curl_scroll_handles.clear();
                             this.list_state.reset(0);
                             app_for_clear.update(cx, |app, cx| {
                                 app.clear_network_records(cx);
                             });
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .child(theme_toggle_pill(snap.glass_theme, move |_, _, cx| {
+                        app_for_theme.update(cx, |app, cx| app.toggle_theme(cx));
+                    })),
             )
             .into_any_element()
     }
@@ -461,18 +523,6 @@ impl NetworkWindowView {
     ) -> AnyElement {
         let search_active = !self.store.search_text.trim().is_empty();
         let only_matches = self.store.only_matches;
-        let pill_base = |id: &'static str, aria: &'static str| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .accessibility_id(id)
-                .aria_label(aria)
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .border_1()
-                .text_xs()
-        };
         let search_controls = search_active.then(|| {
             let search_input_ref = self.search_input.clone();
             let has_matches = match_count > 0;
@@ -482,31 +532,20 @@ impl NetworkWindowView {
             };
             let nav_btn =
                 |id: &'static str, aria: &'static str, label: &'static str, step: usize| {
-                    pill_base(id, aria)
-                        .bg(if has_matches {
-                            p.pill_bg()
-                        } else {
-                            gpui::Background::from(p.pill_disabled_bg)
-                        })
-                        .border_color(p.border_hairline)
-                        .text_color(if has_matches {
-                            p.text_primary
-                        } else {
-                            p.text_tertiary
-                        })
-                        .when(has_matches, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if match_count > 0 {
-                                        this.store.active_match_cursor =
-                                            (this.store.active_match_cursor + step) % match_count;
-                                        this.store.pending_scroll_to_match = true;
-                                        cx.notify();
-                                    }
-                                }))
-                        })
-                        .child(label)
+                    let btn =
+                        glass_icon_btn(p, id, label, aria, GlassBtnKind::Secondary, has_matches);
+                    if has_matches {
+                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                            if match_count > 0 {
+                                this.store.active_match_cursor =
+                                    (this.store.active_match_cursor + step) % match_count;
+                                this.store.pending_scroll_to_match = true;
+                                cx.notify();
+                            }
+                        }))
+                    } else {
+                        btn
+                    }
                 };
 
             div()
@@ -534,7 +573,7 @@ impl NetworkWindowView {
                         } else {
                             p.red_soft_border
                         })
-                        .text_xs()
+                        .text_size(px(GlassType::CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if has_matches {
                             p.amber_text
@@ -543,34 +582,17 @@ impl NetworkWindowView {
                         })
                         .child(counter_label),
                 )
-                .child(
-                    pill_base("btn-net-jump-match", "定位")
-                        .bg(if has_matches {
-                            p.accent_soft_bg
-                        } else {
-                            p.pill_disabled_bg
-                        })
-                        .border_color(if has_matches {
-                            p.accent_soft_border
-                        } else {
-                            p.border_hairline
-                        })
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if has_matches {
-                            p.accent_text
-                        } else {
-                            p.text_tertiary
-                        })
-                        .when(has_matches, |d| {
-                            d.cursor_pointer()
-                                .hover(move |s| s.border_color(p.border_accent))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.pending_scroll_to_match = true;
-                                    cx.notify();
-                                }))
-                        })
-                        .child("定位"),
-                )
+                .child(action_btn(
+                    p,
+                    "btn-net-jump-match",
+                    "定位",
+                    GlassBtnKind::TintBlue,
+                    has_matches,
+                    cx.listener(|this, _, _, cx| {
+                        this.store.pending_scroll_to_match = true;
+                        cx.notify();
+                    }),
+                ))
                 .child(nav_btn(
                     "btn-net-prev-match",
                     "上一条匹配",
@@ -579,47 +601,28 @@ impl NetworkWindowView {
                 ))
                 .child(nav_btn("btn-net-next-match", "下一条匹配", "↓", 1))
                 .child(
-                    pill_base("btn-net-only-matches", "仅看匹配")
-                        .bg(if only_matches {
-                            p.accent_soft_bg
-                        } else {
-                            p.subcard_bg
-                        })
-                        .border_color(if only_matches {
-                            p.accent_soft_border
-                        } else {
-                            p.border_hairline
-                        })
-                        .hover(move |s| s.border_color(p.border_accent))
-                        .text_color(if only_matches {
-                            p.accent_text
-                        } else {
-                            p.text_secondary
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    glass_chip(p, "btn-net-only-matches", "仅看匹配", only_matches).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.store.only_matches = !this.store.only_matches;
                             this.store.pending_scroll_to_match = true;
                             cx.notify();
-                        }))
-                        .child("仅看匹配"),
+                        }),
+                    ),
                 )
-                .child(
-                    pill_base("btn-net-clear-search", "清除")
-                        .bg(p.pill_bg())
-                        .border_color(p.border_hairline)
-                        .hover(move |s| s.border_color(p.border_accent))
-                        .text_color(p.text_secondary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.store.search_text.clear();
-                            this.store.active_match_cursor = 0;
-                            this.store.pending_scroll_to_match = false;
-                            search_input_ref.update(cx, |inp, cx| inp.set_value("", window, cx));
-                            cx.notify();
-                        }))
-                        .child("清除"),
-                )
+                .child(action_btn(
+                    p,
+                    "btn-net-clear-search",
+                    "清除",
+                    GlassBtnKind::Secondary,
+                    true,
+                    cx.listener(move |this, _, window, cx| {
+                        this.store.search_text.clear();
+                        this.store.active_match_cursor = 0;
+                        this.store.pending_scroll_to_match = false;
+                        search_input_ref.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        cx.notify();
+                    }),
+                ))
         });
 
         div()
@@ -644,219 +647,130 @@ impl NetworkWindowView {
             )
             .children(search_controls)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .p_0p5()
-                    .rounded_full()
-                    .bg(p.segment_track_bg)
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .children(MethodFilter::ALL.into_iter().map(|mf| {
-                        let active = self.store.method_filter == mf;
-                        let id = SharedString::from(format!("net-filter-{}", mf.label()));
-                        div()
-                            .id(id.clone())
-                            .role(Role::Button)
-                            .accessibility_id(id)
-                            .aria_label(mf.label())
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .bg(if active {
-                                p.segment_active_bg
-                            } else {
-                                gpui::rgba(0x00000000)
-                            })
-                            .text_color(if active {
-                                p.text_primary
-                            } else {
-                                p.text_secondary
-                            })
-                            .hover(move |s| s.text_color(p.text_primary))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.store.method_filter = mf;
-                                cx.notify();
-                            }))
-                            .child(mf.label())
-                    })),
+                glass_chip(p, "btn-net-only-failed", "仅失败", self.store.only_failed).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.store.only_failed = !this.store.only_failed;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                glass_segment_track(p).children(MethodFilter::ALL.into_iter().map(|mf| {
+                    let active = self.store.method_filter == mf;
+                    let id = SharedString::from(format!("net-filter-{}", mf.label()));
+                    glass_segment_item(p, id, mf.label(), mf.label(), active).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.store.method_filter = mf;
+                            cx.notify();
+                        },
+                    ))
+                })),
             )
             .into_any_element()
     }
 
-    fn render_pin_banner(
-        &self,
-        p: GlassPalette,
-        hidden_new_count: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.store.pinned_request_id.map(|_| {
-            let banner_msg = if hidden_new_count > 0 {
-                format!(
-                    "📌 视图已固定 · 后台新捕获 +{hidden_new_count} 条请求（当前位置静止不跳动）"
-                )
-            } else {
-                "📌 视图已固定 · 新请求将在后台暂存，不会导致当前查看位置闪烁或滚动".to_string()
-            };
-            div()
-                .id("net-pin-banner")
-                .role(Role::Status)
-                .accessibility_id("net-pin-banner")
-                .aria_label(banner_msg.clone())
-                .flex_shrink_0()
-                .w_full()
-                .px_3p5()
-                .py_1p5()
-                .bg(p.accent_soft_bg)
-                .border_b_1()
-                .border_color(p.accent_soft_border)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_xs()
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent_text)
-                        .child(banner_msg),
-                )
-                .child(
-                    div()
-                        .id("btn-net-unpin-banner")
-                        .role(Role::Button)
-                        .accessibility_id("btn-net-unpin-banner")
-                        .aria_label("取消固定并同步")
-                        .px_2p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(p.pill_bg())
-                        .border_1()
-                        .border_color(p.border_accent)
-                        .hover(move |s| s.bg(p.pill_hover_bg()))
-                        .text_color(p.text_primary)
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.unpin(cx)))
-                        .child("取消固定并同步"),
-                )
-                .into_any_element()
-        })
-    }
-
     fn render_status_bar(
         &self,
-        p: GlassPalette,
+        snap: &AppSnapshot,
         shown_count: usize,
-        total_records: usize,
-        hidden_new_count: usize,
-        total_body_bytes: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let status_label = self.store.toast_text.clone().unwrap_or_else(|| {
-            "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · 点击「📌 固定」冻结防跳动"
-                .into()
-        });
+        let p = snap.p;
+        let status_label = self
+            .store
+            .toast
+            .text()
+            .unwrap_or(
+                "点击 URL 展开完整 cURL · 点击「固定」吸顶大视野查看 · ⌘F 搜索 / ⌘G 下一条 / Esc 清筛选",
+            )
+            .to_string();
+        let status_color = if self.store.toast.text().is_some() {
+            self.store.toast.tone().text_color(p)
+        } else {
+            p.text_secondary
+        };
         let reveal_btn = self
             .store
             .last_export_path
             .clone()
             .map(|export_path| render_reveal_export_btn(p, export_path, cx));
-        let counter_str = if hidden_new_count > 0 {
-            format!(
-                "{shown_count} / {total_records} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB",
-                format_byte_size(total_body_bytes as u64)
-            )
+        let okhttp_suffix = if snap.is_connected && !snap.is_read_only {
+            format!(" · OkHttp {}", snap.hooked_okhttp_count)
         } else {
-            format!(
-                "{shown_count} / {total_records} 条 · 缓冲 {} / 32 MB",
-                format_byte_size(total_body_bytes as u64)
-            )
+            String::new()
         };
-        div()
-            .flex_shrink_0()
-            .h(px(30.0))
-            .px_3p5()
-            .bg(p.status_bar_bg)
-            .border_t_1()
-            .border_color(p.divider)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .id("net-status-toast")
-                            .role(Role::Status)
-                            .accessibility_id("net-status-toast")
-                            .aria_label(status_label.clone())
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if self.store.toast_is_error {
-                                p.red_text
-                            } else if self.store.toast_text.is_some() {
-                                p.green_text
-                            } else {
-                                p.text_secondary
-                            })
-                            .child(status_label),
-                    )
-                    .children(reveal_btn),
-            )
-            .child(
-                div()
-                    .id("net-status-counter")
-                    .role(Role::Status)
-                    .accessibility_id("net-status-counter")
-                    .aria_label(counter_str.clone())
-                    .flex_shrink_0()
-                    .text_color(p.text_tertiary)
-                    .child(counter_str),
-            )
-            .into_any_element()
+        let counter_str = format!(
+            "{shown_count} / {} 条 · 缓冲 {} / 32 MB{okhttp_suffix}",
+            snap.total_records,
+            format_byte_size(snap.total_body_bytes as u64)
+        );
+        window_status_bar(
+            p,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .id("net-status-toast")
+                        .role(Role::Status)
+                        .accessibility_id("net-status-toast")
+                        .aria_label(status_label.clone())
+                        .min_w_0()
+                        .truncate()
+                        .text_color(status_color)
+                        .child(status_label),
+                )
+                .children(reveal_btn),
+            div()
+                .id("net-status-counter")
+                .role(Role::Status)
+                .accessibility_id("net-status-counter")
+                .aria_label(counter_str.clone())
+                .flex_shrink_0()
+                .text_color(p.text_tertiary)
+                .child(counter_str),
+        )
+        .into_any_element()
     }
 }
 
 impl Render for NetworkWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_height = f32::from(window.viewport_size().height);
+        self.body_avail_height = (window_height - 120.0).max(260.0);
+        let resp_max_h = compute_adaptive_response_max_height(window_height);
+
         let snap = self.read_app_snapshot(cx);
         let prev_len = self.list_state.item_count();
-        let mut outcome = self.store.sync(snap.session_gen, &snap.live_records);
+        let mut outcome = self
+            .store
+            .sync(snap.network_session_epoch, &snap.live_records);
 
+        self.sync_scroll_handles(outcome.reset_all_scroll_handles, &outcome.evicted_ids);
         if outcome.reset_all_scroll_handles {
-            self.resp_scroll_handles.clear();
-        } else {
-            for id in &outcome.evicted_ids {
-                self.resp_scroll_handles.remove(id);
-            }
-            self.resp_scroll_handles
-                .retain(|id, _| self.store.expanded_resp_ids.contains(id));
+            self.pinned_resp_scroll = UniformListScrollHandle::new();
+            self.pinned_curl_scroll = UniformListScrollHandle::new();
+            self.dock_height.end_drag();
         }
 
         let mut open_curl_map = HashMap::new();
+        let mut open_curl_handles = HashMap::new();
         let mut open_resp_map = HashMap::new();
         let mut open_resp_handles = HashMap::new();
         for row in &outcome.display_rows {
             let req_id = row.rec.request_id;
             if self.store.expanded_curl_ids.contains(&req_id) {
-                open_curl_map.insert(req_id, self.store.ensure_cached_curl(&row.rec));
+                let preview = self.store.ensure_cached_curl(&row.rec);
+                if matches!(preview, store::CachedCurlPreview::Virtualized { .. }) {
+                    open_curl_handles.insert(
+                        req_id,
+                        self.curl_scroll_handles.entry(req_id).or_default().clone(),
+                    );
+                }
+                open_curl_map.insert(req_id, preview);
             }
             if self.store.expanded_resp_ids.contains(&req_id) {
                 open_resp_map.insert(req_id, self.ensure_cached_response(&row.rec, cx));
@@ -866,6 +780,15 @@ impl Render for NetworkWindowView {
                 );
             }
         }
+
+        let pinned_rec = self.store.pinned_record.clone();
+        let pinned_curl_preview = pinned_rec
+            .as_ref()
+            .filter(|_| self.store.pinned_curl_open)
+            .map(|rec| self.store.ensure_cached_curl(rec));
+        let pinned_resp_body = pinned_rec
+            .as_ref()
+            .map(|rec| self.ensure_cached_response(rec, cx));
 
         outcome.dirty_ids.extend(self.store.take_dirty_list_ids());
         let new_row_ids: Vec<u64> = outcome
@@ -889,8 +812,9 @@ impl Render for NetworkWindowView {
         let p = snap.p;
         let shown_count = outcome.display_rows.len();
         let match_count = outcome.match_count;
+        self.last_match_count = match_count;
         let active_row_idx = outcome.active_row_idx;
-        let pinned_request_id = self.store.pinned_request_id;
+        let pinned_request_id = self.store.pinned_request_id();
 
         let header_bar = self.render_header_bar(&snap, shown_count, cx);
         let fallback_banner = snap.is_read_only.then(|| {
@@ -907,24 +831,38 @@ impl Render for NetworkWindowView {
                 .child("当前处于纯 ADB 只读降级模式（非可调试进程或未挂载 JVMTI 探针），无法拦截进程内网络请求。切换至可调试 Debug 进程后将自动开启采集。")
         });
         let filter_bar = self.render_filter_bar(p, match_count, outcome.current_match_pos, cx);
-        let pin_banner = self.render_pin_banner(p, outcome.hidden_new_count, cx);
-        let status_bar = self.render_status_bar(
-            p,
-            shown_count,
-            snap.total_records,
-            outcome.hidden_new_count,
-            snap.total_body_bytes,
-            cx,
-        );
+        let pin_dock =
+            pinned_rec
+                .as_ref()
+                .zip(pinned_resp_body.as_ref())
+                .map(|(rec, resp_body)| {
+                    let dock_h = self.dock_height.dock_height_px(self.body_avail_height);
+                    render_sticky_pin_dock(StickyPinDockCtx {
+                        p,
+                        rec,
+                        dock_height_px: dock_h,
+                        is_maximized: self.dock_height.is_maximized(),
+                        is_dragging: self.dock_height.is_dragging(),
+                        curl_preview: pinned_curl_preview.as_ref(),
+                        curl_handle: self.pinned_curl_scroll.clone(),
+                        resp_body,
+                        resp_handle: self.pinned_resp_scroll.clone(),
+                        headers_open: self.store.expanded_header_ids.contains(&rec.request_id),
+                        view_entity: cx.entity(),
+                    })
+                });
+        let status_bar = self.render_status_bar(&snap, shown_count, cx);
 
         let list_content = if outcome.display_rows.is_empty() {
             render_empty_list(p, snap.total_records == 0)
         } else {
             let rows_rc = Rc::new(outcome.display_rows);
             let open_curl_rc = Rc::new(open_curl_map);
+            let open_curl_handles_rc = Rc::new(open_curl_handles);
             let open_resp_rc = Rc::new(open_resp_map);
             let open_handles_rc = Rc::new(open_resp_handles);
             let expanded_header_ids = self.store.expanded_header_ids.clone();
+            let search_query_rc = Rc::new(self.store.search_text.clone());
             let view_entity = cx.entity();
 
             div()
@@ -948,9 +886,12 @@ impl Render for NetworkWindowView {
                             match_count,
                             active_row_idx,
                             pinned_request_id,
-                            curl_lines: open_curl_rc.get(&req_id),
+                            search_query: search_query_rc.as_str(),
+                            curl_preview: open_curl_rc.get(&req_id),
+                            curl_handle: open_curl_handles_rc.get(&req_id).cloned(),
                             cached_resp: open_resp_rc.get(&req_id),
                             resp_handle: open_handles_rc.get(&req_id).cloned(),
+                            resp_max_h,
                             headers_open: expanded_header_ids.contains(&req_id),
                             view_entity: view_entity.clone(),
                         })
@@ -963,6 +904,23 @@ impl Render for NetworkWindowView {
 
         div()
             .id("network-window-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_dock_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_dock_mouse_up(ev, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_dock_mouse_up(ev, cx);
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -972,7 +930,7 @@ impl Render for NetworkWindowView {
             .child(header_bar)
             .children(fallback_banner)
             .child(filter_bar)
-            .children(pin_banner)
+            .children(pin_dock)
             .child(list_content)
             .child(status_bar)
     }

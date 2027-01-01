@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "release-baseline",
+      "mode": "desktop",
+      "ac_ids": ["AC-01"],
+      "test": "tests/release-baseline.e2e.ts",
+      "args": ["--reporter", "list"],
+      "env": {
+        "AUI_E2E_PKG": "com.google.samples.apps.nowinandroid.demo.debug"
+      },
+      "pass_pattern": "\\[Release Baseline\\] profile=release[\\s\\S]*cold_open_ms=[1-9]\\d* warm_open_ms=[1-9]\\d* workspace_switch_ms=[1-9]\\d*[\\s\\S]*refresh_20x_ms: min=[1-9]\\d* p50=[1-9]\\d* p95=[1-9]\\d* max=[1-9]\\d*[\\s\\S]*host_workspace_after_20x: footprint=[\\d.]+MB rss=[\\d.]+MB",
+      "summary": "Release 实机基线复测通过（在线模拟器公开包 NowInAndroid 冷/热启、工作区切屏、20×快照与宿主 footprint/RSS 全部落盘且宿主机 config.json 零污染）"
+    },
+    {
+      "id": "zero-dom-json-and-curl-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "cargo",
+        "test",
+        "-p",
+        "inspector-protocol",
+        "--lib",
+        "--",
+        "--nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*zero_dom_pretty_json_handles_nesting_escapes_unicode_numbers_and_rejects_malformed \\.\\.\\. ok)(?=[\\s\\S]*zero_dom_pretty_json_preview_bounds_2mb_payload_fast_and_write_curl_to_matches_format_curl \\.\\.\\. ok)(?=[\\s\\S]*wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method \\.\\.\\. ok)",
+      "summary": "零 DOM 流式 JSON 美化器与零分配 write_curl_to 单元测试全绿（含嵌套/转义/Unicode/畸形回退/2MB 有界预览与 WP-02 字节一致校验）"
+    },
+    {
+      "id": "curl-2mb-preview-release",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "-p",
+        "inspector-app",
+        "--bin",
+        "inspector-app",
+        "large_2mb_post_curl_preview",
+        "--",
+        "--nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*\\[WP-03 Bench\\] 2MB POST curl preview build: 0\\.\\d+ ms)(?=[\\s\\S]*large_2mb_post_curl_preview_is_bounded_virtualized_and_sub_millisecond \\.\\.\\. ok)",
+      "summary": "Release 模式 2MB POST JSON cURL 有界虚拟化预览主线程构建耗时 < 1 ms、行数/常数 DOM 上界及 >64KB 异步复制判断全绿"
+    },
+    {
+      "id": "streaming-export-alloc-release",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "-p",
+        "inspector-app",
+        "--test",
+        "streaming_export_alloc",
+        "--",
+        "--nocapture"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*\\[WP-03 CountingAlloc\\] TXT 16x2MB peak extra alloc =)(?=[\\s\\S]*\\[WP-03 CountingAlloc\\] Excel 16x2MB peak extra alloc =)(?=[\\s\\S]*\\[WP-03 CountingAlloc\\] JSON 16x2MB peak extra alloc =)(?=[\\s\\S]*streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts \\.\\.\\. ok)",
+      "summary": "独立 CountingAlloc 全局分配器 16×2MB 满载流式导出实测 TXT < 256 KiB、Excel < 2 MiB、JSON < 6 MiB，且 .xlsx sheet1.xml 5 列表头/内容、JSON 5 字段与 USERPROFILE 回退全绿"
+    },
+    {
+      "id": "project-quality-gate",
+      "mode": "command",
+      "ac_ids": ["AC-05"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "(?=[\\s\\S]*source_root_cache_avoids_render_stat_and_rejects_stale_async_checks \\.\\.\\. ok)(?=[\\s\\S]*writes_valid_json_txt_and_native_xlsx_including_oversized_cell_truncation \\.\\.\\. ok)(?=[\\s\\S]*All checks passed)",
+      "summary": "全量项目质量门禁（SourceRootValidityCache 非渲染期缓存单测、全量 Rust 单测、Host-JVM 自测、LOC 基线、版本同步、rustfmt、clippy）全部通过"
+    }
+  ]
+}

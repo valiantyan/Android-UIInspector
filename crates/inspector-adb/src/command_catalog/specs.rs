@@ -16,6 +16,7 @@ pub(super) const fn p_text(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Text,
@@ -36,6 +37,7 @@ pub(super) const fn p_tokens(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: true,
         omit_if_value: None,
         kind: ParamKind::Text,
@@ -57,9 +59,31 @@ pub(super) const fn p_prefixed(
         default_value,
         required,
         prefix_flag: Some(prefix_flag),
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Text,
+    }
+}
+
+pub(super) const fn p_global_prefixed(
+    key: &'static str,
+    label: &'static str,
+    prefix_flag: &'static str,
+    placeholder: &'static str,
+    default_value: &'static str,
+    required: bool,
+) -> ParamSpec {
+    ParamSpec {
+        before_base_args: true,
+        ..p_prefixed(
+            key,
+            label,
+            prefix_flag,
+            placeholder,
+            default_value,
+            required,
+        )
     }
 }
 
@@ -71,6 +95,7 @@ pub(super) const fn p_pkg(key: &'static str, label: &'static str, required: bool
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Package,
@@ -90,6 +115,7 @@ pub(super) const fn p_flag(
         default_value: if default_on { "true" } else { "" },
         required: false,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::Flag { flag, default_on },
@@ -110,6 +136,7 @@ pub(super) const fn p_choice(
         default_value: default,
         required: false,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value,
         kind: ParamKind::Choice { options, default },
@@ -130,6 +157,7 @@ pub(super) const fn p_file(
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: multi,
         omit_if_value: None,
         kind: ParamKind::LocalFile { multi },
@@ -149,6 +177,7 @@ pub(super) const fn p_dir(
         default_value: "",
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::LocalDir,
@@ -169,6 +198,7 @@ pub(super) const fn p_remote(
         default_value,
         required,
         prefix_flag: None,
+        before_base_args: false,
         split_tokens: false,
         omit_if_value: None,
         kind: ParamKind::RemotePath,
@@ -256,11 +286,11 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
         TargetScope::Host,
         DangerLevel::Safe,
         &["start-server"],
-        &[p_prefixed(
+        &[p_global_prefixed(
             "one_device",
-            "仅连接单设备 (--one-device)",
+            "限定单设备",
             "--one-device",
-            "可选 SERIAL 或 USB 地址",
+            "可选 --one-device SERIAL 或 USB 地址",
             "",
             false,
         )],
@@ -343,12 +373,12 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
         &[
             p_text(
                 "addr",
-                "配对地址 HOST:PORT",
-                "例如 192.168.1.88:37123",
+                "配对地址",
+                "HOST:PORT，如 192.168.1.88:37123",
                 "",
                 true,
             ),
-            p_text("code", "配对码 (PAIRING CODE)", "例如 482910", "", true),
+            p_text("code", "配对码", "6 位数字配对码，如 482910", "", true),
         ],
     ),
     cmd_refresh(
@@ -361,8 +391,8 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
         &["disconnect"],
         &[p_text(
             "addr",
-            "HOST[:PORT]（留空断开全部）",
-            "可选 192.168.1.88:5555",
+            "设备地址",
+            "可选 HOST[:PORT]，留空断开全部",
             "",
             false,
         )],
@@ -541,7 +571,7 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
             p_flag("r", "覆盖安装 (-r)", "-r", true),
             p_flag("t", "允许测试包 (-t)", "-t", true),
             p_flag("d", "允许降级 (-d)", "-d", false),
-            p_flag("g", "授予全部运行时权限 (-g)", "-g", true),
+            p_flag("g", "授予全部运行时权限 (-g)", "-g", false),
             p_flag("instant", "免安装应用 (--instant)", "--instant", false),
             p_flag(
                 "no_streaming",
@@ -729,11 +759,11 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
             p_flag("t", "允许测试包 (-t)", "-t", true),
             p_flag("d", "允许降级 (-d)", "-d", false),
             p_flag("p", "增量部分安装 (-p)", "-p", false),
-            p_flag("g", "授予运行时权限 (-g)", "-g", true),
+            p_flag("g", "授予运行时权限 (-g)", "-g", false),
             p_file(
                 "apks",
-                "多个 APK 路径（空格分隔，含空格请加引号）",
-                "点击选择多个 .apk",
+                "多个 APK 路径",
+                "选择或输入多个 .apk（空格分隔，含空格加引号）",
                 true,
                 true,
             ),
@@ -751,7 +781,7 @@ pub(super) static CORE_SPECS: &[AdbCommandSpec] = &[
             p_flag("r", "覆盖安装 (-r)", "-r", true),
             p_flag("t", "允许测试包 (-t)", "-t", true),
             p_flag("d", "允许降级 (-d)", "-d", false),
-            p_flag("g", "授予运行时权限 (-g)", "-g", true),
+            p_flag("g", "授予运行时权限 (-g)", "-g", false),
             p_file("apks", "多个 APK 路径", "点击选择多个包文件", true, true),
         ],
     ),

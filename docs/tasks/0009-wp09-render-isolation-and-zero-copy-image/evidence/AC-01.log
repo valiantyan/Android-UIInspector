@@ -1,0 +1,50 @@
+[e2e-project] step=wp09-core-unit-tests mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib state::tree_model::tests -- --nocapture; cargo test --locked -p inspector-app --lib state::stores::tests -- --nocapture; cargo test --locked -p inspector-app --lib views::theme::tests -- --nocapture; cargo test --locked -p inspector-app --test streaming_export_alloc -- --nocapture; echo '"'"'WP09_AC01_OK'"'"''
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.96s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 4 tests
+test state::tree_model::tests::tree_row_item_is_compact_8_bytes_with_zero_string_clones ... ok
+test state::tree_model::tests::search_debounce_coalesces_rapid_keystrokes_commits_empty_immediately_and_flushes ... ok
+test state::tree_model::tests::ensure_tree_model_indexes_rows_accurately_across_filters_and_compact_mode ... ok
+test state::tree_model::tests::quick_filters_collapse_and_hide_invisible_nodes_accurately ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 1 test
+test state::stores::tests::click_to_edit_slot_keeps_zero_idle_editors_on_node_switch_and_at_most_one_when_active ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 4 tests
+test views::theme::tests::theme_mode_resolves_explicit_override_and_os_fallback ... ok
+test views::theme::tests::palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders ... ok
+test views::theme::tests::glass_shadow_groups_drop_inset_specular_and_emit_exactly_one_outer_shadow ... ok
+test views::theme::tests::dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 0.00s
+
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.13s
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/161538f1402c4315/out/streaming_export_alloc-161538f1402c4315)
+
+running 1 test
+[WP-03 CountingAlloc] TXT 16x2MB peak extra alloc = 65636 bytes (64.1 KiB)
+[WP-03 CountingAlloc] Excel 16x2MB peak extra alloc = 919557 bytes (898.0 KiB / 0.88 MiB)
+[WP-03 CountingAlloc] JSON 16x2MB peak extra alloc = 65636 bytes (64.1 KiB / 0.06 MiB)
+test streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.84s
+
+WP09_AC01_OK
+
+[e2e-project] exit_code=0

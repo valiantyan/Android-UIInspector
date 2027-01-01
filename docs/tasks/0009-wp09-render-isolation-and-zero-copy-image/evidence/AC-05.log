@@ -1,0 +1,82 @@
+[e2e-project] step=wp09-and-existing-desktop-e2e mode=desktop ac_ids=AC-05
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/wp09-render-isolation.e2e.ts tests/desktop-inspector.e2e.ts tests/network-curl-window.e2e.ts tests/adb-command-center.e2e.ts tests/coverage-gaps.e2e.ts tests/release-baseline.e2e.ts tests/wp02-desktop-fixes.e2e.ts tests/wp07-ui-chrome.e2e.ts tests/wp08-ux-features.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp09-and-existing-desktop-e2e-42p03cx6
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2ca43-060a-7a9e-99a1-3ab889dca52a · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > opens from Launcher with curated frequent chapter and executes host devices command 2.11s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > guards destructive kill-server action and preserves long adb help output 1.01s
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > executes device-scoped get-state with serial injection and toggles favorites 877ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > aborts a running streaming ADB command cleanly via Stop button 806ms
+ ✓ |desktop| tests/adb-command-center.e2e.ts (4 tests) 4.81s
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > opens SetupGuide health check page, verifies ADB health, copies brew command, rechecks, and returns to Launcher 760ms
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > degrades gracefully to Read-Only Fallback when attaching to non-debuggable Release sample app 4.40s
+ ✓ |desktop| tests/coverage-gaps.e2e.ts (2 tests) 5.16s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > discovers online Android device and running debuggable app matching ADB ground truth 1.03s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > starts debugging from launcher via Enter shortcut immediately after launch 1.04s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > connects via launcher start button, attaches JVMTI probe, and renders phone detail workspace panels 1.21s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > picks a node by clicking phone screenshot canvas and updates property inspector details 1.39s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > navigates hierarchy tree via keyboard arrows, verifies selection actually changes, and copies node metadata 1.32s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles bounds overlay, tree filter chips with real tree assertions, auto-sync, manual refresh, and ADB log drawer 2.11s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > filters hierarchy tree via search input and Cmd+F / Esc shortcuts 1.43s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > hot-edits numeric width live with verified pixel delta and restores via single-node reset and reset-all 2.08s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > returns to launcher and reconnects same PID reusing existing JVMTI probe without crashing target app 1.21s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > opens toolbar popovers above sibling rows and workspace panels, switches cleanly, and dismisses on re-click or outside click 1.88s
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > toggles Apple Liquid Glass dark and light themes from launcher and workspace 1.03s
+stdout | |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks
+[Perf E2E] connect=132ms, 5x refresh=[72,73,74,74,75]ms (median=74ms), filter=127ms, target_pss=35185KB->44101KB, host_rss=117760KB->154512KB (delta=36752KB)
+   ✓ |desktop| tests/desktop-inspector.e2e.ts > Android UI Inspector desktop app > stays fast and leak-free across repeated refreshes with strict target PSS and host RSS checks 1.85s
+ ✓ |desktop| tests/desktop-inspector.e2e.ts (12 tests) 17.56s
+stderr | |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > pins list to prevent live drift, shows URL-only card expanding full cURL on click, copies cURL, and expands collapsible JSON tree on response click 2.19s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > searches strictly by URL, highlights matched cards, rejects non-URL headers, and jumps via quick-jump controls 1.44s
+   ✓ |desktop| tests/network-curl-window.e2e.ts > Network cURL standalone window E2E > exports captured requests to real JSON, TXT, and Excel files on disk and verifies menu options and file contents 1.57s
+ ✓ |desktop| tests/network-curl-window.e2e.ts (3 tests) 5.20s
+stdout | |desktop| tests/release-baseline.e2e.ts > Release real-device baseline benchmark > records cold/warm launch, workspace switch, 20x snapshot refreshes, and host footprint RSS without touching host config
+[Release Baseline] profile=debug binary_bytes=68691872 device=sdk gphone64 arm64 api=37 screen=1280x2856
+[Release Baseline] cold_open_ms=412 warm_open_ms=485 workspace_switch_ms=133
+[Release Baseline] refresh_20x_ms: min=75 p50=123 p95=174 max=174 samples=[81,78,75,123,122,122,83,124,133,85,84,152,174,142,133,150,88,125,123,125]
+[Release Baseline] host_launcher: footprint=98MB rss=115MB
+[Release Baseline] host_workspace_before: footprint=118MB rss=139.8MB
+[Release Baseline] host_workspace_after_20x: footprint=125MB rss=133.9MB
+[Release Baseline] target_pss_kb: before=35597 after=43049 delta=7452
+   ✓ |desktop| tests/release-baseline.e2e.ts > Release real-device baseline benchmark > records cold/warm launch, workspace switch, 20x snapshot refreshes, and host footprint RSS without touching host config 4.58s
+ ✓ |desktop| tests/release-baseline.e2e.ts (1 test) 4.58s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > closing ADB window during device refresh never deadlocks main window scanning state 1.78s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > diff drawer single-property restore removes entry cleanly via native ResetProperty without reverse diff 2.06s
+   ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts > WP-02 desktop bug, concurrency, and resilience regressions > network window retains captured requests and export actions after target app is force-stopped 2.69s
+ ✓ |desktop| tests/wp02-desktop-fixes.e2e.ts (3 tests) 6.54s
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > maintains single-row 44px workspace toolbar, secondary IDE strip, dirty-only reset-all, and narrow spacing grid at 960x640 3.63s
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > renders ADB Command Center at minimum 720x480 with single-indent titlebar, unified bottom status toast, theme toggle, and non-collapsed console 4.95s
+stderr | |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > shows Launcher Release readonly badge + accurate count, and unifies Network Window theme toggle, emoji-free pin banner, and 3s toast
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > shows Launcher Release readonly badge + accurate count, and unifies Network Window theme toggle, emoji-free pin banner, and 3s toast 6.88s
+ ✓ |desktop| tests/wp07-ui-chrome.e2e.ts (3 tests) 15.46s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > displays canvas zoom percentage, exits color picker on Esc, selects first search match on Enter, copies readonly diagnostic value, and exports Compose & XML Diff 2.67s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Network Window 仅失败 filter on HTTP 500 traffic, PATCH chip, OkHttp count/rescan, non-collapsing cURL body, and ⌘F/Esc/⌘W shortcuts 2.10s
+   ✓ |desktop| tests/wp08-ux-features.e2e.ts > WP-08 UX shortcuts, Compose/XML Diff, Network failure filter, and multi-window safety > supports Launcher wireless/restart controls, ADB window ⌘F/Esc/multi-word search/Downloads default, and protects standalone window when closing main window 3.55s
+ ✓ |desktop| tests/wp08-ux-features.e2e.ts (3 tests) 8.32s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > Click-to-Edit keeps idle properties as static pills, activates single input on click, cancels on Esc, commits live pixel delta on Enter, and resets cleanly 2.51s
+stdout | |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state
+[WP-09 E2E] Network window reuse latency = 2.27 ms
+[WP-09 E2E] ADB window reuse latency = 1.92 ms
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > hides and reuses standalone Network and ADB windows in under 5ms while preserving filter and console state 3.50s
+   ✓ |desktop| tests/wp09-render-isolation.e2e.ts > WP-09 render isolation, Click-to-Edit properties, standalone window reuse (<5ms), and unclipped popovers > keeps canvas/tree high-frequency hover, ColorReadoutBadge, and deferred toolbar popovers responsive and unclipped 2.47s
+ ✓ |desktop| tests/wp09-render-isolation.e2e.ts (3 tests) 8.49s
+
+ Test Files  9 passed (9)
+      Tests  34 passed (34)
+   Start at  12:01:59
+   Duration  76.37s (1m 16s)
+Screenshots  .e2e/run-wp09-and-existing-desktop-e2e-42p03cx6/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-ae92940365d51f4e/attempt-1/screenshots/001-wp07-workspace-960x640-dark.png
+             .e2e/run-wp09-and-existing-desktop-e2e-42p03cx6/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-ae92940365d51f4e/attempt-1/screenshots/002-wp07-workspace-960x640-light.png
+             .e2e/run-wp09-and-existing-desktop-e2e-42p03cx6/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-9579609745565446/attempt-1/screenshots/001-wp07-adb-720x480-dark.png
+             .e2e/run-wp09-and-existing-desktop-e2e-42p03cx6/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-9579609745565446/attempt-1/screenshots/002-wp07-adb-720x480-light.png
+             .e2e/run-wp09-and-existing-desktop-e2e-42p03cx6/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-4f7da04a0ae5bfc8/attempt-1/screenshots/001-wp07-network-light.png
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=34 passed=34 failed=0 flaky=0 skipped=0 interrupted=0

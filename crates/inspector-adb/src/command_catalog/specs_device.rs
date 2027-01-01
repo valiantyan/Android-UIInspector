@@ -101,9 +101,9 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
                 ),
                 p_tokens(
                     "filter",
-                    "过滤规则 / 附加参数",
-                    "可选，如 -t 200 *:E",
-                    "-t 200",
+                    "过滤规则 / 参数",
+                    "可选，如 -T 200 *:E",
+                    "-T 200",
                     false,
                 ),
             ],
@@ -130,9 +130,9 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             ),
             p_tokens(
                 "args",
-                "附加参数（如 top / windows / 包名）",
-                "top",
-                "top",
+                "附加参数",
+                "可选，如 activity: top / window: windows / meminfo: 包名",
+                "",
                 false,
             ),
         ],
@@ -170,7 +170,7 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             &[
                 p_prefixed(
                     "limit",
-                    "时长上限秒 (--time-limit)",
+                    "时长上限 (秒)",
                     "--time-limit",
                     "例如 30",
                     "30",
@@ -212,8 +212,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         &["shell", "getprop"],
         &[p_text(
             "key",
-            "属性键（留空查全部）",
-            "ro.build.version.release",
+            "属性键",
+            "留空查全部，如 ro.build.version.release",
             "",
             false,
         )],
@@ -243,8 +243,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             &["bugreport"],
             &[p_dir(
                 "path",
-                "本地保存目录（可选）",
-                "选择导出目录，留空使用当前目录",
+                "本地保存目录",
+                "选择导出目录（默认下载目录）",
                 false,
             )],
         )
@@ -276,13 +276,13 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             p_flag("nosystem", "排除系统应用 (-nosystem)", "-nosystem", true),
             p_prefixed(
                 "file",
-                "输出 .ab 文件 (-f)",
+                "输出 .ab 文件",
                 "-f",
                 "/path/to/backup.ab",
                 "",
                 true,
             ),
-            p_tokens("pkgs", "包名列表（可选）", "com.demo.app", "", false),
+            p_tokens("pkgs", "包名列表", "可选，如 com.demo.app", "", false),
         ],
     ),
     cmd(
@@ -316,10 +316,10 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
                 p_flag("no_stdin", "不读 stdin (-n)", "-n", true),
                 p_flag("no_pty", "禁用 PTY (-T)", "-T", false),
                 p_flag("no_sep", "关闭分离退出码 (-x)", "-x", false),
-                p_tokens(
+                p_text(
                     "cmd",
                     "Shell 命令与参数",
-                    "例如 ls -la /sdcard",
+                    "例如 ls -la \"/sdcard/Download\"",
                     "uname -a",
                     true,
                 ),
@@ -361,8 +361,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         &["shell", "wm", "size"],
         &[p_text(
             "val",
-            "WxH 或 reset（留空查询）",
-            "1080x2400 或 reset",
+            "目标分辨率",
+            "留空查询，或填 1080x2400 / reset",
             "",
             false,
         )],
@@ -377,8 +377,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
         &["shell", "wm", "density"],
         &[p_text(
             "val",
-            "DPI 或 reset（留空查询）",
-            "420 或 reset",
+            "目标 DPI",
+            "留空查询，或填 420 / reset",
             "",
             false,
         )],
@@ -402,8 +402,8 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             ),
             p_tokens(
                 "args",
-                "键 [值]（list 时可留空）",
-                "http_proxy 或 animator_duration_scale 0",
+                "键名 [键值]",
+                "list 可留空；get/delete 填键名；put 填 键 值",
                 "",
                 false,
             ),
@@ -539,7 +539,7 @@ pub(super) static DEVICE_SPECS: &[AdbCommandSpec] = &[
             &["sideload"],
             &[p_file(
                 "ota",
-                "本地 OTA 包路径 (.zip)",
+                "本地 OTA 包",
                 "选择 OTA .zip 包",
                 true,
                 false,

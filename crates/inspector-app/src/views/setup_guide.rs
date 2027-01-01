@@ -1,8 +1,10 @@
 use crate::state::InspectorApp;
 use crate::views::action_btn;
 use crate::views::theme::{
-    GlassBtnKind, GlassPalette, glass_hero_card, glass_subcard, theme_toggle_pill, unified_titlebar,
+    GlassBtnKind, GlassPalette, GlassType, MONO_FONT, glass_hero_card, glass_subcard,
+    theme_toggle_pill, unified_titlebar,
 };
+use crate::views::ui::ScrollableElement as _;
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -18,10 +20,10 @@ pub fn render(
     cx: &mut Context<InspectorApp>,
 ) -> impl IntoElement {
     let p = app.palette();
-    let report = app.adb_health.as_ref();
-    let is_checking = app.adb_health_checking;
+    let report = app.session.adb_health.as_ref();
+    let is_checking = app.session.adb_health_checking;
     let is_ready = !is_checking && report.is_some_and(AdbHealthReport::is_ready);
-    let can_return = !app.adb_gate_blocked && is_ready;
+    let can_return = !app.session.adb_gate_blocked && is_ready;
 
     let (badge_text, badge_bg, badge_border, badge_fg) = if is_checking {
         (
@@ -90,6 +92,7 @@ pub fn render(
     };
 
     let custom_adb_display = app
+        .config
         .source_config
         .custom_adb_path
         .as_ref()
@@ -100,7 +103,7 @@ pub fn render(
         .items_center()
         .gap_2()
         .child(theme_toggle_pill(
-            app.glass_theme,
+            app.config.glass_theme,
             cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
         ))
         .children(can_return.then(|| {
@@ -125,11 +128,9 @@ pub fn render(
         .child(unified_titlebar(p, "Android UI Inspector · 环境体检", titlebar_right))
         .child(
             div()
-                .id("setup-guide-scroll")
                 .flex_1()
                 .min_h(px(0.0))
                 .size_full()
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -157,7 +158,7 @@ pub fn render(
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_xl()
+                                                        .text_size(px(GlassType::HERO))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(p.text_primary)
                                                         .child("ADB 环境检查与配置说明"),
@@ -167,6 +168,7 @@ pub fn render(
                                                         .id("setup-health-badge")
                                                         .role(Role::Status)
                                                         .accessibility_id("setup-health-badge")
+                                                        .aria_label(badge_text)
                                                         .px_2p5()
                                                         .py_0p5()
                                                         .rounded_full()
@@ -238,8 +240,8 @@ pub fn render(
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_family("Menlo")
+                                                        .text_size(px(GlassType::BODY))
+                                                        .font_family(MONO_FONT)
                                                         .text_color(p.accent_text)
                                                         .child(BREW_INSTALL_CMD),
                                                 ),
@@ -368,51 +370,72 @@ pub fn render(
                                 .text_color(p.text_tertiary)
                                 .child("提示：连机调试前请在手机「开发者选项」中开启「USB 调试」，首次连接点击「允许 USB 调试」授权。"),
                         )
-                        .child(
+                        .child({
+                            let recheck_btn = action_btn(
+                                p,
+                                "setup-recheck-btn",
+                                if is_checking {
+                                    "正在检测..."
+                                } else {
+                                    "重新检测"
+                                },
+                                if is_ready {
+                                    GlassBtnKind::Secondary
+                                } else {
+                                    GlassBtnKind::Primary
+                                },
+                                !is_checking,
+                                cx.listener(|this, _, window, cx| {
+                                    this.run_adb_health_check(
+                                        window,
+                                        cx,
+                                        this.session.adb_gate_blocked,
+                                    );
+                                }),
+                            );
+                            let recheck_slot = if is_ready {
+                                div().flex_shrink_0().child(recheck_btn)
+                            } else {
+                                div().flex_1().child(recheck_btn.w_full())
+                            };
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
+                                .child(recheck_slot)
+                                .child(action_btn(
+                                    p,
+                                    "setup-restart-adb",
+                                    if app.session.adb_restarting {
+                                        "正在重启 ADB..."
+                                    } else {
+                                        "重启 ADB 服务"
+                                    },
+                                    GlassBtnKind::Secondary,
+                                    !app.session.adb_restarting && !is_checking,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.restart_adb_service(window, cx);
+                                    }),
+                                ))
+                                .children(is_ready.then(|| {
                                     div().flex_1().child(
                                         action_btn(
                                             p,
-                                            "setup-recheck-btn",
-                                            if is_checking {
-                                                "正在检测..."
-                                            } else {
-                                                "重新检测"
-                                            },
-                                            if is_ready {
-                                                GlassBtnKind::Secondary
-                                            } else {
-                                                GlassBtnKind::Primary
-                                            },
-                                            !is_checking,
+                                            "setup-enter-launcher",
+                                            "进入启动页 ↗",
+                                            GlassBtnKind::Primary,
+                                            true,
                                             cx.listener(|this, _, window, cx| {
-                                                this.run_adb_health_check(
-                                                    window,
-                                                    cx,
-                                                    this.adb_gate_blocked,
-                                                );
+                                                this.close_setup_guide(window, cx);
                                             }),
-                                        ),
-                                    ),
-                                )
-                                .children(is_ready.then(|| {
-                                    action_btn(
-                                        p,
-                                        "setup-enter-launcher",
-                                        "进入启动页 ↗",
-                                        GlassBtnKind::Primary,
-                                        true,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.close_setup_guide(window, cx);
-                                        }),
+                                        )
+                                        .w_full(),
                                     )
-                                })),
-                        ),
-                ),
+                                }))
+                        }),
+                )
+                .overflow_y_scrollbar()
+                .id("setup-guide-scroll"),
         )
 }
 

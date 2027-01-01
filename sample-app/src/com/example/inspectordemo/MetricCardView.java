@@ -8,11 +8,12 @@ import android.util.TypedValue;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** Custom card view so hierarchy inspection showcases Custom View filtering & source jump. */
+/** Custom card view so hierarchy inspection showcases Custom View filtering, mutation & source jump. */
 public class MetricCardView extends LinearLayout {
     private final TextView labelView;
     private final TextView valueView;
     private final TextView hintView;
+    private String metricTag = "default";
 
     public MetricCardView(Context context) {
         this(context, null);
@@ -50,6 +51,12 @@ public class MetricCardView extends LinearLayout {
         labelView.setText(label);
         valueView.setText(value);
         hintView.setText(hint);
+        metricTag = label + "=" + value;
+        setContentDescription("MetricCard(" + metricTag + ")");
+    }
+
+    public String getMetricTag() {
+        return metricTag;
     }
 
     private int dp(int v) {

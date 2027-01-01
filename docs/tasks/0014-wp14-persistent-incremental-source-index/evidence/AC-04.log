@@ -1,0 +1,32 @@
+[e2e-project] step=wp14-device-probe-source-index-e2e mode=probe ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo --repo sample-app
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running `target/debug/examples/e2e --pkg com.example.inspectordemo --repo sample-app`
+=== Android UI Inspector E2E ===
+[1] Device: PFGM00 · GUKF4DWOYLFU49QW (arm64-v8a · API 31)
+[2] Target: com.example.inspectordemo (PID 29663, user 0)
+[3] JVMTI attach + Pong handshake (v2, hash=32c2d2b0) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 186.5ms
+[Perf] Direct localabstract reconnect (zero adb forward): 6.7ms
+[4] Wire v2 Progressive Snapshot OK (wire_v2=true): tree=60.3ms (2496B), full=175.1ms, 1 windows, 44 nodes, screen 1080x2400 @3x, shot=142KB
+[4a] Wire v2 DeltaSnapshot OK in 10.7ms: used_delta=true, wire_bytes=119B (vs full 2496B), nodes=44
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 23.0ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=10.2ms, p95=11.9ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=60.0ms, p95=68.7ms
+[5] Hit-test verified at (282, 290)
+[6] Read-only guard verified
+[6b] Network RPC OK in 3.5ms: capturing=true, hooked_okhttp=0, buffered_records=0, with_text_body=0
+[7] Live mutation + single-node reset verified
+[7a] Compound SetPropertyAndSync verified in 160.5ms (delta=true, shot=119KB)
+[7b] Native ResetProperty single-property restore verified
+[7c] WP-13 Dirty-Rect PixelCopy(srcRect) verified in 102.2ms: rect=(0,1808 864x112), bytes=831B vs full=146135B (175.9x smaller), center=#00FF00, surface_pick=#00FF00 (ΔRGB=0)
+[7d] WP-13 FrameUnchanged (0B static skip) verified in 67.4ms
+[8] CustomView mutation + reset verified (MetricCardView)
+[10] SourceIndex verified (build=6.1ms, 10-node resolve=1.8ms): resolved 8 sample nodes under sample-app
+[Perf] WindowCollector fastPath=43/44 (97%), verifyMismatches=0
+[8b] AuiAgentNet logcat tag visibility verified
+=== E2E PASSED (target PID 29663 alive) ===
+
+[e2e-project] exit_code=0

@@ -1,0 +1,75 @@
+[e2e-project] step=wp08-probe-fallback-source-units mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; ./scripts/build-agent.sh --if-needed; cargo test -p inspector-protocol -- --nocapture; cargo test -p inspector-adb fallback::tests -- --nocapture; cargo test -p inspector-source -- --nocapture; echo '"'"'WP08_PROBE_SOURCE_UNITS_OK'"'"''
+[build-agent] up-to-date (12ccc7bdf693); skipping rebuild
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-protocol/50d96cc0d90e38ae/out/inspector_protocol-50d96cc0d90e38ae)
+
+running 17 tests
+test network::tests::formats_reproducible_multiline_curl_with_pretty_json_and_escaping ... ok
+test network::tests::shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes ... ok
+test network::tests::wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method ... ok
+test tests::hit_test_clips_to_parent_and_penetrates_empty_overlay ... ok
+test network::tests::handles_json_pretty_print_truncated_json_and_binary_summary ... ok
+test network::tests::zero_dom_pretty_json_handles_nesting_escapes_unicode_numbers_and_rejects_malformed ... ok
+test tests::hit_test_prefers_top_window_and_deepest_child ... ok
+test tests::snapshot_index_tracks_android_content_and_ascii_case_insensitive_search ... ok
+test tests::hit_test_penetrates_transparent_full_screen_leaf_and_decodes_defaults ... ok
+test tests::pong_handshake_is_backward_compatible_and_reset_property_roundtrips ... ok
+test tests::frame_roundtrip_and_truncated_error ... ok
+test tests::java_okhttp_network_contract_fixture_deserializes_with_header_stages ... ok
+test tests::java_frame_io_binary_interop_fixture_decodes_cleanly ... ok
+test tests::java_fast_json_writer_contract_fixture_deserializes ... ok
+test network::tests::zero_dom_pretty_json_preview_bounds_2mb_payload_fast_and_write_curl_to_matches_format_curl ... ok
+test tests::rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds ... ok
+test tests::compressed_json_roundtrip_skeleton_transparency_and_snapshot_index ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+   Doc-tests inspector_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 4 tests
+test fallback::tests::rejects_malformed_xml_and_handles_bounds_and_escaped_attributes ... ok
+test fallback::tests::extracts_interaction_state_content_desc_and_package_from_uiautomator_xml ... ok
+test fallback::tests::parses_uiautomator_hierarchy_and_strips_illegal_control_chars ... ok
+test fallback::tests::handles_empty_multi_window_deep_hierarchies_and_png_headers ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/12c62d4ba5bc23a7/out/inspector_source-12c62d4ba5bc23a7)
+
+running 14 tests
+test config::tests::config_path_override_prefers_cli_flag_then_env_and_ignores_empty ... ok
+test config::tests::legacy_config_without_adb_favorites_deserializes_with_default ... ok
+test config::tests::adb_favorites_roundtrip_and_default_device_scoped_true ... ok
+test config::tests::empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8 ... ok
+test tests::persists_theme_mode_roundtrip_and_defaults_to_none ... ok
+test ide::tests::discovers_intellij_windsurf_trae_and_antigravity_in_priority_order ... ok
+test ide::tests::builds_pure_launch_commands_across_ide_families_and_paths_with_spaces ... ok
+test tests::validates_source_root_safety_guardrails ... ok
+test tests::parallel_xml_id_index_builds_cleanly_for_40_layout_files ... ok
+test tests::resolves_xml_id_menu_and_ignores_comments_test_and_build_dirs ... ok
+test tests::resolves_custom_view_block_comment_multimodule_and_flavor_config ... ok
+test tests::resolves_compose_source_test_tag_owner_fallback_and_multimodule_disambiguation ... ok
+test ide::tests::run_cli_reaped_does_not_deadlock_on_large_stderr_output ... ok
+test config::tests::concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests inspector_source
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+WP08_PROBE_SOURCE_UNITS_OK
+
+[e2e-project] exit_code=0

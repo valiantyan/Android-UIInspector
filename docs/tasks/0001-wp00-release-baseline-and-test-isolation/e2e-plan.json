@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "release-baseline",
+      "mode": "desktop",
+      "ac_ids": ["AC-01"],
+      "test": "tests/release-baseline.e2e.ts",
+      "args": ["--reporter", "list"],
+      "pass_pattern": "\\[Release Baseline\\] profile=release[\\s\\S]*cold_open_ms=[1-9]\\d* warm_open_ms=[1-9]\\d* workspace_switch_ms=[1-9]\\d*[\\s\\S]*refresh_20x_ms: min=[1-9]\\d* p50=[1-9]\\d* p95=[1-9]\\d* max=[1-9]\\d*[\\s\\S]*host_workspace_after_20x: footprint=[\\d.]+MB rss=[\\d.]+MB",
+      "summary": "Release 构建与实机基线采集通过（冷/热启、工作区切屏、20×快照与宿主 footprint/RSS 全部落盘且不含私有包名）"
+    },
+    {
+      "id": "adb-client-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": ["cargo", "test", "-p", "inspector-adb", "adb_client::tests", "--", "--nocapture"],
+      "pass_pattern": "device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors \\.\\.\\. ok[\\s\\S]*test result: ok\\. [1-9]\\d* passed; 0 failed",
+      "summary": "adb_client.rs 直调生产 *_at 函数单测通过（含正向、FAIL 与超限负向用例，已完成字节序变异红灯反证）"
+    },
+    {
+      "id": "network-ring-buffer-tests",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": ["cargo", "test", "-p", "inspector-app", "state::network::tests", "--", "--nocapture"],
+      "pass_pattern": "ring_buffer_enforces_total_body_budget_by_evicting_oldest_records \\.\\.\\. ok[\\s\\S]*test result: ok\\. [1-9]\\d* passed; 0 failed",
+      "summary": "NetworkRingBuffer 直调 upsert/clear 单测通过（500 条上限、32MB 预算淘汰与 delta 字节账，已完成移除淘汰循环变异红灯反证）"
+    },
+    {
+      "id": "java-rust-network-contract",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": ["./scripts/check-project.sh"],
+      "pass_pattern": "AgentPureSelfTest passed \\([1-9]\\d* assertions\\)[\\s\\S]*java_okhttp_network_contract_fixture_deserializes_with_header_stages \\.\\.\\. ok[\\s\\S]*config_path_override_prefers_cli_flag_then_env_and_ignores_empty \\.\\.\\. ok[\\s\\S]*All checks passed",
+      "summary": "Host-JVM org.json shim + AgentPureSelfTest 直调生产 NetworkCaptureManager 产出契约夹具并通过 Rust 协议单测（已完成键名变异红灯反证）"
+    },
+    {
+      "id": "desktop-config-isolation",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/adb-command-center.e2e.ts",
+      "args": ["tests/desktop-inspector.e2e.ts", "--reporter", "list"],
+      "pass_pattern": "opens from Launcher without attaching an app[\\s\\S]*toggles Apple Liquid Glass dark and light themes",
+      "summary": "桌面 E2E 全套通过 --config-path 隔离临时配置并在每用例 teardown 断言宿主机真实 config.json mtime 与 SHA-256 零变化"
+    }
+  ]
+}

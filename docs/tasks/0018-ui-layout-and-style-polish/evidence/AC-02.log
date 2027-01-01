@@ -1,0 +1,20 @@
+[e2e-project] step=desktop-ui-layout-polish-e2e mode=desktop ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/ui-layout-polish.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-ui-layout-polish-e2e-nsqkliyl
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2cca6-e382-74a9-bb02-afb1720604af · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/ui-layout-polish.e2e.ts > UI layout and style polish regressions (Task 0018) > renders Setup Guide ready-state CTA with primary dominance and clean single-row footer 3.78s
+   ✓ |desktop| tests/ui-layout-polish.e2e.ts > UI layout and style polish regressions (Task 0018) > keeps Screen Canvas toolbar unclipped in default and eyedropper modes, aligns property steppers, and highlights active IDE 2.42s
+ ✓ |desktop| tests/ui-layout-polish.e2e.ts (2 tests) 6.20s
+
+ Test Files  1 passed (1)
+      Tests  2 passed (2)
+   Start at  23:10:19
+   Duration  6.35s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=2 passed=2 failed=0 flaky=0 skipped=0 interrupted=0

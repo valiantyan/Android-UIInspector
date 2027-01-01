@@ -2,6 +2,29 @@
 
 本项目重要变更均记录于此文件；每个正式发布的 `v*` 标签须在下方拥有对应的 `## vX.Y.Z` 章节。
 
+## v4.0.0
+
+### 全栈代际性能优化、原生 GPUI 重构、交互体验打磨与确定性工程门禁（#83～#103）
+
+- **跨端协议与端侧零伤害架构跃迁（AUI Wire v2 · ADR-0008）**：
+  - 全新 **AUI Wire v2 零依赖二进制多路复用协议**与桌面 `72B UiNodeFlat` 连续 Arena：1,500 节点快照线体积缩减 **15.2×**（`569 KB → 37.4 KB`），解码仅 `5` 次堆分配、`0.062 ms`，支持 64-bit 指纹 `DeltaSnapshot`、树图拆帧渐进交付、32KiB 分片优先级抢占与单请求 `CancelReq`（USB 2.0 满载流下交互 RPC `P99 = 2.63 ms`、`Ping P99 = 0.20 ms`，零超时误断连）。
+  - **无损脏矩形截屏与 `<1ms` 乐观叠加预览**：基于帧哈希跳过 `FrameUnchanged` 与 API 26 `PixelCopy(srcRect)` 局部采集（单属性变更像素传输缩减 **218×**，吸色 `ΔRGB = 0`），配合桌面 `<1ms`（`1.88 µs/click`）乐观叠加层与 `edit_seq` 精确校准回滚。
+  - **端侧 32KB 流式网络抓包 Tee 与 8ms 自动熔断器**：彻底消除大包 UTF-8 字符串膨胀与 `GetNetworkHistory` 64 MiB 缓冲常驻，2 MiB 响应端侧分配压至 `2.15–2.36 MiB`（断连透传 `0 B`），同进程 10s 高刷滑动 `gfxinfo` `ui_Δp95 = -0.008 ms`；修复 `OkHttpHook` SSE 阻塞、`UrlConnectionHook.getDefaultPort()` 遗漏与 6 处原生/引用泄漏（50× 重连 `fd +0`）。
+- **桌面原生 GPUI 瘦身、120Hz 真渲染隔离与大载荷引擎**：
+  - **剥离 `gpui-component` 原生 GPUI 化**：自研支持 macOS 中文拼音 IME 组合态、UTF-16 Emoji、选区与 128 步 Undo/Redo 的原生 `TextInput`、`h_resizable` 分栏与叠加滚动条，`Cargo.lock` 净减 **69 个包**，Release 二进制缩小 **44.6%**（`30.5 MB → 16.9 MB`），稳态物理内存下降 **57%～60%**（启动页 `41 MB` / 工作区 `55 MB`），冷启动提速 **64%**（`449–482 ms`，支持 Xcode 预编译 `shaders.metallib`）。
+  - **`.cached()` 物理渲染防火墙与零拷贝图像管线**：拆分领域 Store 与 5 大定尺寸 `.cached()` 防火墙面板，悬停/取色/日志刷新期间非活跃面板 `Prepaint/Paint` 精确为 `0.00 ms`；NV12 `CVPixelBuffer` + `zune-jpeg BGRA` 将截屏常驻内存压降 **80.6%**（`2.46 MB`）；独立网络/ADB 子窗 `orderOut:` 隐藏复用复开耗时 `< 3.5 ms`。
+  - **24B `JsonTape` 零拷贝引擎与 64KB 流式导出**：淘汰网络窗口 `serde_json::Value` DOM，2 MiB 嵌套 JSON 仅 `1` 次分配、`0.85 ms` 首解析、内存省 `6.1×`（纯文本省 `35.6×`）；2 MiB cURL 视口虚拟化展开 `0.396 ms`（提速 41×）；64 MiB 满载流式导出额外堆峰值压至 TXT/JSON `64.1 KiB`、XLSX `0.88 MiB`。
+- **ADB 常驻发现、Release 高速只读降级与 20 万文件企业大仓秒开**：
+  - 常驻 `DeviceRegistry`（Smart Socket 热发现 `1.58 µs`、`check_adb_health 0.475 ms`）、预推复用单 Shell 冷部署（`185.9 ms`）与 `SessionSupervisor` 闪断 `262.9 ms` 自动自愈（强杀目标 App 后网络窗口完整保留历史抓包不白屏）。
+  - **`shell` UID 常驻 `app_process` Helper 只读降级（ADR-0009）**：免 Root 免 Debuggable 将 Release 不可调试包采集从 `1.2–1.8s` 提速至热帧 **`p50 = 13.3 ms / p95 = 46.6 ms`**（提速 40×–100×），受限 ROM 拒权时无感回退 `screencap | gzip -1`。
+  - **20 万文件持久化增量源码索引**：紧凑二进制缓存 + `mmap` 零反序列化热加载 `0.249 ms`、XML ID 查询 `0.0005 ms`、macOS FSEvents 单文件增量 `0.049 ms`（常驻 `9.61 MiB`），补齐 Compose 祖先回溯与 `.kt` `testTag` 定位。
+- **全界面视觉/交互打磨、网络吸顶固定分栏与国产 ROM ADB 修复**：
+  - Dark / Light 双主题最差壁纸对比度全量达标 WCAG 2.1 AA（`4.70:1 ~ 17.08:1`），三窗统一 Chrome、补齐 `⌘F`/`⌘G`/`Esc`/`Enter`/`⌘W` 键盘闭环，逐页实机截图修复 11 项排版裁切与对齐瑕疵；属性面板支持 Click-to-Edit、失焦自动提交、`dp/px/sp/#FFF` 解析与 Diff 单项原生还原（`ResetProperty`）。
+  - **网络窗口上下吸顶固定分栏（Sticky Split Dock）**：固定单条请求独立吸顶停靠（支持 30%–85% 无级拖拽与一键「放大 ⤢ / 还原 ⤡」），自动展开响应并取消 `380px` 上限，下方请求流保持实时更新且固定项免受环形缓冲淘汰；普通卡片响应框随窗口高度自适应扩展（`380px ~ 560px`）。
+  - **ADB 命令中心响应式布局与 54 条命令修复**：移除参数表单 `80px` 裁切上限改为按视口自适应，关闭 `adb install` 默认 `-g` 解决 OPPO ColorOS 等国产 ROM `SecurityException` 安装失败并增加设备端确认提示，修齐 `dumpsys`、`am_start`、`settings`、`reconnect`、`shell_custom`、`logcat -c` 与 `zsh` 元字符转义。
+- **工程治理与确定性质量门禁**：
+  - 接入 `AgentScaffold` 四阶段任务文档流与 SHA-256 E2E 防伪门禁；扩充内置双变体 `sample-app`，沉淀 37+ 条零私有依赖桌面真机自动化 E2E、180+ Rust 单测、559 Java Host-JVM 断言与 5 套 C Sanitizer 测试。
+
 ## v3.4.1
 
 ### 明确区分应用层/网络层请求头阶段、修复派生 `OkHttpClient` 拦截器顺序与跨 ClassLoader 去重，并补齐 Shift Left 门禁（#79）

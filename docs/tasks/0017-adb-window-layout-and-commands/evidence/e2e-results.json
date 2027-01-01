@@ -1,0 +1,31 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0017-adb-window-layout-and-commands",
+  "executed_at": "2026-12-31T11:12:07Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "inspector-adb 与 inspector-app 离线单元与契约测试全绿（覆盖 install 默认关闭 -g、dumpsys/am_start/settings/reconnect/shell_custom/logcat/preview 修复、响应式表单高度与安装确认提示）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/desktop-adb-command-center-e2e.log",
+      "summary": "桌面真机 E2E 6/6 通过：push/install/am_start 参数表单及选择按钮完整落入可视区无裁切，长路径不挤压执行按钮，既有 4 项 ADB 命令中心用例全绿回归"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/desktop-adb-command-center-e2e.log",
+      "summary": "桌面真机 E2E 实测通过：install 默认不含 -g、am_start 空参拦截、dumpsys -l 与 window 真机执行 exit 0、shell_custom 引号空格原样执行、reconnect offline 不注入 -s"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "CI=true ./scripts/check-project.sh 全绿（版本同步、全仓生产代码 < 1,000 行、AgentPureSelfTest、cargo fmt、cargo clippy -D warnings、cargo test --workspace）"
+    }
+  ]
+}

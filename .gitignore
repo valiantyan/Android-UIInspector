@@ -5,3 +5,5 @@
 /assets/agent/*.dex
 .DS_Store
 *.swp
+__pycache__/
+*.pyc

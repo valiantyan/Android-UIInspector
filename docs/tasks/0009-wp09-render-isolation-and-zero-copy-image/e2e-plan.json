@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp09-core-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib state::tree_model::tests -- --nocapture; cargo test --locked -p inspector-app --lib state::stores::tests -- --nocapture; cargo test --locked -p inspector-app --lib views::theme::tests -- --nocapture; cargo test --locked -p inspector-app --test streaming_export_alloc -- --nocapture; echo 'WP09_AC01_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*tree_row_item_is_compact_8_bytes_with_zero_string_clones \\.\\.\\. ok)(?=[\\s\\S]*search_debounce_coalesces_rapid_keystrokes_commits_empty_immediately_and_flushes \\.\\.\\. ok)(?=[\\s\\S]*click_to_edit_slot_keeps_zero_idle_editors_on_node_switch_and_at_most_one_when_active \\.\\.\\. ok)(?=[\\s\\S]*glass_shadow_groups_drop_inset_specular_and_emit_exactly_one_outer_shadow \\.\\.\\. ok)(?=[\\s\\S]*dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers \\.\\.\\. ok)(?=[\\s\\S]*streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts \\.\\.\\. ok)(?=[\\s\\S]*WP09_AC01_OK)",
+      "summary": "8B TreeRowItem 零字符串克隆索引与 50ms 防抖、Click-to-Edit 单槽位状态机、GlassPalette 砍半单外投影 + 双主题 WCAG AA、16×2MB 流式导出 CountingAlloc 预算单测全绿"
+    },
+    {
+      "id": "wp09-zero-copy-screenshot",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib state::screenshot::tests -- --nocapture; echo 'WP09_AC02_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*zero_copy_jpeg_decode_cuts_resident_memory_over_50_percent_and_preserves_color_picking \\.\\.\\. ok)(?=[\\s\\S]*png_fallback_decodes_exact_pixels_and_rejects_empty_or_corrupt_bytes \\.\\.\\. ok)(?=[\\s\\S]*sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers \\.\\.\\. ok)(?=[\\s\\S]*WP09_AC02_OK)",
+      "summary": "零拷贝图像管线单测与基准通过：zune-jpeg → macOS IOSurface NV12 CVPixelBuffer 与 BGRA RenderImage 解码、BT.601 全范围吸色、PNG 降级兼容及常驻内存降幅 >= 50%（实测 80.6%，2.46 MB vs 12.66 MB）"
+    },
+    {
+      "id": "wp09-wake-callback",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-adb --lib discovery::tests::track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread -- --nocapture; cargo test --locked -p inspector-adb --lib logcat::tests::spawn_reader_invokes_wake_callback_directly_without_bridge_thread -- --nocapture; cargo test --locked -p inspector-app --lib state::events::tests -- --nocapture; ! grep -rn 'bridge_with_wake' crates/; echo 'WP09_AC03_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread \\.\\.\\. ok)(?=[\\s\\S]*spawn_reader_invokes_wake_callback_directly_without_bridge_thread \\.\\.\\. ok)(?=[\\s\\S]*make_wake_callback_delivers_directly_and_coalesces_on_bounded_channel \\.\\.\\. ok)(?=[\\s\\S]*WP09_AC03_OK)",
+      "summary": "WakeCallback 直达唤醒单测全绿（discovery/logcat/events），且 crates/ 源码中已彻底移除全部 3 条 bridge_with_wake 转发线程"
+    },
+    {
+      "id": "wp09-metal-render-isolation",
+      "mode": "command",
+      "ac_ids": ["AC-04"],
+      "argv": [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "inspector-app",
+        "--example",
+        "verify_render_isolation"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*window\\.is_a11y_active\\(\\) = false)(?=[\\s\\S]*Phase 1: 20x Canvas Hover)(?=[\\s\\S]*Phase 2: 20x Tree Hover)(?=[\\s\\S]*Phase 3: 10x Color Picker Move)(?=[\\s\\S]*Phase 4: 5x StatusBar-Only Updates)(?=[\\s\\S]*\\[WP-09 Verify\\] PASS: all \\.cached\\(\\) render firewalls verified at exact 0\\.00 ms!)",
+      "summary": "真实 macOS GPUI Metal 窗口 500 节点工作区四阶段隔离实测通过：20x 画布悬停、20x 树悬停、10x 取色器移动与 5x 状态条更新期间，未受影响 .cached() 防火墙面板（ToolbarPanel/PropertyPanel/StatusBarPanel 等）重绘精确为 0 / 0.00 ms"
+    },
+    {
+      "id": "wp09-and-existing-desktop-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-05"],
+      "test": "tests/wp09-render-isolation.e2e.ts",
+      "args": [
+        "tests/desktop-inspector.e2e.ts",
+        "tests/network-curl-window.e2e.ts",
+        "tests/adb-command-center.e2e.ts",
+        "tests/coverage-gaps.e2e.ts",
+        "tests/release-baseline.e2e.ts",
+        "tests/wp02-desktop-fixes.e2e.ts",
+        "tests/wp07-ui-chrome.e2e.ts",
+        "tests/wp08-ux-features.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 900,
+      "pass_pattern": "(?=[\\s\\S]*tests/wp09-render-isolation\\.e2e\\.ts)(?=[\\s\\S]*tests/desktop-inspector\\.e2e\\.ts)(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*tests/adb-command-center\\.e2e\\.ts)(?=[\\s\\S]*tests/coverage-gaps\\.e2e\\.ts)(?=[\\s\\S]*tests/release-baseline\\.e2e\\.ts)(?=[\\s\\S]*tests/wp02-desktop-fixes\\.e2e\\.ts)(?=[\\s\\S]*tests/wp07-ui-chrome\\.e2e\\.ts)(?=[\\s\\S]*tests/wp08-ux-features\\.e2e\\.ts)(?=[\\s\\S]*34 passed)",
+      "summary": "新增 wp09-render-isolation.e2e.ts (3/3：Click-to-Edit、网络/ADB 独立窗 <5ms 复用与状态保留、悬停与浮层不裁切) + 既有 8 套 31 条桌面 E2E 全套 9 套 34/34 在线模拟器全绿零回归"
+    },
+    {
+      "id": "wp09-check-project-ci",
+      "mode": "command",
+      "ac_ids": ["AC-06"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ! grep -q 'crates/inspector-app/' scripts/check-project.sh; grep -Eq 'RenderPhaseProbe|embed_cached_fill|is_a11y_active' docs/adr/0005-gpui-render-isolation-and-nested-scroll-handoff.md; grep -q 'ToolbarPanel' docs/architecture.md; grep -q 'screenshot.rs' docs/architecture.md; CI=true ./scripts/check-project.sh; echo 'WP09_AC06_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across [9-9]\\d* frozen tasks)(?=[\\s\\S]*ok: scanned [9-9]\\d* E2E suites \\(0 \\.only/\\.skip/waitForTimeout\\))(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP09_AC06_OK)",
+      "summary": "CI=true ./scripts/check-project.sh (--locked) 全绿：Rust LOC 豁免已清零（仅剩 1 条 Java 基线，全仓 Rust 生产文件 <1000 行）、零新增外部 crate、版本号 3.4.1 一致、9 个冻结任务与 9 套 E2E 全检通过、ADR-0005 与 docs/architecture.md 已同步"
+    }
+  ]
+}

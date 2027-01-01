@@ -1,0 +1,19 @@
+[e2e-project] step=wp11-real-device-bench mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo run --locked -p inspector-app --example bench_wp11 -- --pkg com.example.inspectordemo; echo '"'"'WP11_AC03_OK'"'"''
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.82s
+     Running `target/debug/examples/bench_wp11 --pkg com.example.inspectordemo`
+=== WP-11 Real-Device Benchmark & Verification ===
+[1] check_adb_health (Smart Socket): first=1.801ms, p50=0.475ms, p95=0.728ms, version=Some("Android Debug Bridge server 1.0.41 (Smart Socket)")
+[2] DeviceRegistry (PFGM00 · GUKF4DWOYLFU49QW (arm64-v8a · API 31)): initial_sync=186.3ms, hot_read p50=1.58us (0.0016ms), p95=1.62us, jdwp_workers=1
+[3] Single-sync prepush: pass1=6.26ms (pushed=0, skipped=3), pass2_idempotent=5.33ms (pushed=0, skipped=3)
+[4] Fresh cold process detected via persistent track-jdwp: com.example.inspectordemo (PID 14002) in 0.0ms
+[5] Cold Single-Shell Deploy Breakdown: total=185.89ms (direct_probe=1.45ms, single_shell_deploy=165.64ms, fallback_sync=0.00ms, wait_ready=17.37ms, prepush_hit=true)
+[5b] /data/local/tmp cross-App reuse verified intact (pushed=0, skipped=3)
+[6] Live-Process Self-Heal: reconnect=3.72ms, snapshot=59.17ms (windows=1, shot=142KB), projected_with_200ms_backoff=262.89ms
+[7] command_runner Smart Socket shell OK in 10.12ms (exit 0)
+=== WP-11 BENCH PASSED ===
+WP11_AC03_OK
+
+[e2e-project] exit_code=0

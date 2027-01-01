@@ -1,0 +1,31 @@
+[e2e-project] step=wp12-pfgm00-probe-e2e mode=probe ac_ids=AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=cargo run -p inspector-app --example e2e -- --pkg com.example.inspectordemo
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running `target/debug/examples/e2e --pkg com.example.inspectordemo`
+=== Android UI Inspector E2E ===
+[1] Device: PFGM00 · GUKF4DWOYLFU49QW (arm64-v8a · API 31)
+[2] Target: com.example.inspectordemo (PID 10737, user 0)
+[3] JVMTI attach + Pong handshake (v2, hash=9673f4e3) + single-client preemption verified
+[Perf] Discovery (devices + processes + track-jdwp): 149.7ms
+[Perf] Direct localabstract reconnect (zero adb forward): 6.8ms
+[4] Wire v2 Progressive Snapshot OK (wire_v2=true): tree=42.6ms (2496B), full=116.9ms, 1 windows, 44 nodes, screen 1080x2400 @3x, shot=142KB
+[4a] Wire v2 DeltaSnapshot OK in 18.1ms: used_delta=true, wire_bytes=119B (vs full 2496B), nodes=44
+[Perf] Zero leaked adb forward entries verified
+[Perf] On-demand GetNodeProperties: 43.9ms (20 props)
+[Perf] 20x GetSnapshot (NO screenshot): p50=18.4ms, p95=26.6ms
+[Perf] 20x GetSnapshot (with PixelCopy+JPEG): p50=72.4ms, p95=99.5ms
+[5] Hit-test verified at (282, 290)
+[6] Read-only guard verified
+[6b] Network RPC OK in 2.5ms: capturing=true, hooked_okhttp=0, buffered_records=4, with_text_body=4
+     sample [GET 200 8ms, resp=80B]: curl --request GET 'http://127.0.0.1:44201/api/v2/health/status?seq=2' \
+  --header 'Accept: applica
+[7] Live mutation + single-node reset verified
+[7a] Compound SetPropertyAndSync verified in 128.3ms (delta=true, shot=119KB)
+[7b] Native ResetProperty single-property restore verified
+[8] CustomView mutation + reset verified (MetricCardView)
+[Perf] WindowCollector fastPath=43/44 (97%), verifyMismatches=0
+[8b] AuiAgentNet logcat tag visibility verified
+=== E2E PASSED (target PID 10737 alive) ===
+
+[e2e-project] exit_code=0

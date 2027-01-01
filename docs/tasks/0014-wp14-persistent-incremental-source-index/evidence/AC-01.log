@@ -1,0 +1,15 @@
+[e2e-project] step=wp14-200k-real-disk-release-bench mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; AUI_BENCH_200K=1 cargo test --release --locked -p inspector-source --test large_repo_bench real_disk_200k_enterprise_android_monorepo_benchmark -- --exact --nocapture; if compgen -G "${TMPDIR:-/tmp}/aui_wp14_bench_*" >/dev/null; then echo '"'"'ERROR: leftover bench temp dir found'"'"' >&2; exit 1; fi; echo '"'"'WP14_AC01_OK'"'"''
+    Finished `release` profile [optimized] target(s) in 0.16s
+     Running tests/large_repo_bench.rs (target/release/build/inspector-source/b725261df86989cc/out/large_repo_bench-b725261df86989cc)
+
+running 1 test
+WP14_200K_BENCH_RESULT: files=200000 gen=5.45s cold_build=2718.9ms warm_mmap_p50=0.249ms warm_mmap_min=0.235ms post_compact_warm=0.292ms xml_query_avg=0.0005ms single_file_inc=0.049ms mem=9.61MiB cache_file=9.61MiB
+test real_disk_200k_enterprise_android_monorepo_benchmark ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 18.00s
+
+WP14_AC01_OK
+
+[e2e-project] exit_code=0

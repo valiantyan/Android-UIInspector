@@ -64,10 +64,10 @@ public final class UrlConnectionHook {
             boolean hookedAny = false;
             for (String proto : new String[]{"http", "https"}) {
                 URLStreamHandler orig = handlers.get(proto);
-                if (orig != null && !(orig instanceof DelegatingStreamHandler)) {
-                    handlers.put(proto, new DelegatingStreamHandler(orig));
+                if (orig != null && !isDelegatingHandler(orig)) {
+                    handlers.put(proto, new DelegatingStreamHandler(proto, orig));
                     hookedAny = true;
-                } else if (orig instanceof DelegatingStreamHandler) {
+                } else if (orig != null) {
                     hookedAny = true;
                 }
             }
@@ -78,15 +78,43 @@ public final class UrlConnectionHook {
         }
     }
 
-    private static final class DelegatingStreamHandler extends URLStreamHandler {
+    private static boolean isDelegatingHandler(URLStreamHandler h) {
+        return h instanceof DelegatingStreamHandler
+                || DelegatingStreamHandler.class.getName().equals(h.getClass().getName());
+    }
+
+    static URLStreamHandler wrapHandlerForTest(String protocol, URLStreamHandler delegate) throws Exception {
+        return new DelegatingStreamHandler(protocol, delegate);
+    }
+
+    static HttpURLConnection wrapConnectionForTest(HttpURLConnection delegate) {
+        if (delegate instanceof HttpsURLConnection) {
+            return new TrackingHttpsURLConnection((HttpsURLConnection) delegate);
+        }
+        return new TrackingHttpURLConnection(delegate);
+    }
+
+    static final class DelegatingStreamHandler extends URLStreamHandler {
+        private final String protocol;
         private final URLStreamHandler delegate;
         private final Method openConn1;
         private final Method openConn2;
+        private final Method defaultPortMethod;
 
-        DelegatingStreamHandler(URLStreamHandler delegate) throws Exception {
+        DelegatingStreamHandler(String protocol, URLStreamHandler delegate) throws Exception {
+            this.protocol = protocol;
             this.delegate = delegate;
             this.openConn1 = findMethod(delegate.getClass(), "openConnection", URL.class);
-            this.openConn2 = findMethod(delegate.getClass(), "openConnection", URL.class, Proxy.class);
+            this.openConn2 = findOptionalMethod(delegate.getClass(), "openConnection", URL.class, Proxy.class);
+            this.defaultPortMethod = findOptionalMethod(delegate.getClass(), "getDefaultPort");
+        }
+
+        private static Method findOptionalMethod(Class<?> cls, String name, Class<?>... params) {
+            try {
+                return findMethod(cls, name, params);
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
 
         private static Method findMethod(Class<?> cls, String name, Class<?>... params) throws NoSuchMethodException {
@@ -104,13 +132,31 @@ public final class UrlConnectionHook {
         }
 
         @Override
+        protected int getDefaultPort() {
+            if (defaultPortMethod != null) {
+                try {
+                    Object res = defaultPortMethod.invoke(delegate);
+                    if (res instanceof Integer && ((Integer) res) > 0) {
+                        return (Integer) res;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if ("https".equalsIgnoreCase(protocol)) return 443;
+            if ("http".equalsIgnoreCase(protocol)) return 80;
+            return -1;
+        }
+
+        @Override
         protected URLConnection openConnection(URL u) throws IOException {
             return wrap(invokeOpen(openConn1, u));
         }
 
         @Override
         protected URLConnection openConnection(URL u, Proxy p) throws IOException {
-            return wrap(invokeOpen(openConn2, u, p));
+            if (openConn2 != null) {
+                return wrap(invokeOpen(openConn2, u, p));
+            }
+            return wrap(invokeOpen(openConn1, u));
         }
 
         private URLConnection invokeOpen(Method m, Object... args) throws IOException {
@@ -149,7 +195,8 @@ public final class UrlConnectionHook {
         private final long requestId;
         private final long startedAtMs;
         private final List<String[]> recordedReqHeaders = new ArrayList<>();
-        private final ByteArrayOutputStream reqBodyBuf = new ByteArrayOutputStream();
+        private ByteArrayOutputStream reqBodyBuf = new ByteArrayOutputStream();
+        private NetworkCaptureManager.DecodedBody cachedReqBody = null;
         private long reqBodyBytes = 0;
         private boolean reqBodyTruncated = false;
         private boolean reqBodyBinary = false;
@@ -157,6 +204,7 @@ public final class UrlConnectionHook {
 
         private final AtomicBoolean pendingEmitted = new AtomicBoolean(false);
         private final AtomicBoolean completedEmitted = new AtomicBoolean(false);
+        private final AtomicBoolean bodyCaptured = new AtomicBoolean(false);
         private Integer statusCode = null;
         private String statusMessage = null;
         private List<String[]> respHeaders = new ArrayList<>();
@@ -219,7 +267,7 @@ public final class UrlConnectionHook {
 
         private synchronized void recordReqByte(byte b) {
             reqBodyBytes++;
-            if (reqBodyBinary) return;
+            if (reqBodyBinary || reqBodyBuf == null) return;
             if (reqBodyBuf.size() < NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
                 reqBodyBuf.write(b);
             } else {
@@ -230,7 +278,7 @@ public final class UrlConnectionHook {
         private synchronized void recordReqBytes(byte[] b, int off, int len) {
             if (len <= 0) return;
             reqBodyBytes += len;
-            if (reqBodyBinary) return;
+            if (reqBodyBinary || reqBodyBuf == null) return;
             int remaining = NetworkCaptureManager.MAX_TEXT_BODY_BYTES - reqBodyBuf.size();
             if (remaining > 0) {
                 int toCopy = Math.min(remaining, len);
@@ -264,24 +312,39 @@ public final class UrlConnectionHook {
             return fallback;
         }
 
-        private synchronized NetworkCaptureManager.DecodedBody decodeReqBody() {
-            if (reqBodyBytes <= 0) return null;
-            if (reqBodyBinary) {
-                return new NetworkCaptureManager.DecodedBody(null, reqBodyBytes, false, true);
+        private synchronized NetworkCaptureManager.DecodedBody decodeReqBody(boolean releaseBuffer) {
+            if (cachedReqBody != null) {
+                if (releaseBuffer) reqBodyBuf = null;
+                return cachedReqBody;
             }
-            return NetworkCaptureManager.decodeBody(
-                    reqBodyBuf.toByteArray(),
-                    reqBodyBytes,
-                    reqBodyTruncated,
-                    reqContentType,
-                    null
-            );
+            if (reqBodyBytes <= 0) {
+                if (releaseBuffer) reqBodyBuf = null;
+                return null;
+            }
+            NetworkCaptureManager.DecodedBody decoded;
+            if (reqBodyBinary) {
+                decoded = new NetworkCaptureManager.DecodedBody(null, reqBodyBytes, false, true);
+            } else if (reqBodyBuf != null) {
+                decoded = NetworkCaptureManager.decodeBody(
+                        reqBodyBuf.toByteArray(),
+                        reqBodyBytes,
+                        reqBodyTruncated,
+                        reqContentType,
+                        null
+                );
+            } else {
+                decoded = null;
+            }
+            if (releaseBuffer) {
+                cachedReqBody = decoded;
+                reqBodyBuf = null;
+            }
+            return decoded;
         }
 
         void emitPendingOnce() {
             if (!pendingEmitted.compareAndSet(false, true)) return;
-            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody();
-            long cost = reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L;
+            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody(false);
             JSONObject rec = NetworkCaptureManager.buildRecordJson(
                     requestId,
                     startedAtMs,
@@ -291,6 +354,7 @@ public final class UrlConnectionHook {
                     delegate.getRequestMethod(),
                     delegate.getURL() != null ? delegate.getURL().toString() : "",
                     snapshotReqHeaders(),
+                    OkHttpHook.HEADER_STAGE_APPLICATION,
                     reqBody,
                     reqContentType,
                     null,
@@ -300,13 +364,16 @@ public final class UrlConnectionHook {
                     null,
                     null
             );
-            NetworkCaptureManager.emitRecord(rec, requestId, cost);
+            NetworkCaptureManager.emitRecord(rec, requestId, 0L);
         }
 
         void captureResponseMeta() {
             if (statusCode != null) return;
             try {
-                statusCode = delegate.getResponseCode();
+                int code = delegate.getResponseCode();
+                if (code > 0) {
+                    statusCode = code;
+                }
             } catch (Throwable ignored) {}
             try {
                 statusMessage = delegate.getResponseMessage();
@@ -335,6 +402,26 @@ public final class UrlConnectionHook {
             } catch (Throwable ignored) {}
         }
 
+        /**
+         * Prevents HEAD / 204 / 304 and 4xx/5xx responses (when caller skips getErrorStream/disconnect)
+         * from staying permanently stuck in Pending. If caller later reads getErrorStream(),
+         * TeeInputStream updates the record once with the captured error body.
+         */
+        void completeIfNoBodyExpected() {
+            Integer code = statusCode;
+            if (code == null) return;
+            String method = delegate.getRequestMethod();
+            if ("HEAD".equalsIgnoreCase(method) || code == 204 || code == 304) {
+                emitCompleted(null, 0L, false, true);
+            } else if (code >= 400) {
+                boolean hasErrStream = false;
+                try {
+                    hasErrStream = delegate.getErrorStream() != null;
+                } catch (Throwable ignored) {}
+                emitCompleted(null, Math.max(0L, respReportedLength), false, !hasErrStream);
+            }
+        }
+
         InputStream wrapResponseStream(InputStream raw) {
             if (raw == null) return null;
             captureResponseMeta();
@@ -344,9 +431,9 @@ public final class UrlConnectionHook {
 
         void emitFailed(Throwable err) {
             if (!completedEmitted.compareAndSet(false, true)) return;
+            bodyCaptured.set(true);
             long dur = Math.max(0L, System.currentTimeMillis() - startedAtMs);
-            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody();
-            long cost = reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L;
+            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody(true);
             String msg = err != null && err.getMessage() != null ? err.getMessage() : String.valueOf(err);
             String method = delegate.getRequestMethod();
             String urlStr = delegate.getURL() != null ? delegate.getURL().toString() : "";
@@ -359,6 +446,7 @@ public final class UrlConnectionHook {
                     method,
                     urlStr,
                     snapshotReqHeaders(),
+                    OkHttpHook.HEADER_STAGE_APPLICATION,
                     reqBody,
                     reqContentType,
                     statusCode,
@@ -368,18 +456,25 @@ public final class UrlConnectionHook {
                     respContentType,
                     msg
             );
-            JSONObject delta = NetworkCaptureManager.buildDeltaUpdateJson(
-                    requestId, startedAtMs, dur, "Failed", "HttpURLConnection", method, urlStr,
-                    statusCode, statusMessage, respHeaders, null, respContentType, msg
-            );
-            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, cost);
+            JSONObject delta = NetworkCaptureManager.hasActiveListener()
+                    ? NetworkCaptureManager.buildDeltaUpdateJson(
+                            requestId, startedAtMs, dur, "Failed", "HttpURLConnection", method, urlStr,
+                            null, OkHttpHook.HEADER_STAGE_APPLICATION,
+                            statusCode, statusMessage, respHeaders, null, respContentType, msg)
+                    : null;
+            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, 0L);
         }
 
-        void emitCompleted(byte[] respBytes, long totalRespBytes, boolean truncated) {
-            if (!completedEmitted.compareAndSet(false, true)) return;
+        void emitCompleted(byte[] respBytes, long totalRespBytes, boolean truncated, boolean finalWithBody) {
+            if (finalWithBody) {
+                if (!bodyCaptured.compareAndSet(false, true)) return;
+                completedEmitted.set(true);
+            } else {
+                if (!completedEmitted.compareAndSet(false, true)) return;
+            }
             captureResponseMeta();
             long dur = Math.max(0L, System.currentTimeMillis() - startedAtMs);
-            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody();
+            NetworkCaptureManager.DecodedBody reqBody = decodeReqBody(true);
             long reported = Math.max(respReportedLength, totalRespBytes);
             NetworkCaptureManager.DecodedBody respBody = NetworkCaptureManager.decodeBody(
                     respBytes,
@@ -388,8 +483,6 @@ public final class UrlConnectionHook {
                     respContentType,
                     respContentEncoding
             );
-            long cost = (reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L)
-                    + (respBody.text != null ? respBody.text.length() : 0L);
             String method = delegate.getRequestMethod();
             String urlStr = delegate.getURL() != null ? delegate.getURL().toString() : "";
             JSONObject rec = NetworkCaptureManager.buildRecordJson(
@@ -401,6 +494,7 @@ public final class UrlConnectionHook {
                     method,
                     urlStr,
                     snapshotReqHeaders(),
+                    OkHttpHook.HEADER_STAGE_APPLICATION,
                     reqBody,
                     reqContentType,
                     statusCode,
@@ -410,25 +504,30 @@ public final class UrlConnectionHook {
                     respContentType,
                     null
             );
-            JSONObject delta = NetworkCaptureManager.buildDeltaUpdateJson(
-                    requestId, startedAtMs, dur, "Completed", "HttpURLConnection", method, urlStr,
-                    statusCode, statusMessage, respHeaders, respBody, respContentType, null
-            );
-            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, cost);
+            JSONObject delta = NetworkCaptureManager.hasActiveListener()
+                    ? NetworkCaptureManager.buildDeltaUpdateJson(
+                            requestId, startedAtMs, dur, "Completed", "HttpURLConnection", method, urlStr,
+                            null, OkHttpHook.HEADER_STAGE_APPLICATION,
+                            statusCode, statusMessage, respHeaders, respBody, respContentType, null)
+                    : null;
+            NetworkCaptureManager.emitRecordUpdate(rec, delta, requestId, 0L);
         }
 
         void onDisconnect() {
             if (pendingEmitted.get() && !completedEmitted.get()) {
                 captureResponseMeta();
                 if (statusCode != null) {
-                    emitCompleted(null, Math.max(0L, respReportedLength), false);
+                    emitCompleted(null, Math.max(0L, respReportedLength), false, true);
                 }
+            }
+            synchronized (this) {
+                reqBodyBuf = null;
             }
         }
 
         private final class TeeInputStream extends FilterInputStream {
             private final boolean binary;
-            private final ByteArrayOutputStream buf;
+            private ByteArrayOutputStream buf;
             private long totalRead = 0L;
             private boolean truncated = false;
             private boolean finished = false;
@@ -447,9 +546,10 @@ public final class UrlConnectionHook {
                         finish();
                     } else {
                         totalRead++;
-                        if (!binary) {
-                            if (buf.size() < NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
-                                buf.write(b);
+                        ByteArrayOutputStream local = buf;
+                        if (!binary && local != null) {
+                            if (local.size() < NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
+                                local.write(b);
                             } else {
                                 truncated = true;
                             }
@@ -457,6 +557,7 @@ public final class UrlConnectionHook {
                     }
                     return b;
                 } catch (IOException e) {
+                    buf = null;
                     emitFailed(e);
                     throw e;
                 }
@@ -470,11 +571,12 @@ public final class UrlConnectionHook {
                         finish();
                     } else if (n > 0) {
                         totalRead += n;
-                        if (!binary) {
-                            int remaining = NetworkCaptureManager.MAX_TEXT_BODY_BYTES - buf.size();
+                        ByteArrayOutputStream local = buf;
+                        if (!binary && local != null) {
+                            int remaining = NetworkCaptureManager.MAX_TEXT_BODY_BYTES - local.size();
                             if (remaining > 0) {
                                 int toCopy = Math.min(remaining, n);
-                                buf.write(b, off, toCopy);
+                                local.write(b, off, toCopy);
                                 if (toCopy < n) truncated = true;
                             } else {
                                 truncated = true;
@@ -483,6 +585,7 @@ public final class UrlConnectionHook {
                     }
                     return n;
                 } catch (IOException e) {
+                    buf = null;
                     emitFailed(e);
                     throw e;
                 }
@@ -500,7 +603,10 @@ public final class UrlConnectionHook {
             private void finish() {
                 if (finished) return;
                 finished = true;
-                emitCompleted(buf != null ? buf.toByteArray() : null, totalRead, truncated);
+                ByteArrayOutputStream local = buf;
+                buf = null;
+                byte[] captured = local != null ? local.toByteArray() : null;
+                emitCompleted(captured, totalRead, truncated, true);
             }
         }
     }
@@ -561,6 +667,8 @@ public final class UrlConnectionHook {
                 tracker.captureResponseMeta();
                 if (tracker.statusCode == null) {
                     tracker.emitFailed(e);
+                } else {
+                    tracker.completeIfNoBodyExpected();
                 }
                 throw e;
             }
@@ -582,6 +690,7 @@ public final class UrlConnectionHook {
             try {
                 int code = delegate.getResponseCode();
                 tracker.captureResponseMeta();
+                tracker.completeIfNoBodyExpected();
                 return code;
             } catch (IOException e) {
                 tracker.emitFailed(e);
@@ -591,7 +700,16 @@ public final class UrlConnectionHook {
 
         @Override
         public String getResponseMessage() throws IOException {
-            return delegate.getResponseMessage();
+            tracker.emitPendingOnce();
+            try {
+                String msg = delegate.getResponseMessage();
+                tracker.captureResponseMeta();
+                tracker.completeIfNoBodyExpected();
+                return msg;
+            } catch (IOException e) {
+                tracker.emitFailed(e);
+                throw e;
+            }
         }
 
         @Override
@@ -628,22 +746,38 @@ public final class UrlConnectionHook {
 
         @Override
         public String getHeaderField(int n) {
-            return delegate.getHeaderField(n);
+            tracker.emitPendingOnce();
+            String v = delegate.getHeaderField(n);
+            tracker.captureResponseMeta();
+            tracker.completeIfNoBodyExpected();
+            return v;
         }
 
         @Override
         public String getHeaderField(String name) {
-            return delegate.getHeaderField(name);
+            tracker.emitPendingOnce();
+            String v = delegate.getHeaderField(name);
+            tracker.captureResponseMeta();
+            tracker.completeIfNoBodyExpected();
+            return v;
         }
 
         @Override
         public String getHeaderFieldKey(int n) {
-            return delegate.getHeaderFieldKey(n);
+            tracker.emitPendingOnce();
+            String v = delegate.getHeaderFieldKey(n);
+            tracker.captureResponseMeta();
+            tracker.completeIfNoBodyExpected();
+            return v;
         }
 
         @Override
         public Map<String, List<String>> getHeaderFields() {
-            return delegate.getHeaderFields();
+            tracker.emitPendingOnce();
+            Map<String, List<String>> fields = delegate.getHeaderFields();
+            tracker.captureResponseMeta();
+            tracker.completeIfNoBodyExpected();
+            return fields;
         }
 
         @Override

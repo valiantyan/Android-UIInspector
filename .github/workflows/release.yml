@@ -35,18 +35,40 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install TypeScript E2E devDependencies
+        run: npm ci
+
       - name: Build Android agent probes
         run: ./scripts/build-agent.sh
 
       - name: Run quality gates
         run: ./scripts/check.sh
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: meta
         run: |
-          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          VERSION="$(python3 - <<'PY'
+          import re, sys
+          text = open("Cargo.toml", encoding="utf-8").read()
+          ws = re.search(r'(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)', text)
+          m = ws and re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', ws.group(1))
+          if not m:
+              sys.exit("error: unable to parse version from [workspace.package] in Cargo.toml")
+          print(m.group(1))
+          PY
+          )"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" != "v${VERSION}" ]]; then
+              echo "错误：Git Tag (${TAG}) 与 Cargo.toml 版本号 (v${VERSION}) 不一致，阻断发版。" >&2
+              exit 1
+            fi
           else
             TAG="v${VERSION}"
           fi
@@ -74,6 +96,18 @@ jobs:
 
       - name: Package macOS arm64 DMG
         run: ./scripts/build-release-dmg.sh
+
+      - name: Verify release DMG checksum and binary architecture
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          APP_BIN="target/release-dist/Android UI Inspector.app/Contents/MacOS/inspector-app"
+          ARCHS="$(lipo -archs "$APP_BIN")"
+          echo "Packaged Mach-O archs: ${ARCHS}"
+          if [[ " ${ARCHS} " != *" arm64 "* ]]; then
+            echo "错误：打包产物缺少 arm64 架构（lipo -archs=${ARCHS}）" >&2
+            exit 1
+          fi
+          (cd target/release-dist && shasum -a 256 -c SHA256SUMS)
 
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'

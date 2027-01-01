@@ -4,7 +4,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(python3 - <<'PY'
+import re, sys
+text = open("Cargo.toml", encoding="utf-8").read()
+ws = re.search(r'(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)', text)
+m = ws and re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', ws.group(1))
+if not m:
+    sys.exit(1)
+print(m.group(1))
+PY
+)"
 if [[ -z "$VERSION" ]]; then
   echo "错误：无法从 Cargo.toml 解析版本号" >&2
   exit 1
@@ -47,14 +56,32 @@ if ! grep -q '[^[:space:]]' "$SECTION_FILE"; then
   exit 1
 fi
 
+echo "==> Checking GitHub CLI authentication before building or tagging"
+gh auth status
+
+echo "==> Running full quality gates (./scripts/check.sh)"
+./scripts/check.sh
+
 ./scripts/build-release-dmg.sh
 
 DMG="target/release-dist/Android-UI-Inspector-${VERSION}-macos-arm64.dmg"
 SUMS="target/release-dist/SHA256SUMS"
-if [[ ! -f "$DMG" || ! -f "$SUMS" ]]; then
-  echo "错误：缺少发布产物 $DMG 或 $SUMS" >&2
+APP_BIN="target/release-dist/Android UI Inspector.app/Contents/MacOS/inspector-app"
+if [[ ! -f "$DMG" || ! -f "$SUMS" || ! -f "$APP_BIN" ]]; then
+  echo "错误：缺少发布产物 $DMG、$SUMS 或 $APP_BIN" >&2
   exit 1
 fi
+
+echo "==> Verifying packaged Mach-O architecture and SHA256SUMS before tagging"
+ARCHS="$(lipo -archs "$APP_BIN")"
+if [[ " ${ARCHS} " != *" arm64 "* ]]; then
+  echo "错误：打包产物缺少 arm64 架构（lipo -archs=${ARCHS}），阻断打标推送" >&2
+  exit 1
+fi
+(
+  cd target/release-dist
+  shasum -a 256 -c SHA256SUMS
+)
 
 if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
   git tag -a "$TAG" -m "Release ${TAG}"

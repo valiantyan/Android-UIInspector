@@ -1,8 +1,8 @@
 use crate::adb_client;
 use crate::discovery::run_adb_timeout;
 use inspector_protocol::{
-    NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot, UiNode, WindowKind,
-    WindowNode,
+    NO_IDX, NodeBuildInput, NodeKind, PropertyGroup, PropertyItem, PropertyValue, Rect, Snapshot,
+    SnapshotBuilder, WindowKind, decompress_gzip_bounded, encode_rgba_to_png,
 };
 use std::collections::HashMap;
 use std::io;
@@ -10,7 +10,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-const READONLY_REASON: &str = "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
+pub(crate) const READONLY_REASON: &str =
+    "纯 ADB 只读降级模式（非 Debug 包或系统限制 attach-agent）";
+
+const MAX_RAW_SCREENCAP_BYTES: usize = 64 * 1024 * 1024;
 
 fn density_cache() -> &'static Mutex<HashMap<String, f32>> {
     static CACHE: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
@@ -24,6 +27,60 @@ pub fn capture_screencap_png(serial: &str) -> io::Result<Vec<u8>> {
             Duration::from_secs(12),
         )
     })
+}
+
+/// Decodes raw Android `screencap` output (`12B` or `16B` LE header + RGBA_8888 pixels) into a
+/// standard PNG buffer. Used after `screencap | gzip -1` to avoid ~940ms on-device PNG encoding.
+pub(crate) fn decode_raw_screencap_to_png(raw: &[u8]) -> io::Result<Vec<u8>> {
+    if raw.len() < 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "raw screencap buffer shorter than header",
+        ));
+    }
+    let width = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let height = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let format = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    // Android PIXEL_FORMAT_RGBA_8888 == 1
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || format != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported raw screencap header: {width}x{height} fmt={format}"),
+        ));
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "screencap size overflow"))?;
+    let header_len = if raw.len() == pixel_bytes + 16 {
+        16
+    } else if raw.len() == pixel_bytes + 12 {
+        12
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "raw screencap length mismatch: got {} bytes for {width}x{height}",
+                raw.len()
+            ),
+        ));
+    };
+    encode_rgba_to_png(width, height, &raw[header_len..header_len + pixel_bytes])
+}
+
+/// Fast screencap fallback used when `VirtualDisplay` is denied or outputs black frames:
+/// prefers `screencap | gzip -1` (~250ms vs ~980ms for `screencap -p`) and transparently falls
+/// back to `capture_screencap_png` if gzip or raw header decoding fails.
+pub fn capture_screencap_fast(serial: &str) -> io::Result<Vec<u8>> {
+    if let Ok(gz) =
+        adb_client::device_exec_out(serial, "screencap | gzip -1", Duration::from_secs(10))
+        && gz.starts_with(&[0x1F, 0x8B])
+        && let Ok(raw) = decompress_gzip_bounded(&gz, MAX_RAW_SCREENCAP_BYTES)
+        && let Ok(png) = decode_raw_screencap_to_png(&raw)
+    {
+        return Ok(png);
+    }
+    capture_screencap_png(serial)
 }
 
 pub fn capture_fallback_snapshot(
@@ -115,47 +172,38 @@ pub fn capture_fallback_snapshot(
         right: screen_w,
         bottom: screen_h,
     };
-    let root = UiNode {
-        node_id: 1,
-        kind: NodeKind::XmlView,
-        class_name: "android.view.View".into(),
-        simple_name: "ScreenRoot (只读降级)".into(),
-        res_id_name: None,
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: Some(detail.clone()),
-        content_desc: None,
-        transparent_bg: false,
-        bounds,
-        visible: true,
-        properties: vec![ro_prop(
+    let mut b =
+        SnapshotBuilder::new(package_name, pid, screen_w, screen_h, density).read_only_mode(true);
+    let w = b.begin_window(1, WindowKind::Activity, package_name, bounds);
+    let r = b.push_node(
+        w,
+        NO_IDX,
+        0,
+        NodeBuildInput {
+            node_id: 1,
+            kind: NodeKind::XmlView,
+            class_name: "android.view.View",
+            simple_name: "ScreenRoot (只读降级)",
+            res_id_name: None,
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: Some(&detail),
+            content_desc: None,
+            transparent_bg: false,
+            bounds,
+            visible: true,
+        },
+        vec![ro_prop(
             "fallback_note",
             "降级说明",
             PropertyGroup::Identity,
-            PropertyValue::String(detail),
+            PropertyValue::String(detail.clone()),
         )],
-        children: Vec::new(),
-    };
-    Ok((
-        Snapshot {
-            package_name: package_name.to_string(),
-            pid,
-            screen_width: screen_w,
-            screen_height: screen_h,
-            density,
-            read_only_mode: true,
-            dirty_node_ids: Vec::new(),
-            windows: vec![WindowNode {
-                window_id: 1,
-                kind: WindowKind::Activity,
-                title: package_name.to_string(),
-                bounds,
-                root,
-            }],
-        },
-        png,
-    ))
+    );
+    b.finish_node(r);
+    b.end_window(w);
+    Ok((b.build(), png))
 }
 
 fn extract_xml_slice(raw: &str) -> Option<&str> {
@@ -195,61 +243,51 @@ pub fn parse_uiautomator_xml(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
     let mut next_id: u64 = 1;
-    let mut windows = Vec::new();
+    let mut builder =
+        SnapshotBuilder::new(package_name, pid, screen_w, screen_h, 3.0).read_only_mode(true);
     let root_elem = doc.root_element();
 
     for child in root_elem.children().filter(|n| n.is_element()) {
-        let root_node = convert_node(child, &mut next_id);
+        let win_id = next_id;
+        let bounds = child
+            .attribute("bounds")
+            .and_then(parse_bounds)
+            .unwrap_or_default();
         let title = child
             .attribute("package")
             .filter(|s| !s.is_empty())
-            .unwrap_or(package_name)
-            .to_string();
-        windows.push(WindowNode {
-            window_id: root_node.node_id,
-            kind: WindowKind::Activity,
-            title,
-            bounds: root_node.bounds,
-            root: root_node,
-        });
+            .unwrap_or(package_name);
+        let w = builder.begin_window(win_id, WindowKind::Activity, title, bounds);
+        push_xml_node(&mut builder, w, NO_IDX, 0, child, &mut next_id);
+        builder.end_window(w);
     }
 
-    Ok(Snapshot {
-        package_name: package_name.to_string(),
-        pid,
-        screen_width: screen_w,
-        screen_height: screen_h,
-        density: 3.0,
-        read_only_mode: true,
-        dirty_node_ids: Vec::new(),
-        windows,
-    })
+    Ok(builder.build())
 }
 
-fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
+fn push_xml_node(
+    builder: &mut SnapshotBuilder,
+    win_idx: usize,
+    parent_idx: u32,
+    depth: u16,
+    elem: roxmltree::Node<'_, '_>,
+    next_id: &mut u64,
+) {
     let id = *next_id;
     *next_id += 1;
 
-    let class_name = elem
-        .attribute("class")
-        .unwrap_or("android.view.View")
-        .to_string();
-    let simple_name = class_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(&class_name)
-        .to_string();
+    let class_name = elem.attribute("class").unwrap_or("android.view.View");
+    let simple_name = class_name.rsplit('.').next().unwrap_or(class_name);
 
     let res_id_name = elem
         .attribute("resource-id")
         .filter(|s| !s.is_empty())
-        .map(|s| s.rsplit('/').next().unwrap_or(s).to_string());
+        .map(|s| s.rsplit('/').next().unwrap_or(s));
 
     let text = elem
         .attribute("text")
         .filter(|s| !s.is_empty())
-        .or_else(|| elem.attribute("content-desc").filter(|s| !s.is_empty()))
-        .map(ToString::to_string);
+        .or_else(|| elem.attribute("content-desc").filter(|s| !s.is_empty()));
 
     let bounds = elem
         .attribute("bounds")
@@ -258,7 +296,54 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
 
     let visible = elem.attribute("visible-to-user").unwrap_or("true") != "false";
 
+    let content_desc = elem.attribute("content-desc").filter(|s| !s.is_empty());
+    let package = elem.attribute("package").filter(|s| !s.is_empty());
+
+    let mut state_flags = Vec::new();
+    if elem.attribute("clickable") == Some("true") {
+        state_flags.push("clickable");
+    }
+    if elem.attribute("long-clickable") == Some("true") {
+        state_flags.push("longClick");
+    }
+    if elem.attribute("enabled") == Some("false") {
+        state_flags.push("disabled");
+    }
+    if elem.attribute("selected") == Some("true") {
+        state_flags.push("selected");
+    }
+    if elem.attribute("focusable") == Some("true") {
+        state_flags.push("focusable");
+    }
+    if elem.attribute("checked") == Some("true") {
+        state_flags.push("checked");
+    }
+
     let mut properties = Vec::new();
+    if !state_flags.is_empty() {
+        properties.push(ro_prop(
+            "interaction_state",
+            "State",
+            PropertyGroup::Identity,
+            PropertyValue::String(state_flags.join(" ")),
+        ));
+    }
+    if let Some(desc) = content_desc {
+        properties.push(ro_prop(
+            "content_desc",
+            "ContentDesc",
+            PropertyGroup::Identity,
+            PropertyValue::String(desc.to_string()),
+        ));
+    }
+    if let Some(pkg) = package {
+        properties.push(ro_prop(
+            "package",
+            "Package",
+            PropertyGroup::Identity,
+            PropertyValue::String(pkg.to_string()),
+        ));
+    }
     properties.push(ro_prop(
         "width",
         "Width (px)",
@@ -271,44 +356,56 @@ fn convert_node(elem: roxmltree::Node<'_, '_>, next_id: &mut u64) -> UiNode {
         PropertyGroup::Layout,
         PropertyValue::Int(bounds.height() as i64),
     ));
-    if let Some(ref t) = text {
+    if let Some(t) = text {
         properties.push(ro_prop(
             "text",
             "Text",
             PropertyGroup::Typography,
-            PropertyValue::String(t.clone()),
+            PropertyValue::String(t.to_string()),
         ));
     }
 
-    let children = elem
-        .children()
-        .filter(|n| n.is_element())
-        .map(|c| convert_node(c, next_id))
-        .collect();
-
-    UiNode {
-        node_id: id,
-        kind: NodeKind::XmlView,
-        class_name,
-        simple_name,
-        res_id_name,
-        source_layout_res: None,
-        fragment_name: None,
-        compose_source: None,
-        text_preview: text,
-        content_desc: elem
-            .attribute("content-desc")
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        transparent_bg: false,
-        bounds,
-        visible,
+    let idx = builder.push_node(
+        win_idx,
+        parent_idx,
+        depth,
+        NodeBuildInput {
+            node_id: id,
+            kind: NodeKind::XmlView,
+            class_name,
+            simple_name,
+            res_id_name,
+            source_layout_res: None,
+            fragment_name: None,
+            compose_source: None,
+            text_preview: text,
+            content_desc,
+            transparent_bg: false,
+            bounds,
+            visible,
+        },
         properties,
-        children,
+    );
+
+    for child in elem.children().filter(|n| n.is_element()) {
+        push_xml_node(
+            builder,
+            win_idx,
+            idx,
+            depth.saturating_add(1),
+            child,
+            next_id,
+        );
     }
+    builder.finish_node(idx);
 }
 
-fn ro_prop(key: &str, label: &str, group: PropertyGroup, value: PropertyValue) -> PropertyItem {
+pub(crate) fn ro_prop(
+    key: &str,
+    label: &str,
+    group: PropertyGroup,
+    value: PropertyValue,
+) -> PropertyItem {
     PropertyItem {
         key: key.to_string(),
         label: label.to_string(),
@@ -380,11 +477,187 @@ mod tests {
         let snap = parse_uiautomator_xml(xml, "com.demo.app", 99, 1080, 2400).unwrap();
         assert!(snap.read_only_mode);
         assert_eq!(snap.windows.len(), 1);
-        let btn = &snap.windows[0].root.children[0];
-        assert_eq!(btn.res_id_name.as_deref(), Some("btn_buy"));
-        assert_eq!(btn.text_preview.as_deref(), Some("Buy Now"));
-        assert_eq!(btn.bounds.width(), 400);
-        assert_eq!(btn.bounds.height(), 120);
-        assert!(btn.properties.iter().all(|p| !p.editable));
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let btn = root.children().next().unwrap();
+        assert_eq!(btn.res_id_name(), Some("btn_buy"));
+        assert_eq!(btn.text_preview(), Some("Buy Now"));
+        assert_eq!(btn.bounds().width(), 400);
+        assert_eq!(btn.bounds().height(), 120);
+        assert!(btn.properties().iter().all(|p| !p.editable));
+    }
+
+    #[test]
+    fn rejects_malformed_xml_and_handles_bounds_and_escaped_attributes() {
+        assert_eq!(extract_xml_slice(""), None);
+        assert_eq!(extract_xml_slice("ERROR: could not get idle state"), None);
+        assert_eq!(extract_xml_slice("<hierarchy><node/>"), None);
+        assert_eq!(extract_xml_slice("</hierarchy><hierarchy>"), None);
+
+        let err = parse_uiautomator_xml(
+            "<hierarchy><node bounds=\"[0,0][10,10]\"></hierarchy>",
+            "p",
+            1,
+            1080,
+            2400,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        assert_eq!(
+            parse_bounds(" [-10,-20][100,200] "),
+            Some(Rect {
+                left: -10,
+                top: -20,
+                right: 100,
+                bottom: 200
+            })
+        );
+        let reversed = parse_bounds("[500,600][100,200]").unwrap();
+        assert_eq!(reversed.width(), 0);
+        assert_eq!(reversed.height(), 0);
+        for bad in [
+            "",
+            "[0,0][100]",
+            "[0,0](100,100)",
+            "(0,0][100,100)",
+            "[0,0][100,100)",
+            "0,0][100,100",
+            "[999999999999,0][10,10]",
+            "[a,0][10,10]",
+            "0,0,10,10",
+        ] {
+            assert_eq!(parse_bounds(bad), None, "expected None for bounds {bad:?}");
+        }
+
+        let xml = concat!(
+            "<hierarchy rotation=\"0\">",
+            "<node class=\"android.widget.LinearLayout\" package=\"\" bounds=\"[0,0][1080,2400]\">",
+            "<node text=\"A &amp; B &lt;3&gt; &quot;ok&quot; &#39;hi&#39;\" resource-id=\"com.demo:id/lbl\" class=\"android.widget.TextView\" bounds=\"[10,20][210,70]\" />",
+            "<node text=\"\" content-desc=\"Close &amp; Back\" visible-to-user=\"false\" bounds=\"invalid\" />",
+            "</node>",
+            "</hierarchy>"
+        );
+        let snap = parse_uiautomator_xml(xml, "com.fallback.pkg", 7, 1080, 2400).unwrap();
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(snap.window_title(&snap.windows[0]), "com.fallback.pkg");
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let mut children = root.children();
+        let lbl = children.next().unwrap();
+        assert_eq!(lbl.text_preview(), Some("A & B <3> \"ok\" 'hi'"));
+        assert_eq!(lbl.res_id_name(), Some("lbl"));
+        assert!(lbl.visible());
+
+        let hidden = children.next().unwrap();
+        assert_eq!(hidden.class_name(), "android.view.View");
+        assert_eq!(hidden.text_preview(), Some("Close & Back"));
+        assert_eq!(hidden.content_desc(), Some("Close & Back"));
+        assert!(!hidden.visible());
+        assert_eq!(hidden.bounds(), Rect::default());
+    }
+
+    #[test]
+    fn handles_empty_multi_window_deep_hierarchies_and_png_headers() {
+        let empty = parse_uiautomator_xml("<hierarchy/>", "com.demo", 1, 1080, 2400).unwrap();
+        assert!(empty.windows.is_empty());
+
+        let mut deep =
+            String::from("<hierarchy><node package=\"com.a\" bounds=\"[0,0][100,100]\"/>");
+        for _ in 0..50 {
+            deep.push_str("<node package=\"com.b\" bounds=\"[0,0][100,100]\">");
+        }
+        for _ in 0..50 {
+            deep.push_str("</node>");
+        }
+        deep.push_str("</hierarchy>");
+        let snap = parse_uiautomator_xml(&deep, "com.demo", 2, 1080, 2400).unwrap();
+        assert_eq!(snap.windows.len(), 2);
+        assert_eq!(snap.window_title(&snap.windows[0]), "com.a");
+        assert_eq!(snap.window_title(&snap.windows[1]), "com.b");
+        let mut cur = snap.window_root(&snap.windows[1]).unwrap();
+        let mut depth = 1usize;
+        while let Some(child) = cur.children().next() {
+            assert_eq!(child.node_id(), cur.node_id() + 1);
+            cur = child;
+            depth += 1;
+        }
+        assert_eq!(depth, 50);
+
+        let mut valid_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        valid_png.extend_from_slice(&1080u32.to_be_bytes());
+        valid_png.extend_from_slice(&2400u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&valid_png), Some((1080, 2400)));
+        assert_eq!(parse_png_dimensions(&valid_png[..20]), None);
+        assert_eq!(parse_png_dimensions(b"not a png header at all!!"), None);
+
+        let zero_png = [
+            &b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..],
+            &0u32.to_be_bytes()[..],
+            &2400u32.to_be_bytes()[..],
+        ]
+        .concat();
+        assert_eq!(parse_png_dimensions(&zero_png), None);
+    }
+
+    #[test]
+    fn extracts_interaction_state_content_desc_and_package_from_uiautomator_xml() {
+        let xml = concat!(
+            "<hierarchy rotation=\"0\">",
+            "<node class=\"android.widget.FrameLayout\" package=\"com.demo.release\" bounds=\"[0,0][1080,2400]\">",
+            "<node class=\"android.widget.CheckBox\" package=\"com.demo.release\" text=\"Accept\" ",
+            "content-desc=\"Terms checkbox\" clickable=\"true\" long-clickable=\"true\" ",
+            "enabled=\"false\" selected=\"true\" focusable=\"true\" checked=\"true\" ",
+            "bounds=\"[20,40][220,120]\" />",
+            "</node>",
+            "</hierarchy>"
+        );
+        let snap = parse_uiautomator_xml(xml, "com.demo.release", 55, 1080, 2400).unwrap();
+        assert!(!snap.truncated);
+        let root = snap.window_root(&snap.windows[0]).unwrap();
+        let cb = root.children().next().unwrap();
+        let prop_val = |key: &str| {
+            cb.properties()
+                .iter()
+                .find(|p| p.key == key)
+                .map(|p| p.value.display_text())
+        };
+        assert_eq!(
+            prop_val("interaction_state").as_deref(),
+            Some("clickable longClick disabled selected focusable checked")
+        );
+        assert_eq!(prop_val("content_desc").as_deref(), Some("Terms checkbox"));
+        assert_eq!(prop_val("package").as_deref(), Some("com.demo.release"));
+        assert!(cb.properties().iter().all(|p| !p.editable));
+    }
+
+    #[test]
+    fn decodes_raw_screencap_12b_and_16b_headers_into_valid_png_and_rejects_corrupt_inputs() {
+        // 16-byte API 28+ raw screencap header (2x2 RGBA_8888)
+        let mut raw16 = Vec::new();
+        raw16.extend_from_slice(&2u32.to_le_bytes());
+        raw16.extend_from_slice(&2u32.to_le_bytes());
+        raw16.extend_from_slice(&1u32.to_le_bytes()); // RGBA_8888
+        raw16.extend_from_slice(&1u32.to_le_bytes()); // sRGB colorspace
+        raw16.extend_from_slice(&[
+            0xFF, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x11, 0x22,
+            0x33, 0xFF,
+        ]);
+        let png16 = decode_raw_screencap_to_png(&raw16).unwrap();
+        assert_eq!(parse_png_dimensions(&png16), Some((2, 2)));
+
+        // 12-byte pre-API 28 raw screencap header (2x2 RGBA_8888)
+        let mut raw12 = Vec::new();
+        raw12.extend_from_slice(&2u32.to_le_bytes());
+        raw12.extend_from_slice(&2u32.to_le_bytes());
+        raw12.extend_from_slice(&1u32.to_le_bytes());
+        raw12.extend_from_slice(&raw16[16..]);
+        let png12 = decode_raw_screencap_to_png(&raw12).unwrap();
+        assert_eq!(parse_png_dimensions(&png12), Some((2, 2)));
+        assert_eq!(png16, png12);
+
+        // Reject unsupported format (RGBX / RGB565) and truncated buffer
+        let mut bad_fmt = raw16.clone();
+        bad_fmt[8..12].copy_from_slice(&4u32.to_le_bytes());
+        assert!(decode_raw_screencap_to_png(&bad_fmt).is_err());
+        assert!(decode_raw_screencap_to_png(&raw16[..20]).is_err());
     }
 }

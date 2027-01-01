@@ -4,6 +4,88 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$ROOT_DIR/assets/agent"
 BUILD_DIR="$ROOT_DIR/target/agent-build"
+STAMP_FILE="$BUILD_DIR/agent-inputs.sha256"
+
+IF_NEEDED=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --if-needed)
+      IF_NEEDED=1
+      shift
+      ;;
+    *)
+      echo "error: unknown argument '$1' (usage: $0 [--if-needed])" >&2
+      exit 1
+      ;;
+  esac
+done
+
+compute_hashes() {
+  python3 - "$ROOT_DIR" "$OUT_DIR" <<'PY'
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+out_dir = Path(sys.argv[2])
+
+input_files = sorted((root / "agent-android" / "src").rglob("*.java"))
+input_files.extend([
+    root / "agent-native" / "jvmti_loader.c",
+    root / "scripts" / "build-agent.sh",
+])
+
+in_hash = hashlib.sha256()
+for path in input_files:
+    rel = path.relative_to(root).as_posix()
+    in_hash.update(rel.encode("utf-8"))
+    in_hash.update(b"\0")
+    if path.is_file():
+        in_hash.update(path.read_bytes())
+    else:
+        in_hash.update(b"<MISSING>")
+    in_hash.update(b"\0")
+
+required_outputs = [
+    out_dir / "aui_agent.dex",
+    out_dir / "libaui_loader_arm64-v8a.so",
+    out_dir / "libaui_loader_armeabi-v7a.so",
+    out_dir / "libaui_loader_x86_64.so",
+]
+all_outputs_ok = all(p.is_file() and p.stat().st_size > 0 for p in required_outputs)
+out_hash = hashlib.sha256()
+if all_outputs_ok:
+    for path in required_outputs:
+        out_hash.update(path.name.encode("utf-8"))
+        out_hash.update(b"\0")
+        out_hash.update(path.read_bytes())
+        out_hash.update(b"\0")
+    out_digest = out_hash.hexdigest()
+else:
+    out_digest = "MISSING"
+
+print(f"{in_hash.hexdigest()} {out_digest}")
+PY
+}
+
+read -r CURRENT_INPUT_HASH CURRENT_OUTPUT_HASH < <(compute_hashes)
+
+if [[ "$IF_NEEDED" -eq 1 ]]; then
+  if [[ "$CURRENT_OUTPUT_HASH" != "MISSING" && -f "$STAMP_FILE" ]]; then
+    STAMP_INPUT="$(sed -n 's/^inputs=//p' "$STAMP_FILE" | head -n 1)"
+    STAMP_OUTPUT="$(sed -n 's/^outputs=//p' "$STAMP_FILE" | head -n 1)"
+    if [[ "$STAMP_INPUT" == "$CURRENT_INPUT_HASH" && "$STAMP_OUTPUT" == "$CURRENT_OUTPUT_HASH" ]]; then
+      echo "[build-agent] up-to-date (${CURRENT_INPUT_HASH:0:12}); skipping rebuild"
+      exit 0
+    fi
+  fi
+  if [[ "$CURRENT_OUTPUT_HASH" == "MISSING" ]]; then
+    echo "[build-agent] missing probe assets; rebuilding..."
+  else
+    echo "[build-agent] probe sources or assets changed (${CURRENT_INPUT_HASH:0:12}); rebuilding..."
+  fi
+fi
 
 DEFAULT_SDK="$HOME/Library/Android/sdk"
 if [[ ! -d "$DEFAULT_SDK" && -d "$HOME/Android/Sdk" ]]; then
@@ -102,5 +184,8 @@ done < <(find "$BUILD_DIR/classes" -name '*.class' -print0)
 
 "$D8_BIN" --min-api 26 --lib "$ANDROID_JAR" --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
 mv -f "$BUILD_DIR/dex/classes.dex" "$OUT_DIR/aui_agent.dex"
+
+read -r BUILT_INPUT_HASH BUILT_OUTPUT_HASH < <(compute_hashes)
+printf 'inputs=%s\noutputs=%s\n' "$BUILT_INPUT_HASH" "$BUILT_OUTPUT_HASH" > "$STAMP_FILE"
 
 ls -lh "$OUT_DIR"/libaui_loader_*.so "$OUT_DIR/aui_agent.dex"

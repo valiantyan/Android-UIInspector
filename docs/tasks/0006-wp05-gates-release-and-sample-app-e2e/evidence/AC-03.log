@@ -1,0 +1,19 @@
+[e2e-project] step=e2e-runner-and-release-tests mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=python3 -m unittest scripts/tests/test_e2e_project.py -v
+test_agent_build_preflight_failure_blocks_probe_and_desktop_cleanly (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_agent_build_preflight_failure_blocks_probe_and_desktop_cleanly) ... ok
+test_command_rejects_zero_test_log_before_appending_footer (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_command_rejects_zero_test_log_before_appending_footer) ... ok
+test_desktop_rejects_only_and_focus_skips_but_allows_file_selection (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_desktop_rejects_only_and_focus_skips_but_allows_file_selection) ... ok
+test_desktop_rejects_zero_executed_skipped_flaky_and_missing_report (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_desktop_rejects_zero_executed_skipped_flaky_and_missing_report) ... ok
+test_end_to_end_multi_mode_with_e2e_sh_and_verify_tasks (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_end_to_end_multi_mode_with_e2e_sh_and_verify_tasks) ... ok
+test_partial_failure_continues_all_steps_and_generates_fail_report (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_partial_failure_continues_all_steps_and_generates_fail_report) ... ok
+test_plan_validation_rejects_missing_duplicate_manual_flags_multi_ac_and_traversal (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_plan_validation_rejects_missing_duplicate_manual_flags_multi_ac_and_traversal) ... ok
+test_probe_requires_passed_banner_even_on_exit_zero_and_runs_agent_build_preflight (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_probe_requires_passed_banner_even_on_exit_zero_and_runs_agent_build_preflight) ... ok
+test_release_workflow_and_publish_script_hardening_contracts (scripts.tests.test_e2e_project.E2EProjectRunnerTests.test_release_workflow_and_publish_script_hardening_contracts) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 7.487s
+
+OK
+
+[e2e-project] exit_code=0

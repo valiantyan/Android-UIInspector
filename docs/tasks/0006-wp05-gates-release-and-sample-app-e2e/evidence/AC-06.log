@@ -1,0 +1,25 @@
+[e2e-project] step=desktop-adb-and-coverage-gaps-e2e mode=desktop ac_ids=AC-06
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/adb-command-center.e2e.ts tests/coverage-gaps.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-desktop-adb-and-coverage-gaps-e2e-_zx30w6a
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c74e-b4bd-78bd-ad17-0fd5c8192eb2 · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > opens from Launcher with curated frequent chapter and executes host devices command 825ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > guards destructive kill-server action and preserves long adb help output 864ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > executes device-scoped get-state with serial injection and toggles favorites 912ms
+   ✓ |desktop| tests/adb-command-center.e2e.ts > ADB Command Center independent window > aborts a running streaming ADB command cleanly via Stop button 768ms
+ ✓ |desktop| tests/adb-command-center.e2e.ts (4 tests) 3.37s
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > opens SetupGuide health check page, verifies ADB health, copies brew command, rechecks, and returns to Launcher 800ms
+   ✓ |desktop| tests/coverage-gaps.e2e.ts > Coverage gaps: SetupGuide health check and Release read-only fallback > degrades gracefully to Read-Only Fallback when attaching to non-debuggable Release sample app 4.04s
+ ✓ |desktop| tests/coverage-gaps.e2e.ts (2 tests) 4.84s
+
+ Test Files  2 passed (2)
+      Tests  6 passed (6)
+   Start at  22:15:53
+   Duration  8.35s
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=6 passed=6 failed=0 flaky=0 skipped=0 interrupted=0

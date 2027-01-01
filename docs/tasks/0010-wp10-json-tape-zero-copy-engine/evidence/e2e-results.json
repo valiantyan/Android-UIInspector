@@ -1,0 +1,37 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0010-wp10-json-tape-zero-copy-engine",
+  "executed_at": "2026-12-31T04:30:44Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "NetworkRecord Option<Arc<str>> 协议往返与 Java network_contract 兼容、merge_delta_record Arc::ptr_eq 零 2 MiB 深拷贝及 16x2MB 流式导出 CountingAlloc 预算全绿"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "24B JsonTapeNode + 8B VisibleTapeRow + Plain 字节偏移 + 流式缩进格式化全量单测全绿（含键序、64-bit 整数与尾零、代理对 Emoji、128 层深嵌套、畸形拒绝与零 serde_json::Value DOM 残留）"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "Release 构建 CountingAlloc 2 MiB 基准实测全达标：API JSON 与数值数组解析均仅 1 次 malloc、< 2.0 ms 解析、< 0.2 ms 展开/收起、索引内存降 >= 6x，Plain 2 MiB 行索引仅 1 次 malloc（内存降 35.6x）"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "物理真机（com.example.inspectordemo）实测通过 network-curl-window.e2e.ts + wp08-ux-features.e2e.ts（6/6），覆盖 JSON 树折叠/展开/全展开/全收起、叶子值复制、后台「复制结果」与 Toast、仅失败筛选与快捷键无回归"
+    },
+    {
+      "ac_id": "AC-05",
+      "status": "PASS",
+      "log": "evidence/AC-05.log",
+      "summary": "CI=true ./scripts/check-project.sh (--locked) 全绿：全仓 Rust 生产文件 < 1,000 行、零新增外部 crate、版本号 3.4.1 一致、views/network_window/ 无 serde_json DOM 残留、全部冻结任务与 E2E 校验通过"
+    }
+  ]
+}

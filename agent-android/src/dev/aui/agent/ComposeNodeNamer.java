@@ -19,7 +19,48 @@ final class ComposeNodeNamer {
     private static final int MAX_CACHE_ENTRIES = 2048;
     private static final int MAX_SLOT_GROUPS = 2000;
     private static final ConcurrentHashMap<Class<?>, String> MEASURE_POLICY_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, ModClassMeta> MOD_CLASS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ClassLoader, int[]> SLOT_TAG_IDS_CACHE = new ConcurrentHashMap<>();
+
+    private static final class ModClassMeta {
+        final boolean isFramework;
+        final boolean isText;
+        final boolean isImage;
+        final boolean isCanvas;
+        final String lazyName;
+        final String summaryName;
+
+        ModClassMeta(Class<?> modCls) {
+            String clsName = modCls.getName();
+            String simple = modCls.getSimpleName();
+            this.isFramework = clsName.startsWith("androidx.compose.");
+            this.isText = simple.contains("TextStringSimple")
+                    || simple.contains("TextAnnotatedString")
+                    || simple.contains("SelectableText");
+            this.isImage = !this.isText && simple.contains("Painter");
+            this.isCanvas = !this.isText && !this.isImage
+                    && (simple.contains("DrawBehind")
+                            || simple.contains("DrawWithContent")
+                            || simple.contains("DrawWithCache"));
+            if (clsName.contains("LazyStaggeredGrid")) this.lazyName = "LazyStaggeredGrid";
+            else if (clsName.contains("LazyGrid")) this.lazyName = "LazyGrid";
+            else if (clsName.contains("LazyList")) this.lazyName = "LazyList";
+            else if (simple.contains("LazyLayout")) this.lazyName = "LazyLayout";
+            else this.lazyName = null;
+            this.summaryName = simple.isEmpty() ? null : simple.replace("Element", "");
+        }
+    }
+
+    private static ModClassMeta modClassMeta(Class<?> modCls) {
+        ModClassMeta cached = MOD_CLASS_CACHE.get(modCls);
+        if (cached != null) return cached;
+        ModClassMeta created = new ModClassMeta(modCls);
+        if (MOD_CLASS_CACHE.size() >= MAX_CACHE_ENTRIES) {
+            MOD_CLASS_CACHE.clear();
+        }
+        MOD_CLASS_CACHE.put(modCls, created);
+        return created;
+    }
 
     static final class ComposableOrigin {
         final String name;
@@ -80,61 +121,72 @@ final class ComposeNodeNamer {
     }
 
     static ModifierHints inspectModifiers(Object layoutNode, boolean buildSummary) {
+        return inspectModifiers(layoutNode,
+                layoutNode != null ? ComposeInspector.bindingsFor(layoutNode.getClass()) : null,
+                buildSummary);
+    }
+
+    static ModifierHints inspectModifiers(
+            Object layoutNode,
+            ComposeInspector.ComposeBindings bindings,
+            boolean buildSummary
+    ) {
         ModifierHints hints = new ModifierHints();
         try {
-            Object raw = ComposeInspector.invokeZeroArg(layoutNode, "getModifierInfo");
+            Object raw = (bindings != null && bindings.getModifierInfo != null)
+                    ? bindings.getModifierInfo.invoke(layoutNode)
+                    : ComposeInspector.invokeZeroArg(layoutNode, "getModifierInfo");
             if (raw instanceof List) {
                 StringBuilder summarySb = buildSummary ? new StringBuilder() : null;
                 int summaryCount = 0;
-                for (Object info : (List<?>) raw) {
+                List<?> infos = (List<?>) raw;
+                for (int i = 0; i < infos.size(); i++) {
+                    Object info = infos.get(i);
                     if (info == null) continue;
                     Object mod = ComposeInspector.invokeZeroArg(info, "getModifier");
                     if (mod == null) continue;
-                    Class<?> modCls = mod.getClass();
-                    String clsName = modCls.getName();
-                    String simple = modCls.getSimpleName();
-                    if (simple.contains("TextStringSimple")
-                            || simple.contains("TextAnnotatedString")
-                            || simple.contains("SelectableText")) {
-                        hints.isText = true;
-                    } else if (simple.contains("Painter")) {
-                        hints.isImage = true;
-                    } else if (simple.contains("DrawBehind")
-                            || simple.contains("DrawWithContent")
-                            || simple.contains("DrawWithCache")) {
-                        hints.isCanvas = true;
+                    ModClassMeta meta = modClassMeta(mod.getClass());
+                    if (meta.isText) hints.isText = true;
+                    else if (meta.isImage) hints.isImage = true;
+                    else if (meta.isCanvas) hints.isCanvas = true;
+                    if (hints.lazyName == null && meta.lazyName != null) {
+                        hints.lazyName = meta.lazyName;
                     }
-                    if (hints.lazyName == null) {
-                        if (clsName.contains("LazyStaggeredGrid")) hints.lazyName = "LazyStaggeredGrid";
-                        else if (clsName.contains("LazyGrid")) hints.lazyName = "LazyGrid";
-                        else if (clsName.contains("LazyList")) hints.lazyName = "LazyList";
-                        else if (simple.contains("LazyLayout")) hints.lazyName = "LazyLayout";
-                    }
-                    if (hints.sourceHint == null && !clsName.startsWith("androidx.compose.")) {
+                    // Never run mod.toString() across full skeleton trees; only probe on selected-node detail
+                    if (buildSummary && hints.sourceHint == null && !meta.isFramework) {
                         hints.sourceHint = extractKtLine(mod.toString());
                     }
-                    if (summarySb != null && summaryCount < 12 && !simple.isEmpty()) {
+                    if (summarySb != null && summaryCount < 12 && meta.summaryName != null) {
                         if (summarySb.length() > 0) summarySb.append(" → ");
-                        summarySb.append(simple.replace("Element", ""));
+                        summarySb.append(meta.summaryName);
                         summaryCount++;
                     }
                 }
                 if (summarySb != null && summarySb.length() > 0) hints.summary = summarySb.toString();
             }
         } catch (Throwable ignored) {}
-        if (hints.sourceHint == null) {
-            try {
-                Object modifier = ComposeInspector.invokeZeroArg(layoutNode, "getModifier");
-                if (modifier != null) hints.sourceHint = extractKtLine(modifier.toString());
-            } catch (Throwable ignored) {}
-        }
         return hints;
     }
 
     static String inferMeasurePolicyName(Object layoutNode) {
+        return inferMeasurePolicyName(layoutNode,
+                layoutNode != null ? ComposeInspector.bindingsFor(layoutNode.getClass()) : null);
+    }
+
+    static String inferMeasurePolicyName(Object layoutNode, ComposeInspector.ComposeBindings bindings) {
         try {
-            Object mp = ComposeInspector.invokeZeroArg(layoutNode, "getMeasurePolicy");
-            if (mp == null) mp = ComposeInspector.readField(layoutNode, "measurePolicy");
+            Object mp = null;
+            if (bindings != null) {
+                if (bindings.getMeasurePolicy != null) {
+                    mp = bindings.getMeasurePolicy.invoke(layoutNode);
+                }
+                if (mp == null && bindings.measurePolicyField != null) {
+                    mp = bindings.measurePolicyField.get(layoutNode);
+                }
+            } else {
+                mp = ComposeInspector.invokeZeroArg(layoutNode, "getMeasurePolicy");
+                if (mp == null) mp = ComposeInspector.readField(layoutNode, "measurePolicy");
+            }
             if (mp == null) return null;
             if ("MultiContentMeasurePolicyImpl".equals(mp.getClass().getSimpleName())) {
                 Object inner = ComposeInspector.readField(mp, "measurePolicy");

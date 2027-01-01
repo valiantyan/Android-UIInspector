@@ -289,13 +289,14 @@ public final class ViewInspector {
         return item;
     }
 
-    private static String layoutModeEnum(int lpDim) {
+    static String layoutModeEnum(int lpDim) {
         if (lpDim == ViewGroup.LayoutParams.MATCH_PARENT) return "MATCH_PARENT";
         if (lpDim == ViewGroup.LayoutParams.WRAP_CONTENT) return "WRAP_CONTENT";
         return "FIXED";
     }
 
-    private static String formatGravity(int g) {
+    static String formatGravity(int g) {
+        if (g == -1) return "NONE (-1)";
         if (g == Gravity.NO_GRAVITY) return "NO_GRAVITY";
         StringBuilder sb = new StringBuilder();
         int h = g & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK;
@@ -318,7 +319,47 @@ public final class ViewInspector {
         return sb.length() > 0 ? sb.toString() : ("0x" + Integer.toHexString(g));
     }
 
-    private static String extractConstraintSummary(ViewGroup.LayoutParams lp) {
+    static void cacheResourceEntryNameForTest(int id, String entryName) {
+        if (entryName == null) {
+            RES_ENTRY_CACHE.remove(id);
+        } else {
+            RES_ENTRY_CACHE.put(id, entryName);
+        }
+    }
+
+    static String resolveConstraintTargetId(int id, Resources res) {
+        String cached = RES_ENTRY_CACHE.get(id);
+        if (cached != null && !cached.isEmpty()) {
+            return cached.startsWith("0x") ? cached : ("@id/" + cached);
+        }
+        if (res != null) {
+            try {
+                String entry = res.getResourceEntryName(id);
+                String pkg = res.getResourcePackageName(id);
+                String resolved = "android".equals(pkg) ? ("android:" + entry) : entry;
+                if (RES_ENTRY_CACHE.size() >= MAX_RES_CACHE) {
+                    RES_ENTRY_CACHE.clear();
+                }
+                RES_ENTRY_CACHE.put(id, resolved);
+                return "@id/" + resolved;
+            } catch (Throwable ignored) {}
+        }
+        return "0x" + Integer.toHexString(id);
+    }
+
+    private static String extractConstraintSummary(View view, ViewGroup.LayoutParams lp) {
+        Resources res = null;
+        try {
+            res = view.getResources();
+        } catch (Throwable ignored) {}
+        return extractConstraintSummaryFromObject(lp, res);
+    }
+
+    static String extractConstraintSummaryFromObject(Object lp) {
+        return extractConstraintSummaryFromObject(lp, null);
+    }
+
+    static String extractConstraintSummaryFromObject(Object lp, Resources res) {
         String[] fields = new String[]{
                 "leftToLeft", "leftToRight", "rightToLeft", "rightToRight",
                 "startToStart", "startToEnd", "endToStart", "endToEnd",
@@ -335,7 +376,7 @@ public final class ViewInspector {
                     sb.append(f).append("=parent");
                 } else if (id > 0) {
                     if (sb.length() > 0) sb.append(", ");
-                    sb.append(f).append("=0x").append(Integer.toHexString(id));
+                    sb.append(f).append('=').append(resolveConstraintTargetId(id, res));
                 }
             }
         }
@@ -409,7 +450,7 @@ public final class ViewInspector {
                             formatGravity(flp.gravity), false, null));
                 }
             } else if (lp.getClass().getName().contains("ConstraintLayout$LayoutParams")) {
-                String summary = extractConstraintSummary(lp);
+                String summary = extractConstraintSummary(view, lp);
                 if (summary != null) {
                     props.put(prop("layout_constraints", "Constraints", "Layout", "String",
                             summary, false, null));
@@ -625,14 +666,21 @@ public final class ViewInspector {
         if (pairs.size() > 16) {
             pairs = new ArrayList<>(pairs.subList(0, 16));
         }
+        if (CUSTOM_PROP_CACHE.size() >= MAX_CLASS_META_CACHE) {
+            CUSTOM_PROP_CACHE.clear();
+        }
         CUSTOM_PROP_CACHE.put(rootCls, pairs);
         return pairs;
     }
 
     private static void collectCustomProperties(View view, JSONArray props) {
-        for (CustomPropPair pair : resolveCustomPropPairs(view.getClass())) {
+        collectCustomPropertiesFromObject(view, props);
+    }
+
+    static void collectCustomPropertiesFromObject(Object target, JSONArray props) {
+        for (CustomPropPair pair : resolveCustomPropPairs(target.getClass())) {
             try {
-                Object val = pair.getter.invoke(view);
+                Object val = pair.getter.invoke(target);
                 if (val == null) continue;
                 String key = "custom:" + pair.propName;
                 if ((pair.retType == int.class || pair.retType == Integer.class) && pair.looksLikeColor) {

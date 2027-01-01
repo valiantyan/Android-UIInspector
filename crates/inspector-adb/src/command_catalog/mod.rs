@@ -124,6 +124,8 @@ pub struct ParamSpec {
     pub default_value: &'static str,
     pub required: bool,
     pub prefix_flag: Option<&'static str>,
+    /// When true, emits this parameter before `base_args` (for ADB global flags like `--one-device`).
+    pub before_base_args: bool,
     pub split_tokens: bool,
     pub omit_if_value: Option<&'static str>,
     pub kind: ParamKind,
@@ -210,32 +212,123 @@ pub fn default_params_for(
     map
 }
 
+fn is_posix_shell_meta(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '"'
+                | '$'
+                | '`'
+                | '|'
+                | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '#'
+                | '~'
+                | '{'
+                | '}'
+                | '\\'
+                | '!'
+        )
+}
+
+fn quote_remote_shell_arg_if_needed(raw: &str) -> String {
+    let already_quoted = raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')));
+    if already_quoted {
+        return raw.to_string();
+    }
+    if raw.chars().any(is_posix_shell_meta) {
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('\'');
+        for ch in raw.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    } else {
+        raw.to_string()
+    }
+}
+
 /// Builds the full `adb` argument vector (excluding the `adb` executable itself) from a catalog spec.
 pub fn build_command_args(
     spec: &AdbCommandSpec,
     values: &HashMap<String, String>,
     serial: Option<&str>,
 ) -> Result<Vec<String>, String> {
+    let val = |k: &str| values.get(k).map(String::as_str).unwrap_or("").trim();
+
+    if spec.id == "am_start"
+        && ["action", "data", "component", "extra"]
+            .iter()
+            .all(|k| val(k).is_empty())
+    {
+        return Err("请至少填写 Action、URI Data、组件名或附加参数之一".to_string());
+    }
+
+    if spec.id == "settings_cmd" {
+        let op = match val("op") {
+            "" => "get",
+            other => other,
+        };
+        let tokens = split_shell_tokens(val("args"))?;
+        match op {
+            "list" => {}
+            "put" if tokens.len() < 2 => {
+                return Err("put 操作需同时填写键名与键值（空格分隔）".to_string());
+            }
+            "get" | "delete" if tokens.is_empty() => {
+                return Err("请填写设置项键名".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let skip_serial = spec.id == "reconnect" && val("mode") == "offline";
+    let dumpsys_list_only = spec.id == "dumpsys" && val("service") == "-l";
+    let logcat_clear_only = spec.id == "logcat" && matches!(val("clear"), "true" | "1");
+
     let mut args = Vec::new();
     match spec.scope {
         TargetScope::Host => {}
         TargetScope::Device | TargetScope::OptionalDevice => {
-            if let Some(s) = serial.filter(|s| !s.trim().is_empty()) {
+            if !skip_serial && let Some(s) = serial.filter(|s| !s.trim().is_empty()) {
                 args.push("-s".to_string());
                 args.push(s.to_string());
             }
         }
     }
 
-    args.extend(spec.base_args.iter().map(|s| (*s).to_string()));
-
     let binary_param_key = match spec.output_mode {
         CommandOutputMode::BinaryToFileParam { param_key } => Some(param_key),
         CommandOutputMode::TextStream => None,
     };
 
+    let mut pre_base_args = Vec::new();
+    let mut post_base_args = Vec::new();
+
     for p in spec.params {
-        let raw = values.get(p.key).map(String::as_str).unwrap_or("").trim();
+        if dumpsys_list_only && p.key == "args" {
+            continue;
+        }
+        if logcat_clear_only && matches!(p.key, "dump" | "format" | "filter") {
+            continue;
+        }
+
+        let raw = val(p.key);
 
         if binary_param_key == Some(p.key) {
             if p.required && raw.is_empty() {
@@ -244,10 +337,16 @@ pub fn build_command_args(
             continue;
         }
 
+        let target = if p.before_base_args {
+            &mut pre_base_args
+        } else {
+            &mut post_base_args
+        };
+
         match p.kind {
             ParamKind::Flag { flag, .. } => {
                 if raw == "true" || raw == "1" {
-                    args.push(flag.to_string());
+                    target.push(flag.to_string());
                 }
             }
             _ => {
@@ -261,20 +360,26 @@ pub fn build_command_args(
                     continue;
                 }
                 if let Some(prefix) = p.prefix_flag {
-                    args.push(prefix.to_string());
+                    target.push(prefix.to_string());
                 }
                 if p.split_tokens {
                     let tokens = split_shell_tokens(raw)?;
                     if tokens.is_empty() && p.required {
                         return Err(format!("请填写必填参数：{}", p.label));
                     }
-                    args.extend(tokens);
+                    target.extend(tokens);
+                } else if spec.id == "am_start" && p.key == "data" {
+                    target.push(quote_remote_shell_arg_if_needed(raw));
                 } else {
-                    args.push(raw.to_string());
+                    target.push(raw.to_string());
                 }
             }
         }
     }
+
+    args.extend(pre_base_args);
+    args.extend(spec.base_args.iter().map(|s| (*s).to_string()));
+    args.extend(post_base_args);
 
     Ok(args)
 }
@@ -521,15 +626,7 @@ pub fn format_command_preview(args: &[String]) -> String {
     let mut out = String::from("adb");
     for arg in args {
         out.push(' ');
-        if arg.is_empty()
-            || arg.chars().any(|c| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '\'' | '"' | '$' | '`' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '*'
-                    )
-            })
-        {
+        if arg.is_empty() || arg.chars().any(is_posix_shell_meta) {
             out.push('\'');
             for ch in arg.chars() {
                 if ch == '\'' {
@@ -656,6 +753,41 @@ mod tests {
             build_command_args(reboot, &vals, Some("SER123")).unwrap(),
             vec!["-s", "SER123", "reboot"]
         );
+
+        // start-server --one-device must place the global flag BEFORE `start-server`
+        let start_server = find_command("start_server").unwrap();
+        let mut start_vals = default_params_for(start_server, None);
+        assert_eq!(
+            build_command_args(start_server, &start_vals, Some("SER123")).unwrap(),
+            vec!["start-server"]
+        );
+        start_vals.insert("one_device".into(), "USB_SER_1".into());
+        assert_eq!(
+            build_command_args(start_server, &start_vals, Some("SER123")).unwrap(),
+            vec!["--one-device", "USB_SER_1", "start-server"]
+        );
+
+        // logcat uses `-T 200` (not `-t 200`) so streaming works when `-d` is unchecked
+        let logcat = find_command("logcat").unwrap();
+        let mut logcat_vals = default_params_for(logcat, None);
+        assert_eq!(
+            build_command_args(logcat, &logcat_vals, Some("SER123")).unwrap(),
+            vec![
+                "-s",
+                "SER123",
+                "logcat",
+                "-d",
+                "-v",
+                "threadtime",
+                "-T",
+                "200"
+            ]
+        );
+        logcat_vals.insert("dump".into(), String::new());
+        assert_eq!(
+            build_command_args(logcat, &logcat_vals, Some("SER123")).unwrap(),
+            vec!["-s", "SER123", "logcat", "-v", "threadtime", "-T", "200"]
+        );
     }
 
     #[test]
@@ -755,6 +887,161 @@ mod tests {
                 "missing Chinese title split for {}",
                 spec.id
             );
+        }
+    }
+
+    #[test]
+    fn install_specs_disable_grant_flag_by_default_for_oem_compatibility() {
+        for id in ["install", "install_multiple", "install_multi_package"] {
+            let spec = find_command(id).unwrap();
+            let mut vals = default_params_for(spec, None);
+            assert_eq!(vals.get("g").map(String::as_str), Some(""));
+            let file_key = if id == "install" { "apk" } else { "apks" };
+            vals.insert(file_key.into(), "/tmp/demo.apk".into());
+            let args = build_command_args(spec, &vals, Some("DEV1")).unwrap();
+            assert!(!args.iter().any(|a| a == "-g"), "{id} must not default -g");
+            assert!(args.iter().any(|a| a == "-r"), "{id} should keep -r");
+            assert!(args.iter().any(|a| a == "-t"), "{id} should keep -t");
+
+            vals.insert("g".into(), "true".into());
+            let with_g = build_command_args(spec, &vals, Some("DEV1")).unwrap();
+            assert!(
+                with_g.iter().any(|a| a == "-g"),
+                "{id} must allow opting into -g"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_regression_guards_for_dumpsys_am_start_settings_reconnect_shell_logcat_and_preview()
+    {
+        // 1. dumpsys defaults to empty args and omits args when service is `-l`
+        let dumpsys = find_command("dumpsys").unwrap();
+        let mut ds_vals = default_params_for(dumpsys, None);
+        assert_eq!(ds_vals.get("args").map(String::as_str), Some(""));
+        assert_eq!(
+            build_command_args(dumpsys, &ds_vals, Some("DEV1")).unwrap(),
+            vec!["-s", "DEV1", "shell", "dumpsys", "activity"]
+        );
+        ds_vals.insert("service".into(), "-l".into());
+        ds_vals.insert("args".into(), "top".into());
+        assert_eq!(
+            build_command_args(dumpsys, &ds_vals, Some("DEV1")).unwrap(),
+            vec!["-s", "DEV1", "shell", "dumpsys", "-l"]
+        );
+
+        // 2. am_start rejects all-empty target params and quotes remote URI metacharacters
+        let am_start = find_command("am_start").unwrap();
+        let mut am_vals = default_params_for(am_start, None);
+        assert!(build_command_args(am_start, &am_vals, Some("DEV1")).is_err());
+        am_vals.insert("data".into(), "myapp://item?a=1&b=2".into());
+        assert_eq!(
+            build_command_args(am_start, &am_vals, Some("DEV1")).unwrap(),
+            vec![
+                "-s",
+                "DEV1",
+                "shell",
+                "am",
+                "start",
+                "-W",
+                "-d",
+                "'myapp://item?a=1&b=2'"
+            ]
+        );
+
+        // 3. settings_cmd requires key for get/delete, key+val for put, allows empty for list
+        let settings = find_command("settings_cmd").unwrap();
+        let mut st_vals = default_params_for(settings, None);
+        assert!(build_command_args(settings, &st_vals, Some("DEV1")).is_err());
+        st_vals.insert("op".into(), "list".into());
+        assert_eq!(
+            build_command_args(settings, &st_vals, Some("DEV1")).unwrap(),
+            vec!["-s", "DEV1", "shell", "settings", "list", "global"]
+        );
+        st_vals.insert("op".into(), "put".into());
+        st_vals.insert("args".into(), "only_key".into());
+        assert!(build_command_args(settings, &st_vals, Some("DEV1")).is_err());
+        st_vals.insert("args".into(), "http_proxy :0".into());
+        assert_eq!(
+            build_command_args(settings, &st_vals, Some("DEV1")).unwrap(),
+            vec![
+                "-s",
+                "DEV1",
+                "shell",
+                "settings",
+                "put",
+                "global",
+                "http_proxy",
+                ":0"
+            ]
+        );
+
+        // 4. reconnect offline omits `-s`, while device/host mode preserves `-s`
+        let reconnect = find_command("reconnect").unwrap();
+        let mut rc_vals = default_params_for(reconnect, None);
+        assert_eq!(
+            build_command_args(reconnect, &rc_vals, Some("DEV1")).unwrap(),
+            vec!["-s", "DEV1", "reconnect"]
+        );
+        rc_vals.insert("mode".into(), "offline".into());
+        assert_eq!(
+            build_command_args(reconnect, &rc_vals, Some("DEV1")).unwrap(),
+            vec!["reconnect", "offline"]
+        );
+
+        // 5. shell_custom keeps quotes & spaces intact without local token stripping
+        let shell_custom = find_command("shell_custom").unwrap();
+        let mut sh_vals = default_params_for(shell_custom, None);
+        sh_vals.insert("cmd".into(), "echo \"hello world\" && ls -d /sdcard".into());
+        assert_eq!(
+            build_command_args(shell_custom, &sh_vals, Some("DEV1")).unwrap(),
+            vec![
+                "-s",
+                "DEV1",
+                "shell",
+                "-n",
+                "echo \"hello world\" && ls -d /sdcard"
+            ]
+        );
+
+        // 6. logcat `-c` omits conflicting `-d`/`-v`/`-T`
+        let logcat = find_command("logcat").unwrap();
+        let mut lc_vals = default_params_for(logcat, None);
+        lc_vals.insert("clear".into(), "true".into());
+        assert_eq!(
+            build_command_args(logcat, &lc_vals, Some("DEV1")).unwrap(),
+            vec!["-s", "DEV1", "logcat", "-c"]
+        );
+
+        // 7. format_command_preview quotes POSIX/zsh glob & expansion characters
+        let preview = format_command_preview(&[
+            "push".into(),
+            "/tmp/app[1]?#demo.apk".into(),
+            "/sdcard/Download/".into(),
+        ]);
+        assert_eq!(
+            preview,
+            "adb push '/tmp/app[1]?#demo.apk' /sdcard/Download/"
+        );
+
+        // 8. all text parameter labels stay concise to prevent truncation in the 136px label column
+        for spec in all_commands() {
+            for p in spec.params {
+                if !matches!(p.kind, ParamKind::Flag { .. } | ParamKind::Choice { .. }) {
+                    let display_units: usize = p
+                        .label
+                        .chars()
+                        .map(|c| if c.is_ascii() { 1 } else { 2 })
+                        .sum();
+                    assert!(
+                        display_units <= 20,
+                        "param label too wide ({display_units} units) for {}.{}: {}",
+                        spec.id,
+                        p.key,
+                        p.label
+                    );
+                }
+            }
         }
     }
 }

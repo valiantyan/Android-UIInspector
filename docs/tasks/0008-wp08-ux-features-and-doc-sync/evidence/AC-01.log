@@ -1,0 +1,67 @@
+[e2e-project] step=wp08-ux-canvas-props-units mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test -p inspector-app state::properties::tests -- --nocapture; cargo test -p inspector-app views::screen_canvas::tests -- --nocapture; cargo test -p inspector-app state::tests::is_tree_filtering_unifies_text_query_and_quick_filters -- --nocapture; cargo test -p inspector-app views::log_panel::tests::copy_all_logs_respects_active_log_filter -- --nocapture; echo '"'"'WP08_UX_UNITS_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.62s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 4 tests
+test state::properties::tests::records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup ... ok
+test state::properties::tests::parses_and_clamps_property_edits ... ok
+test state::properties::tests::parses_natural_units_short_hex_and_exports_graphics_layer_and_xml_transforms_with_escaping ... ok
+test state::properties::tests::format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 3 tests
+test views::screen_canvas::tests::clip_rect_to_stage_scales_clamps_and_rejects_offscreen_or_empty ... ok
+test views::screen_canvas::tests::sample_bgra_pixel_converts_bgra_clamps_bounds_and_rejects_short_buffers ... ok
+test views::screen_canvas::tests::compute_spacing_guides_handles_all_directions_overlap_and_density_fallback ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test state::tests::is_tree_filtering_unifies_text_query_and_quick_filters ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 1 test
+test views::log_panel::tests::copy_all_logs_respects_active_log_filter ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 68 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+WP08_UX_UNITS_OK
+
+[e2e-project] exit_code=0

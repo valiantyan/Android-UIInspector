@@ -1,0 +1,26 @@
+[e2e-project] step=wp07-desktop-ui-chrome mode=desktop ac_ids=AC-03,AC-04
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/node_modules/.bin/e2e run tests/wp07-ui-chrome.e2e.ts --reporter list --output /Users/yanhao/Desktop/allsaints_code/Android-UIInspector/.e2e/run-wp07-desktop-ui-chrome-e9fw8vnb
+
+ RUN  e2e v0.26.1 /Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+      run 01a2c771-b2ad-754f-8423-55fb1051cd5e · targets: desktop
+
+ℹ desktop worker 0: desktop driver 0.1.1 on macOS
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > maintains single-row 44px workspace toolbar, secondary IDE strip, dirty-only reset-all, and narrow spacing grid at 960x640 3.85s
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > renders ADB Command Center at minimum 720x480 with single-indent titlebar, unified bottom status toast, theme toggle, and non-collapsed console 5.01s
+   ✓ |desktop| tests/wp07-ui-chrome.e2e.ts > WP-07 Liquid Glass WCAG AA, slim toolbar, responsive layout, and unified chrome > shows Launcher Release readonly badge + accurate count, and unifies Network Window theme toggle, emoji-free pin banner, and 3s toast 6.28s
+ ✓ |desktop| tests/wp07-ui-chrome.e2e.ts (3 tests) 15.13s
+
+ Test Files  1 passed (1)
+      Tests  3 passed (3)
+   Start at  22:54:07
+   Duration  15.27s
+Screenshots  .e2e/run-wp07-desktop-ui-chrome-e9fw8vnb/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-ae92940365d51f4e/attempt-1/screenshots/001-wp07-workspace-960x640-dark.png
+             .e2e/run-wp07-desktop-ui-chrome-e9fw8vnb/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-ae92940365d51f4e/attempt-1/screenshots/002-wp07-workspace-960x640-light.png
+             .e2e/run-wp07-desktop-ui-chrome-e9fw8vnb/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-9579609745565446/attempt-1/screenshots/001-wp07-adb-720x480-dark.png
+             .e2e/run-wp07-desktop-ui-chrome-e9fw8vnb/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-9579609745565446/attempt-1/screenshots/002-wp07-adb-720x480-light.png
+             .e2e/run-wp07-desktop-ui-chrome-e9fw8vnb/results/wp07-ui-chrome-wp-07-liquid-glass-wcag-aa-slim-4f7da04a0ae5bfc8/attempt-1/screenshots/001-wp07-network-light.png
+
+
+[e2e-project] exit_code=0
+[e2e-project] report.json: status=passed exitCode=0 executed=3 passed=3 failed=0 flaky=0 skipped=0 interrupted=0

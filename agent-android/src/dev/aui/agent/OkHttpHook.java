@@ -3,8 +3,6 @@ package dev.aui.agent;
 import android.app.Application;
 import android.util.Log;
 
-import org.json.JSONObject;
-
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -95,10 +93,7 @@ public final class OkHttpHook {
             boolean isNetworkObserver
     ) {
         try {
-            Field f = findCachedField(
-                    isNetworkObserver ? CLIENT_NET_INT_CACHE : CLIENT_APP_INT_CACHE,
-                    clientCls,
-                    fieldName);
+            Field f = ReflectCache.findField(clientCls, fieldName);
             if (f == null) return true;
             Object existingObj = f.get(client);
             if (!(existingObj instanceof List)) return true;
@@ -147,57 +142,56 @@ public final class OkHttpHook {
             ClassLoader appCl,
             boolean isNetworkObserver
     ) {
-        try {
-            Field f = findCachedField(
-                    isNetworkObserver ? CLIENT_NET_INT_CACHE : CLIENT_APP_INT_CACHE,
-                    clientCls,
-                    fieldName);
-            if (f == null) return false;
-            Object existingObj = f.get(client);
-            if (!(existingObj instanceof List)) return false;
-            List<Object> existing = (List<Object>) existingObj;
+        synchronized (client) {
+            try {
+                Field f = ReflectCache.findField(clientCls, fieldName);
+                if (f == null) return false;
+                Object existingObj = f.get(client);
+                if (!(existingObj instanceof List)) return false;
+                List<Object> existing = (List<Object>) existingObj;
 
-            int ourCount = 0;
-            Object reusableCurrentProxy = null;
-            for (Object it : existing) {
-                if (isOurInterceptorProxy(it, isNetworkObserver)) {
-                    ourCount++;
-                    if (reusableCurrentProxy == null && isCurrentClassLoaderProxy(it, isNetworkObserver)) {
-                        reusableCurrentProxy = it;
+                int ourCount = 0;
+                Object reusableCurrentProxy = null;
+                for (Object it : existing) {
+                    if (isOurInterceptorProxy(it, isNetworkObserver)) {
+                        ourCount++;
+                        if (reusableCurrentProxy == null && isCurrentClassLoaderProxy(it, isNetworkObserver)) {
+                            reusableCurrentProxy = it;
+                        }
                     }
                 }
-            }
-            int size = existing.size();
-            if (ourCount == 1
-                    && size > 0
-                    && isCurrentClassLoaderProxy(existing.get(size - 1), isNetworkObserver)) {
+                int size = existing.size();
+                if (ourCount == 1
+                        && size > 0
+                        && isCurrentClassLoaderProxy(existing.get(size - 1), isNetworkObserver)) {
+                    return false;
+                }
+
+                Object proxy = reusableCurrentProxy;
+                if (proxy == null) {
+                    InvocationHandler handler = isNetworkObserver
+                            ? new AuiNetworkObserverHandler()
+                            : new AuiInterceptorHandler(
+                                    appCl, interceptorCls, readFieldQuiet(client, clientCls, "cookieJar"));
+                    proxy = Proxy.newProxyInstance(
+                            appCl,
+                            new Class<?>[]{interceptorCls},
+                            handler
+                    );
+                }
+                List<Object> updated = new ArrayList<>(size - ourCount + 1);
+                for (Object it : existing) {
+                    if (!isOurInterceptorProxy(it, isNetworkObserver)) {
+                        updated.add(it);
+                    }
+                }
+                updated.add(proxy);
+                f.set(client, Collections.unmodifiableList(updated));
+                return true;
+            } catch (Throwable t) {
+                logWarn("Failed to patch OkHttpClient." + fieldName + ": " + t.getMessage());
                 return false;
             }
-
-            Object proxy = reusableCurrentProxy;
-            if (proxy == null) {
-                InvocationHandler handler = isNetworkObserver
-                        ? new AuiNetworkObserverHandler()
-                        : new AuiInterceptorHandler(
-                                appCl, interceptorCls, readFieldQuiet(client, clientCls, "cookieJar"));
-                proxy = Proxy.newProxyInstance(
-                        appCl,
-                        new Class<?>[]{interceptorCls},
-                        handler
-                );
-            }
-            List<Object> updated = new ArrayList<>(size - ourCount + 1);
-            for (Object it : existing) {
-                if (!isOurInterceptorProxy(it, isNetworkObserver)) {
-                    updated.add(it);
-                }
-            }
-            updated.add(proxy);
-            f.set(client, Collections.unmodifiableList(updated));
-            return true;
-        } catch (Throwable t) {
-            logWarn("Failed to patch OkHttpClient." + fieldName + ": " + t.getMessage());
-            return false;
         }
     }
 
@@ -219,27 +213,8 @@ public final class OkHttpHook {
         return OkHttpHook.class.getClassLoader();
     }
 
-    private static Field findField(Class<?> cls, String name) {
-        Class<?> cur = cls;
-        while (cur != null) {
-            try {
-                Field f = cur.getDeclaredField(name);
-                f.setAccessible(true);
-                return f;
-            } catch (NoSuchFieldException ignored) {
-                cur = cur.getSuperclass();
-            }
-        }
-        return null;
-    }
-
     private static Object readFieldQuiet(Object target, Class<?> cls, String name) {
-        try {
-            Field f = findField(cls, name);
-            return f != null ? f.get(target) : null;
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return ReflectCache.readField(target, name);
     }
 
     private static final class OkioBufferMeta {
@@ -252,51 +227,9 @@ public final class OkHttpHook {
         }
     }
 
+    private static final int MAX_CL_CACHE = 64;
     private static final Object MISSING_REF = new Object();
-    private static final ConcurrentHashMap<Class<?>, Object> CLIENT_APP_INT_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> CLIENT_NET_INT_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> PROCEED_CACHE = new ConcurrentHashMap<>();
-
-    private static Field findCachedField(ConcurrentHashMap<Class<?>, Object> cache, Class<?> cls, String name) {
-        Object cached = cache.get(cls);
-        if (cached != null) return cached == MISSING_REF ? null : (Field) cached;
-        Field found = findField(cls, name);
-        cache.put(cls, found != null ? found : MISSING_REF);
-        return found;
-    }
-    private static final ConcurrentHashMap<Class<?>, Object> PEEK_BODY_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> BYTES_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> HEADER_SIZE_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> HEADER_NAME_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> HEADER_VAL_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> LOAD_COOKIES_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Object> WRITE_TO_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<ClassLoader, Object> OKIO_BUFFER_CACHE = new ConcurrentHashMap<>();
-
-    private static Method lookupCachedOneArg(ConcurrentHashMap<Class<?>, Object> cache, Class<?> cls, String name) {
-        Object cached = cache.get(cls);
-        if (cached != null) return cached == MISSING_REF ? null : (Method) cached;
-        Method found = null;
-        for (Method m : cls.getMethods()) {
-            if (name.equals(m.getName()) && m.getParameterTypes().length == 1) {
-                found = m;
-                break;
-            }
-        }
-        cache.put(cls, found != null ? found : MISSING_REF);
-        return found;
-    }
-
-    private static Method lookupCachedExact(ConcurrentHashMap<Class<?>, Object> cache, Class<?> cls, String name, Class<?>... params) {
-        Object cached = cache.get(cls);
-        if (cached != null) return cached == MISSING_REF ? null : (Method) cached;
-        Method found = null;
-        try {
-            found = cls.getMethod(name, params);
-        } catch (Throwable ignored) {}
-        cache.put(cls, found != null ? found : MISSING_REF);
-        return found;
-    }
 
     private static OkioBufferMeta lookupOkioBuffer(ClassLoader cl) {
         Object cached = OKIO_BUFFER_CACHE.get(cl);
@@ -308,6 +241,9 @@ public final class OkHttpHook {
             Method readByteArray = bufferCls.getMethod("readByteArray");
             meta = new OkioBufferMeta(ctor, readByteArray);
         } catch (Throwable ignored) {}
+        if (OKIO_BUFFER_CACHE.size() >= MAX_CL_CACHE) {
+            OKIO_BUFFER_CACHE.clear();
+        }
         OKIO_BUFFER_CACHE.put(cl, meta != null ? meta : MISSING_REF);
         return meta;
     }
@@ -423,9 +359,9 @@ public final class OkHttpHook {
         if (headersObj == null) return list;
         try {
             Class<?> cls = headersObj.getClass();
-            Method sizeM = lookupCachedExact(HEADER_SIZE_CACHE, cls, "size");
-            Method nameM = lookupCachedExact(HEADER_NAME_CACHE, cls, "name", int.class);
-            Method valM = lookupCachedExact(HEADER_VAL_CACHE, cls, "value", int.class);
+            Method sizeM = ReflectCache.findZeroArgMethod(cls, "size");
+            Method nameM = ReflectCache.findMethod(cls, "name", int.class);
+            Method valM = ReflectCache.findMethod(cls, "value", int.class);
             if (sizeM == null || nameM == null || valM == null) return list;
             int n = (Integer) sizeM.invoke(headersObj);
             for (int i = 0; i < n; i++) {
@@ -441,7 +377,7 @@ public final class OkHttpHook {
         if (cookieJar == null || httpUrl == null) return;
         if (findHeader(headers, "Cookie") != null) return;
         try {
-            Method loadM = lookupCachedOneArg(LOAD_COOKIES_CACHE, cookieJar.getClass(), "loadForRequest");
+            Method loadM = ReflectCache.findOneArgMethod(cookieJar.getClass(), "loadForRequest");
             if (loadM == null) return;
             Object cookiesObj = loadM.invoke(cookieJar, httpUrl);
             if (!(cookiesObj instanceof List)) return;
@@ -501,7 +437,7 @@ public final class OkHttpHook {
 
     private static Object proceed(Object chain, Object request) throws Throwable {
         try {
-            Method proceedMethod = lookupCachedOneArg(PROCEED_CACHE, chain.getClass(), "proceed");
+            Method proceedMethod = ReflectCache.findOneArgMethod(chain.getClass(), "proceed");
             if (proceedMethod == null) {
                 throw new NoSuchMethodException("Chain.proceed(Request)");
             }
@@ -593,29 +529,15 @@ public final class OkHttpHook {
 
             Object reqBodyObj = invokeNoArg(request, "body");
             String reqContentType = extractMediaType(reqBodyObj);
-            NetworkCaptureManager.DecodedBody reqBody = extractRequestBody(reqBodyObj, reqContentType);
-            long reqCost = reqBody != null && reqBody.text != null ? reqBody.text.length() : 0L;
+            StreamingNetworkTee.RawBody reqBody = extractRequestBodyRawSafe(reqBodyObj, reqContentType, appCl);
 
-            JSONObject pending = NetworkCaptureManager.buildRecordJson(
-                    requestId,
-                    startedAtMs,
-                    null,
-                    "Pending",
-                    "OkHttp",
-                    httpMethod,
-                    urlStr,
-                    reqHeaders,
-                    HEADER_STAGE_APPLICATION,
-                    reqBody,
-                    reqContentType,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null
-            );
-            NetworkCaptureManager.emitRecord(pending, requestId, reqCost);
+            byte[] pendingMeta = BinaryNetFrame.encodeMetaJson(
+                    requestId, startedAtMs, null, "Pending", "OkHttp",
+                    httpMethod, urlStr, reqHeaders, HEADER_STAGE_APPLICATION,
+                    reqBody, reqContentType, null, null, null, null, null, null, false);
+            BinaryNetFrame.RecordData pendingRec = new BinaryNetFrame.RecordData(
+                    requestId, pendingMeta, reqBody != null ? reqBody.utf8Chunks : null, null, false);
+            NetworkCaptureManager.emitBinaryRecord(pendingRec, pendingRec);
 
             RequestSlot slot = new RequestSlot();
             RequestSlot prevSlot = pushWireRequestSlot(slot);
@@ -627,34 +549,23 @@ public final class OkHttpHook {
                 String msg = err.getMessage() != null ? err.getMessage() : err.toString();
                 CapturedRequest resolved = resolveFailedRequest(
                         httpMethod, urlStr, reqHeaders, slot.wireRequest);
-                JSONObject failed = NetworkCaptureManager.buildRecordJson(
-                        requestId,
-                        startedAtMs,
-                        dur,
-                        "Failed",
-                        "OkHttp",
-                        resolved.method,
-                        resolved.url,
-                        resolved.headers,
-                        resolved.headersStage,
-                        reqBody,
-                        reqContentType,
-                        null,
-                        null,
-                        null,
-                        null,
-                        null,
-                        msg
-                );
-                JSONObject failedDelta = NetworkCaptureManager.hasActiveListener()
-                        ? NetworkCaptureManager.buildDeltaUpdateJson(
-                                requestId, startedAtMs, dur, "Failed", "OkHttp",
-                                resolved.method, resolved.url,
-                                resolved.headersUpdated ? resolved.headers : null,
-                                resolved.headersStage,
-                                null, null, null, null, null, msg)
-                        : null;
-                NetworkCaptureManager.emitRecordUpdate(failed, failedDelta, requestId, reqCost);
+                byte[] failedFullMeta = BinaryNetFrame.encodeMetaJson(
+                        requestId, startedAtMs, dur, "Failed", "OkHttp",
+                        resolved.method, resolved.url, resolved.headers, resolved.headersStage,
+                        reqBody, reqContentType, null, null, null, null, null, msg, false);
+                BinaryNetFrame.RecordData failedFull = new BinaryNetFrame.RecordData(
+                        requestId, failedFullMeta, reqBody != null ? reqBody.utf8Chunks : null, null, false);
+                BinaryNetFrame.RecordData failedDelta = null;
+                if (NetworkCaptureManager.hasActiveListener()) {
+                    byte[] deltaMeta = BinaryNetFrame.encodeMetaJson(
+                            requestId, startedAtMs, dur, "Failed", "OkHttp",
+                            resolved.method, resolved.url,
+                            resolved.headersUpdated ? resolved.headers : null,
+                            resolved.headersStage,
+                            null, null, null, null, null, null, null, msg, true);
+                    failedDelta = new BinaryNetFrame.RecordData(requestId, deltaMeta, null, null, true);
+                }
+                NetworkCaptureManager.emitBinaryRecord(failedFull, failedDelta);
                 throw err;
             } finally {
                 popWireRequestSlot(prevSlot);
@@ -677,42 +588,76 @@ public final class OkHttpHook {
                 if (respContentType == null) {
                     respContentType = findHeader(respHeaders, "Content-Type");
                 }
-                NetworkCaptureManager.DecodedBody respBody = peekResponseBody(
-                        response, respBodyObj, respContentType, respContentEncoding
-                );
-                long totalCost = reqCost + (respBody != null && respBody.text != null ? respBody.text.length() : 0L);
+                final String finalRespCt = respContentType;
+                final long finalReqId = requestId;
+                final long finalStartMs = startedAtMs;
 
-                JSONObject completed = NetworkCaptureManager.buildRecordJson(
-                        requestId,
-                        startedAtMs,
-                        dur,
-                        "Completed",
-                        "OkHttp",
-                        resolved.method,
-                        resolved.url,
-                        resolved.headers,
-                        resolved.headersStage,
-                        reqBody,
-                        reqContentType,
-                        statusCode,
-                        statusMsg,
-                        respHeaders,
-                        respBody,
-                        respContentType,
-                        null
-                );
-                JSONObject completedDelta = NetworkCaptureManager.hasActiveListener()
-                        ? NetworkCaptureManager.buildDeltaUpdateJson(
-                                requestId, startedAtMs, dur, "Completed", "OkHttp",
-                                resolved.method, resolved.url,
-                                resolved.headersUpdated ? resolved.headers : null,
-                                resolved.headersStage,
-                                statusCode, statusMsg, respHeaders, respBody, respContentType, null)
-                        : null;
-                NetworkCaptureManager.emitRecordUpdate(completed, completedDelta, requestId, totalCost);
+                // Try non-blocking okio.Source Proxy streaming Tee first (zero peekBody buffering!)
+                Object wrappedResp = StreamingNetworkTee.wrapResponseStreaming(
+                        response, respBodyObj, finalRespCt, respContentEncoding, appCl,
+                        streamedBody -> emitCompletedBinaryRecord(
+                                finalReqId, finalStartMs,
+                                Math.max(dur, System.currentTimeMillis() - finalStartMs),
+                                resolved, reqBody, reqContentType,
+                                statusCode, statusMsg, respHeaders, streamedBody, finalRespCt));
+                if (wrappedResp != null) {
+                    return wrappedResp;
+                }
+
+                // Fallback for binary/SSE or obfuscated OkHttp/okio where Proxy wrapping is inapplicable
+                StreamingNetworkTee.RawBody fallbackRespBody = peekResponseBodyRawSafe(
+                        response, respBodyObj, finalRespCt, respContentEncoding);
+                emitCompletedBinaryRecord(
+                        finalReqId, finalStartMs, dur, resolved, reqBody, reqContentType,
+                        statusCode, statusMsg, respHeaders, fallbackRespBody, finalRespCt);
+            } catch (OutOfMemoryError oom) {
+                ProbeCircuitBreaker.recordOom(oom);
             } catch (Throwable ignored) {}
 
             return response;
+        }
+
+        private static void emitCompletedBinaryRecord(
+                long requestId,
+                long startedAtMs,
+                long durationMs,
+                CapturedRequest resolved,
+                StreamingNetworkTee.RawBody reqBody,
+                String reqContentType,
+                Integer statusCode,
+                String statusMsg,
+                List<String[]> respHeaders,
+                StreamingNetworkTee.RawBody respBody,
+                String respContentType
+        ) {
+            byte[] fullMeta = BinaryNetFrame.encodeMetaJson(
+                    requestId, startedAtMs, durationMs, "Completed", "OkHttp",
+                    resolved.method, resolved.url, resolved.headers, resolved.headersStage,
+                    reqBody, reqContentType, statusCode, statusMsg, respHeaders,
+                    respBody, respContentType, null, false);
+            BinaryNetFrame.RecordData full = new BinaryNetFrame.RecordData(
+                    requestId,
+                    fullMeta,
+                    reqBody != null ? reqBody.utf8Chunks : null,
+                    respBody != null ? respBody.utf8Chunks : null,
+                    false);
+            BinaryNetFrame.RecordData delta = null;
+            if (NetworkCaptureManager.hasActiveListener()) {
+                byte[] deltaMeta = BinaryNetFrame.encodeMetaJson(
+                        requestId, startedAtMs, durationMs, "Completed", "OkHttp",
+                        resolved.method, resolved.url,
+                        resolved.headersUpdated ? resolved.headers : null,
+                        resolved.headersStage,
+                        null, null, statusCode, statusMsg, respHeaders,
+                        respBody, respContentType, null, true);
+                delta = new BinaryNetFrame.RecordData(
+                        requestId,
+                        deltaMeta,
+                        null,
+                        respBody != null ? respBody.utf8Chunks : null,
+                        true);
+            }
+            NetworkCaptureManager.emitBinaryRecord(full, delta);
         }
 
         private static String extractMediaType(Object bodyObj) {
@@ -720,83 +665,218 @@ public final class OkHttpHook {
             Object mt = invokeNoArg(bodyObj, "contentType");
             return mt != null ? mt.toString() : null;
         }
+    }
 
-        private NetworkCaptureManager.DecodedBody extractRequestBody(Object reqBodyObj, String contentType) {
-            if (reqBodyObj == null) return null;
-            long contentLen = -1L;
-            try {
-                Object lenObj = invokeNoArg(reqBodyObj, "contentLength");
-                if (lenObj instanceof Long) contentLen = (Long) lenObj;
-            } catch (Throwable ignored) {}
+    /**
+     * Zero-copy request body capture using {@link StreamingNetworkTee.BoundedCountingSink} so
+     * replayable uploads (including unknown-length {@code isOneShot() == false}) are strictly capped
+     * at 2 MiB while one-shot or unverified streams are NEVER consumed.
+     */
+    static StreamingNetworkTee.RawBody extractRequestBodyRawSafe(
+            Object reqBodyObj,
+            String contentType,
+            ClassLoader appCl
+    ) {
+        if (reqBodyObj == null) return null;
+        long contentLen = -1L;
+        try {
+            Object lenObj = invokeNoArg(reqBodyObj, "contentLength");
+            if (lenObj instanceof Long) contentLen = (Long) lenObj;
+        } catch (Throwable ignored) {}
 
-            if (NetworkCaptureManager.isBinaryContentType(contentType)) {
-                return new NetworkCaptureManager.DecodedBody(null, Math.max(0L, contentLen), false, true);
-            }
-            // Never consume one-shot streaming request bodies
+        if (NetworkCaptureManager.isBinaryContentType(contentType)) {
+            return new StreamingNetworkTee.RawBody(null, Math.max(0L, contentLen), false, true);
+        }
+        if (contentLen == 0L) {
+            return null;
+        }
+        Class<?> bodyCls = reqBodyObj.getClass();
+        Method oneShotM = ReflectCache.findZeroArgMethod(bodyCls, "isOneShot");
+        boolean provablyReplayable = false;
+        if (oneShotM != null) {
             try {
-                Object oneShot = invokeNoArg(reqBodyObj, "isOneShot");
-                if (Boolean.TRUE.equals(oneShot)) {
-                    return new NetworkCaptureManager.DecodedBody(null, Math.max(0L, contentLen), false, true);
+                if (Boolean.FALSE.equals(oneShotM.invoke(reqBodyObj))) {
+                    provablyReplayable = true;
                 }
             } catch (Throwable ignored) {}
-
-            if (contentLen > NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
-                return new NetworkCaptureManager.DecodedBody(null, contentLen, true, false);
-            }
-
-            try {
-                OkioBufferMeta okio = lookupOkioBuffer(appCl);
-                if (okio == null) return null;
-                Method writeTo = lookupCachedOneArg(WRITE_TO_CACHE, reqBodyObj.getClass(), "writeTo");
-                if (writeTo == null) return null;
-                Object buffer = okio.ctor.newInstance();
-                writeTo.invoke(reqBodyObj, buffer);
-                byte[] bytes = (byte[]) okio.readByteArray.invoke(buffer);
-                return NetworkCaptureManager.decodeBody(bytes, Math.max(contentLen, bytes.length), false, contentType, null);
-            } catch (Throwable ignored) {
-                return contentLen > 0
-                        ? new NetworkCaptureManager.DecodedBody(null, contentLen, false, false)
-                        : null;
-            }
+        } else if ("okhttp3.FormBody".equals(bodyCls.getName())) {
+            provablyReplayable = true;
+        }
+        if (!provablyReplayable) {
+            return new StreamingNetworkTee.RawBody(null, Math.max(0L, contentLen), contentLen < 0L, contentLen >= 0L);
+        }
+        if (contentLen > NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
+            return new StreamingNetworkTee.RawBody(null, contentLen, true, false);
         }
 
-        private NetworkCaptureManager.DecodedBody peekResponseBody(
-                Object response,
-                Object respBodyObj,
-                String contentType,
-                String contentEncoding
-        ) {
-            if (respBodyObj == null) return null;
-            long reportedLen = -1L;
-            try {
-                Object lenObj = invokeNoArg(respBodyObj, "contentLength");
-                if (lenObj instanceof Long) reportedLen = (Long) lenObj;
-            } catch (Throwable ignored) {}
-
-            if (NetworkCaptureManager.isBinaryContentType(contentType)) {
-                return new NetworkCaptureManager.DecodedBody(null, Math.max(0L, reportedLen), false, true);
+        // Prefer BoundedCountingSink via okio.Okio.buffer(Sink) so unknown-length uploads never OOM
+        Method writeTo = ReflectCache.findOneArgMethod(bodyCls, "writeTo");
+        if (writeTo == null) return null;
+        try {
+            StreamingNetworkTee.BoundedCountingSink sink =
+                    new StreamingNetworkTee.BoundedCountingSink(NetworkCaptureManager.MAX_TEXT_BODY_BYTES);
+            Object okioSinkProxy = sink.asOkioSinkProxy(appCl);
+            if (okioSinkProxy != null) {
+                Class<?> okioCls = Class.forName("okio.Okio", false, appCl);
+                Class<?> sinkCls = Class.forName("okio.Sink", false, appCl);
+                Method okioBufferM = ReflectCache.findMethod(okioCls, "buffer", sinkCls);
+                if (okioBufferM != null) {
+                    Object bufferedSink = okioBufferM.invoke(null, okioSinkProxy);
+                    if (bufferedSink != null) {
+                        writeTo.invoke(reqBodyObj, bufferedSink);
+                        Method flushM = ReflectCache.findZeroArgMethod(bufferedSink.getClass(), "flush");
+                        if (flushM != null) flushM.invoke(bufferedSink);
+                        return StreamingNetworkTee.decodeRawBody(
+                                sink.capturedChunks(),
+                                Math.max(contentLen, sink.totalWritten()),
+                                sink.isTruncated(),
+                                contentType,
+                                null);
+                    }
+                }
             }
+            if (contentLen < 0L) {
+                return new StreamingNetworkTee.RawBody(null, 0L, true, false);
+            }
+            OkioBufferMeta okio = lookupOkioBuffer(appCl);
+            if (okio == null) return null;
+            Object buffer = okio.ctor.newInstance();
+            writeTo.invoke(reqBodyObj, buffer);
+            byte[] bytes = (byte[]) okio.readByteArray.invoke(buffer);
+            return StreamingNetworkTee.decodeRawBody(
+                    StreamingNetworkTee.ChunkedBytes.wrapSingle(bytes),
+                    Math.max(contentLen, bytes.length), false, contentType, null);
+        } catch (Throwable ignored) {
+            return new StreamingNetworkTee.RawBody(null, Math.max(0L, contentLen), contentLen < 0L, false);
+        }
+    }
 
+    static StreamingNetworkTee.RawBody peekResponseBodyRawSafe(
+            Object response,
+            Object respBodyObj,
+            String contentType,
+            String contentEncoding
+    ) {
+        if (respBodyObj == null) return null;
+        long reportedLen = -1L;
+        try {
+            Object lenObj = invokeNoArg(respBodyObj, "contentLength");
+            if (lenObj instanceof Long) reportedLen = (Long) lenObj;
+        } catch (Throwable ignored) {}
+        if (NetworkCaptureManager.isBinaryContentType(contentType)) {
+            return new StreamingNetworkTee.RawBody(null, Math.max(0L, reportedLen), false, true);
+        }
+        try {
+            Method peekM = ReflectCache.findMethod(response.getClass(), "peekBody", long.class);
+            if (peekM == null) return null;
+            long limit = NetworkCaptureManager.MAX_TEXT_BODY_BYTES + 1L;
+            Object peeked = peekM.invoke(response, limit);
+            if (peeked == null) return null;
+            Method bytesM = ReflectCache.findZeroArgMethod(peeked.getClass(), "bytes");
+            if (bytesM == null) return null;
+            byte[] bytes = (byte[]) bytesM.invoke(peeked);
+            boolean truncated = bytes.length > NetworkCaptureManager.MAX_TEXT_BODY_BYTES;
+            return StreamingNetworkTee.decodeRawBody(
+                    StreamingNetworkTee.ChunkedBytes.wrapSingle(bytes),
+                    Math.max(reportedLen, bytes.length),
+                    truncated,
+                    contentType,
+                    contentEncoding);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Legacy DecodedBody helper retained for Host-JVM contract tests. */
+    static NetworkCaptureManager.DecodedBody extractRequestBodySafe(
+            Object reqBodyObj,
+            String contentType,
+            ClassLoader appCl
+    ) {
+        if (reqBodyObj == null) return null;
+        long contentLen = -1L;
+        try {
+            Object lenObj = invokeNoArg(reqBodyObj, "contentLength");
+            if (lenObj instanceof Long) contentLen = (Long) lenObj;
+        } catch (Throwable ignored) {}
+
+        if (NetworkCaptureManager.isBinaryContentType(contentType)) {
+            return new NetworkCaptureManager.DecodedBody(null, Math.max(0L, contentLen), false, true);
+        }
+        if (contentLen == 0L) {
+            return null;
+        }
+        if (contentLen < 0L) {
+            return new NetworkCaptureManager.DecodedBody(null, 0L, true, false);
+        }
+        if (contentLen > NetworkCaptureManager.MAX_TEXT_BODY_BYTES) {
+            return new NetworkCaptureManager.DecodedBody(null, contentLen, true, false);
+        }
+        Class<?> bodyCls = reqBodyObj.getClass();
+        Method oneShotM = ReflectCache.findZeroArgMethod(bodyCls, "isOneShot");
+        if (oneShotM != null) {
             try {
-                Method peekM = lookupCachedExact(PEEK_BODY_CACHE, response.getClass(), "peekBody", long.class);
-                if (peekM == null) return null;
-                long limit = NetworkCaptureManager.MAX_TEXT_BODY_BYTES + 1L;
-                Object peeked = peekM.invoke(response, limit);
-                if (peeked == null) return null;
-                Method bytesM = lookupCachedExact(BYTES_CACHE, peeked.getClass(), "bytes");
-                if (bytesM == null) return null;
-                byte[] bytes = (byte[]) bytesM.invoke(peeked);
-                boolean truncated = bytes.length > NetworkCaptureManager.MAX_TEXT_BODY_BYTES;
-                return NetworkCaptureManager.decodeBody(
-                        bytes,
-                        Math.max(reportedLen, bytes.length),
-                        truncated,
-                        contentType,
-                        contentEncoding
-                );
+                Object oneShot = oneShotM.invoke(reqBodyObj);
+                if (!Boolean.FALSE.equals(oneShot)) {
+                    return new NetworkCaptureManager.DecodedBody(null, contentLen, false, true);
+                }
             } catch (Throwable ignored) {
-                return null;
+                return new NetworkCaptureManager.DecodedBody(null, contentLen, false, true);
             }
+        } else if (!"okhttp3.FormBody".equals(bodyCls.getName())) {
+            return new NetworkCaptureManager.DecodedBody(null, contentLen, false, true);
+        }
+
+        try {
+            OkioBufferMeta okio = lookupOkioBuffer(appCl);
+            if (okio == null) return null;
+            Method writeTo = ReflectCache.findOneArgMethod(bodyCls, "writeTo");
+            if (writeTo == null) return null;
+            Object buffer = okio.ctor.newInstance();
+            writeTo.invoke(reqBodyObj, buffer);
+            byte[] bytes = (byte[]) okio.readByteArray.invoke(buffer);
+            return NetworkCaptureManager.decodeBody(bytes, Math.max(contentLen, bytes.length), false, contentType, null);
+        } catch (Throwable ignored) {
+            return new NetworkCaptureManager.DecodedBody(null, contentLen, false, false);
+        }
+    }
+
+    static NetworkCaptureManager.DecodedBody peekResponseBodySafe(
+            Object response,
+            Object respBodyObj,
+            String contentType,
+            String contentEncoding
+    ) {
+        if (respBodyObj == null) return null;
+        long reportedLen = -1L;
+        try {
+            Object lenObj = invokeNoArg(respBodyObj, "contentLength");
+            if (lenObj instanceof Long) reportedLen = (Long) lenObj;
+        } catch (Throwable ignored) {}
+
+        if (NetworkCaptureManager.isBinaryContentType(contentType)) {
+            return new NetworkCaptureManager.DecodedBody(null, Math.max(0L, reportedLen), false, true);
+        }
+
+        try {
+            Method peekM = ReflectCache.findMethod(response.getClass(), "peekBody", long.class);
+            if (peekM == null) return null;
+            long limit = NetworkCaptureManager.MAX_TEXT_BODY_BYTES + 1L;
+            Object peeked = peekM.invoke(response, limit);
+            if (peeked == null) return null;
+            Method bytesM = ReflectCache.findZeroArgMethod(peeked.getClass(), "bytes");
+            if (bytesM == null) return null;
+            byte[] bytes = (byte[]) bytesM.invoke(peeked);
+            boolean truncated = bytes.length > NetworkCaptureManager.MAX_TEXT_BODY_BYTES;
+            return NetworkCaptureManager.decodeBody(
+                    bytes,
+                    Math.max(reportedLen, bytes.length),
+                    truncated,
+                    contentType,
+                    contentEncoding
+            );
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 }

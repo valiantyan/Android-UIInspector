@@ -1,0 +1,128 @@
+[e2e-project] step=wp15-rust-adb-offline-tests mode=command ac_ids=AC-02
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-protocol -p inspector-adb -- --nocapture; echo '"'"'WP15_AC02_OK'"'"''
+   Compiling inspector-adb v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-adb)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.45s
+     Running unittests src/lib.rs (target/debug/build/inspector-adb/aeeee636c55011ab/out/inspector_adb-aeeee636c55011ab)
+
+running 50 tests
+test command_catalog::tests::featured_commands_and_book_labels_are_valid_and_unique ... ok
+test command_catalog::tests::build_command_args_enforces_required_params ... ok
+test command_catalog::tests::format_preview_and_strip_serial_preserve_quoting ... ok
+test command_catalog::tests::catalog_has_unique_ids_and_covers_official_adb_subcommands ... ok
+test command_catalog::tests::detects_destructive_raw_commands_without_false_positives ... ok
+test command_catalog::tests::build_command_args_injects_serial_only_for_non_host_commands ... ok
+test command_catalog::tests::parse_raw_adb_input_handles_quotes_leading_adb_and_serial_rules ... ok
+test command_runner::tests::terminal_shell_cmd_rejects_newline_and_control_serials_and_omits_posix_quotes_on_windows ... ok
+test command_runner_socket::tests::classifies_smart_socket_routes_keeps_cli_commands_on_cli_and_blocks_injected_serials ... ok
+test adb_client::tests::device_track_jdwp_once_and_shell_call_production_functions ... ok
+test adb_client::tests::device_sync_push_streams_production_wire_format_and_handles_fail_and_oversize_errors ... ok
+test adb_client::tests::host_version_and_query_call_production_wire_logic_including_fail_and_invalid_replies ... ok
+test discovery::tests::parses_adb_devices_and_processes ... ok
+test discovery::tests::adb_health_report_and_version_parsing ... ok
+test discovery::tests::track_devices_pump_fires_wake_callback_only_on_changes_without_extra_thread ... ok
+test discovery::tests::validates_wireless_adb_endpoints_and_rejects_malformed_or_flag_inputs ... ok
+test fallback::tests::decodes_raw_screencap_12b_and_16b_headers_into_valid_png_and_rejects_corrupt_inputs ... ok
+test fallback::tests::extracts_interaction_state_content_desc_and_package_from_uiautomator_xml ... ok
+test fallback::tests::handles_empty_multi_window_deep_hierarchies_and_png_headers ... ok
+test discovery::tests::check_adb_health_at_uses_smart_socket_first_with_zero_cli_spawn_and_falls_back_on_refused ... ok
+test fallback::tests::parses_uiautomator_hierarchy_and_strips_illegal_control_chars ... ok
+test fallback::tests::rejects_malformed_xml_and_handles_bounds_and_escaped_attributes ... ok
+test logcat::tests::classifies_crash_and_agent_lines ... ok
+test logcat::tests::classifies_all_v_time_log_levels_crash_keywords_and_pid_edges ... ok
+test logcat::tests::extracts_stack_fqcn_for_app_frames_and_filters_framework_frames ... ok
+test logcat::tests::logcat_filter_includes_aui_agent_net_and_classifies_v_time_lines ... ok
+test logcat::tests::spawn_reader_invokes_wake_callback_directly_without_bridge_thread ... ok
+test probe_deploy::tests::compact_poll_backoff_sequence_starts_with_5_5_10_15_20_and_clamps ... ok
+test probe_deploy::tests::rejects_invalid_and_overlong_package_and_process_names ... ok
+test probe_deploy::tests::single_shell_deploy_script_preserves_safer_dcl_no_rm_f_multiuser_and_abi_detect ... ok
+test session::tests::check_probe_mismatch_detects_version_and_hash_drift ... ok
+test command_runner::tests::child_cleanup_guard_kills_and_reaps_child_on_drop ... ok
+test probe_deploy::tests::prepush_uses_single_sync_stream_and_skips_matching_existing_files ... ok
+test session::tests::control_commands_surface_agent_error_and_reset_property_roundtrips ... ok
+test session::tests::handles_ping_interleaved_events_and_compressed_replies_over_loopback ... ok
+test session::tests::rejects_overlong_and_traversal_package_and_process_names ... ok
+test session::tests::validates_package_names_and_extracts_abs_dir ... ok
+test session::tests::connect_auto_degrades_offline_for_api_below_26_and_release_apps ... ok
+test command_runner::tests::streams_stdout_and_stderr_lines_and_reports_exit_code ... ok
+test session::tests::wire_v2_negotiation_upgrades_to_mux_progressive_delta_and_cancel_props ... ok
+test command_runner::tests::captures_binary_output_directly_to_file ... ok
+test transport_v2::tests::mux_client_handles_streamed_net_history_deferred_chunks_dirty_rect_and_frame_unchanged ... ok
+test shell_helper::tests::shell_helper_client_loopback_roundtrip_page_push_display_denial_and_shutdown ... ok
+test shell_helper::tests::fallback_controller_degrades_seamlessly_to_legacy_uiautomator_when_helper_crashes ... ok
+test command_runner::tests::cancels_long_running_process_promptly ... ok
+test discovery::tests::pipe_collector_returns_without_deadlock_when_grandchild_holds_stdout ... ok
+test device_registry::tests::registry_tracks_devices_l_caches_static_getprop_streams_jdwp_and_cleans_up_offline_device ... ok
+test adb_client::tests::write_adb_cmd_rejects_oversized_payload_and_distinguishes_disconnect_from_timeout ... ok
+test command_runner_socket::tests::smart_socket_streams_devices_shell_v2_and_cancels_streaming_logcat_promptly ... ok
+test session::tests::rpc_distinguishes_disconnected_from_timed_out ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests/mux_throttled_stress.rs (target/debug/build/inspector-adb/46ff104230cf28cf/out/mux_throttled_stress-46ff104230cf28cf)
+
+running 1 test
+[WP-12 Mux 13.6MB/s] GetNodeProperties under heavy Bulk: p50=2.32ms, p95=2.37ms, p99=2.43ms, max=2.44ms, max_bulk_ahead=1, writer_overshoot_max=0.02ms, bulk=16, cancels=2
+test throttled_13_6_mbps_mixed_load_keeps_props_p99_under_6ms_and_timeout_cancels_without_disconnect ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+     Running unittests src/lib.rs (target/debug/build/inspector-protocol/50d96cc0d90e38ae/out/inspector_protocol-50d96cc0d90e38ae)
+
+running 26 tests
+test frame::tests::wire_v2_header_roundtrip_rejects_bad_magic_and_over_max_len ... ok
+test network::tests::handles_json_pretty_print_truncated_json_and_binary_summary ... ok
+test network::tests::shell_escaping_handles_control_chars_non_ascii_and_sanitizes_headers_and_sizes ... ok
+test network::tests::wire_curl_filters_framing_headers_adds_compressed_preserves_multiline_body_and_escapes_method ... ok
+test frame::tests::wire_v2_cancel_is_exact_12_bytes_and_reassembler_interleaves_and_bounds ... ok
+test network::tests::formats_reproducible_multiline_curl_with_pretty_json_and_escaping ... ok
+test network::tests::zero_dom_pretty_json_handles_nesting_escapes_unicode_numbers_and_rejects_malformed ... ok
+test frame::tests::gzip_bounded_decompress_and_rgba_png_encode_roundtrip ... ok
+test tests::ascii_case_insensitive_search_handles_edges ... ok
+test tests::hit_test_prefers_top_window_and_o1_subtree_membership ... ok
+test tests::hit_test_clips_to_parent_penetrates_empty_and_transparent_overlays ... ok
+test tests::java_wire_v2_binary_contract_fixture_decodes_and_applies_delta ... ok
+test tests::java_wp13_net_and_dirty_rect_binary_contract_fixture_decodes_cleanly ... ok
+test network::tests::option_arc_str_bodies_roundtrip_json_identically_including_null_and_missing ... ok
+test tests::java_frame_io_binary_interop_fixture_decodes_cleanly ... ok
+test wire_v2_net::tests::dirty_rect_roundtrip_and_bounds_check ... ok
+test tests::java_okhttp_network_contract_fixture_deserializes_with_header_stages ... ok
+test tests::pong_handshake_is_backward_compatible_and_set_property_and_sync_roundtrips ... ok
+test tests::ui_node_flat_is_exact_72_bytes_and_frame_roundtrips ... ok
+test tests::java_fast_json_writer_contract_fixture_deserializes ... ok
+test wire_v2_net::tests::net_body_reassembler_handles_chunks_and_high_prio_restart ... ok
+test tests::binary_snapshot_and_delta_roundtrip_and_v1_json_compat ... ok
+test wire_v2_net::tests::net_event_bin_roundtrips_raw_utf8_without_escaping_and_validates_bounds ... ok
+test frame::tests::reassembler_blocks_cumulative_size_over_64mb ... ok
+test network::tests::zero_dom_pretty_json_preview_bounds_2mb_payload_fast_and_write_curl_to_matches_format_curl ... ok
+test tests::rejects_over_64mb_frames_zlib_decompression_bomb_and_invalid_kinds ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/wire_v2_bench.rs (target/debug/build/inspector-protocol/fa87b4c09d84a3a6/out/wire_v2_bench-fa87b4c09d84a3a6)
+
+running 2 tests
+[WP-12 Bench] 1500-node binary wire=37358 B (vs raw JSON 569250 B, 15.2x smaller)
+[WP-12 Bench] decode_allocs=5 (bytes=147341), drop_deallocs=5
+[WP-12 Bench] decode p50=0.6795 ms (p95=0.6989 ms), drop p50=0.291 us (p95=0.375 us)
+test bench_1500_node_binary_decode_allocs_latency_and_drop ... ok
+[WP-12 Fuzz] 500 rounds PASSED (final nodes=48): avg full=3758 B vs avg delta=363 B (10.4x bandwidth reduction)
+test fuzz_500_rounds_random_add_delete_modify_move_delta_equals_full_snapshot ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+   Doc-tests inspector_adb
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests inspector_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+WP15_AC02_OK
+
+[e2e-project] exit_code=0

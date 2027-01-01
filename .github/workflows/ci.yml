@@ -1,17 +1,71 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    types:
+      - opened
+      - edited
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  pr-policy:
+    name: PR Title & Task Docs Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Conventional Commit PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          title = os.environ.get("PR_TITLE", "").strip()
+          pattern = r"^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+"
+          if not re.match(pattern, title):
+              print(f"[FAIL] PR 标题不符合 Conventional Commits 规范: {title!r}", file=sys.stderr)
+              print("示例: feat: 支持用户登录 / fix(auth): 修复令牌过期判断 / docs: 更新 README", file=sys.stderr)
+              sys.exit(1)
+          print(f"[PASS] PR 标题校验通过: {title}")
+          PY
+
+      - name: Verify task docs & E2E report consistency
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            BASE_REF="HEAD^1"
+            HEAD_REF="HEAD^2"
+          else
+            BASE_REF="$BASE_SHA"
+            HEAD_REF="HEAD"
+          fi
+          python3 scripts/verify-tasks.py \
+            --pr-gate \
+            --base "$BASE_REF" \
+            --head "$HEAD_REF" \
+            --labels="$PR_LABELS"
+
   check-macos:
-    name: macOS agent / fmt / clippy / test
+    name: macOS scaffold / agent / fmt / clippy / test
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -24,6 +78,15 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install TypeScript E2E devDependencies
+        run: npm ci
 
       - name: Build Android agent probes
         run: ./scripts/build-agent.sh

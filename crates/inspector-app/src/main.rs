@@ -1,62 +1,41 @@
-mod state;
-mod views;
-
-use gpui::{
-    App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, QuitMode, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px, size,
-};
-use gpui_component::Root;
-use inspector_adb::InspectorSession;
-use state::InspectorApp;
-use std::sync::Arc;
-use views::theme::{GlassThemeMode, apply_gpui_theme};
+use gpui::{App, AppContext as _, KeyBinding, Menu, MenuItem, QuitMode, actions};
+use inspector_app::{ActiveSessionGlobal, platform, state::InspectorApp};
 
 actions!(inspector_app, [Quit]);
 
-const DEFAULT_WINDOW_WIDTH: f32 = 1380.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 860.0;
-const MIN_WINDOW_WIDTH: f32 = 960.0;
-const MIN_WINDOW_HEIGHT: f32 = 640.0;
-
-#[derive(Default)]
-pub struct ActiveSessionGlobal(pub Option<Arc<InspectorSession>>);
-
-impl Global for ActiveSessionGlobal {}
-
 fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(
-        None,
-        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-        cx,
-    );
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Android UI Inspector".into()),
-            appears_transparent: cfg!(target_os = "macos"),
-            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(14.0), px(15.0))),
-        }),
-        window_background: if cfg!(target_os = "macos") {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        },
-        focus: true,
-        show: true,
-        ..Default::default()
-    };
+    let options = platform::main_window_options(cx);
 
     let opening = cx.open_window(options, |window, cx| {
         #[cfg(target_os = "macos")]
-        window.on_window_should_close(cx, |_, cx| {
-            // Keep app and active probe session alive in background when clicking the red close button.
-            cx.hide();
-            false
+        window.on_window_should_close(cx, |window, cx| {
+            let cur_id = window.window_handle().window_id();
+            // Only intercept main window close while another *visible* standalone window is open;
+            // hidden cached Network / ADB windows (`orderOut:`) must not prevent cleanly quitting.
+            let other = cx.windows().into_iter().find(|h| {
+                h.window_id() != cur_id
+                    && h.update(cx, |_, w, _| platform::is_window_visible(w))
+                        .unwrap_or(false)
+            });
+            if let Some(other_win) = other {
+                // Keep event pump & active probe session alive while keeping visible standalone
+                // windows (Network / ADB) open instead of hiding the entire app.
+                window.minimize_window();
+                cx.defer(move |cx| {
+                    let _ = other_win.update(cx, |_, w, cx| {
+                        w.activate_window();
+                        cx.activate(true);
+                    });
+                });
+                false
+            } else {
+                cx.quit();
+                true
+            }
         });
+        platform::install_accessibility_hit_test_forwarder(window);
         window.activate_window();
-        let view = cx.new(|cx| InspectorApp::new(window, cx));
-        cx.new(|cx| Root::new(view, window, cx))
+        cx.new(|cx| InspectorApp::new(window, cx))
     });
 
     cx.spawn(async move |cx| match opening.await {
@@ -96,8 +75,6 @@ fn main() {
             }
         })
         .detach();
-        gpui_component::init(cx);
-        apply_gpui_theme(GlassThemeMode::Dark, cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         #[cfg(target_os = "macos")]
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

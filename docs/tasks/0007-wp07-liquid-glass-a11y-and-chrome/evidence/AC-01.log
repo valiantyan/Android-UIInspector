@@ -1,0 +1,23 @@
+[e2e-project] step=wcag-aa-and-tokens mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test -p inspector-app views::theme::tests -- --nocapture; stray=$(grep -rn '"'"'"Menlo"'"'"' crates/ | grep -v '"'"'crates/inspector-app/src/views/theme.rs:'"'"' || true); if [ -n "$stray" ]; then echo "ERROR: stray Menlo literals found:" >&2; echo "$stray" >&2; exit 1; fi; echo '"'"'ZERO_STRAY_MENLO_OK'"'"''
+   Compiling inspector-app v3.4.1 (/Users/yanhao/Desktop/allsaints_code/Android-UIInspector/crates/inspector-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.00s
+     Running unittests src/main.rs (target/debug/build/inspector-app/c9008671b78979cf/out/inspector_app-c9008671b78979cf)
+
+running 3 tests
+test views::theme::tests::palettes_preserve_distinct_luminance_polarity_and_semantic_hover_borders ... ok
+test views::theme::tests::theme_mode_resolves_explicit_override_and_os_fallback ... ok
+test views::theme::tests::dark_and_light_palettes_pass_wcag_aa_under_worst_case_wallpapers ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 57 filtered out; finished in 0.00s
+
+     Running tests/streaming_export_alloc.rs (target/debug/build/inspector-app/8d3b462d523a98cb/out/streaming_export_alloc-8d3b462d523a98cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+ZERO_STRAY_MENLO_OK
+
+[e2e-project] exit_code=0

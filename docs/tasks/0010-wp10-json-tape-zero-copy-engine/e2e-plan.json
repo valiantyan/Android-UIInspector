@@ -1,0 +1,69 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "wp10-arc-str-zero-copy",
+      "mode": "command",
+      "ac_ids": ["AC-01"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-protocol -- --nocapture; cargo test --locked -p inspector-app --lib state::network::tests -- --nocapture; cargo test --locked -p inspector-app --test streaming_export_alloc -- --nocapture; echo 'WP10_AC01_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*option_arc_str_bodies_roundtrip_json_identically_including_null_and_missing \\.\\.\\. ok)(?=[\\s\\S]*java_okhttp_network_contract_fixture_deserializes_with_header_stages \\.\\.\\. ok)(?=[\\s\\S]*merge_delta_record_reuses_request_body_arc_without_deep_copy \\.\\.\\. ok)(?=[\\s\\S]*streaming_exports_16x2mb_meet_peak_allocation_budgets_and_exact_content_contracts \\.\\.\\. ok)(?=[\\s\\S]*WP10_AC01_OK)",
+      "summary": "NetworkRecord Option<Arc<str>> 协议往返与 Java network_contract 兼容、merge_delta_record Arc::ptr_eq 零 2 MiB 深拷贝及 16x2MB 流式导出 CountingAlloc 预算全绿"
+    },
+    {
+      "id": "wp10-json-tape-unit-tests",
+      "mode": "command",
+      "ac_ids": ["AC-02"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked -p inspector-app --lib views::network_window:: -- --nocapture; ! grep -rn 'serde_json::Value' crates/inspector-app/src/views/network_window/json_tape.rs crates/inspector-app/src/views/network_window/json_tree.rs crates/inspector-app/src/views/network_window/store.rs crates/inspector-app/src/views/network_window/response_view.rs crates/inspector-app/src/views/network_window/request_card.rs crates/inspector-app/src/views/network_window/mod.rs; echo 'WP10_AC02_OK'"
+      ],
+      "pass_pattern": "(?=[\\s\\S]*preserves_key_order_64bit_integers_trailing_zeros_and_scientific_numbers_losslessly \\.\\.\\. ok)(?=[\\s\\S]*handles_string_escapes_surrogate_pair_emoji_empty_containers_and_leaf_copy \\.\\.\\. ok)(?=[\\s\\S]*handles_deep_128_level_nesting_without_stack_overflow_and_collapses_in_o1 \\.\\.\\. ok)(?=[\\s\\S]*rejects_malformed_truncated_and_invalid_escape_json_safely \\.\\.\\. ok)(?=[\\s\\S]*format_pretty_matches_serde_json_pretty_and_collapsed_skip_works_on_siblings \\.\\.\\. ok)(?=[\\s\\S]*plain_line_ranges_soft_wrap_utf8_safely_strip_crlf_and_respect_cap \\.\\.\\. ok)(?=[\\s\\S]*cached_json_and_plain_responses_share_arc_str_zero_copy_with_network_record \\.\\.\\. ok)(?=[\\s\\S]*json_tree_key_and_container_formatting_has_no_leading_space_before_colon \\.\\.\\. ok)(?=[\\s\\S]*WP10_AC02_OK)",
+      "summary": "24B JsonTapeNode + 8B VisibleTapeRow + Plain 字节偏移 + 流式缩进格式化全量单测全绿（含键序、64-bit 整数与尾零、代理对 Emoji、128 层深嵌套、畸形拒绝与零 serde_json::Value DOM 残留）"
+    },
+    {
+      "id": "wp10-counting-alloc-release-bench",
+      "mode": "command",
+      "ac_ids": ["AC-03"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; cargo test --locked --release -p inspector-app --test json_tape_bench -- --nocapture; echo 'WP10_AC03_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*size_of::<JsonTapeNode>\\(\\)=24B, size_of::<VisibleTapeRow>\\(\\)=8B)(?=[\\s\\S]*\\[WP-10 Bench\\]\\[2MiB API JSON)(?=[\\s\\S]*\\[WP-10 Bench\\]\\[2MiB Numeric Array)(?=[\\s\\S]*\\[WP-10 Bench\\]\\[2MiB Plain Mode)(?=[\\s\\S]*json_tape_2mb_api_and_numeric_array_meet_wp10_budgets \\.\\.\\. ok)(?=[\\s\\S]*WP10_AC03_OK)",
+      "summary": "Release 构建 CountingAlloc 2 MiB 基准实测全达标：API JSON 与数值数组解析均仅 1 次 malloc、< 2.0 ms 解析、< 0.2 ms 展开/收起、索引内存降 >= 6x，Plain 2 MiB 行索引仅 1 次 malloc（内存降 35.6x）"
+    },
+    {
+      "id": "wp10-desktop-network-e2e",
+      "mode": "desktop",
+      "ac_ids": ["AC-04"],
+      "test": "tests/network-curl-window.e2e.ts",
+      "args": [
+        "tests/wp08-ux-features.e2e.ts",
+        "--reporter",
+        "list"
+      ],
+      "timeout_sec": 600,
+      "pass_pattern": "(?=[\\s\\S]*tests/network-curl-window\\.e2e\\.ts)(?=[\\s\\S]*tests/wp08-ux-features\\.e2e\\.ts)(?=[\\s\\S]*6 passed)",
+      "summary": "物理真机（com.example.inspectordemo）实测通过 network-curl-window.e2e.ts + wp08-ux-features.e2e.ts（6/6），覆盖 JSON 树折叠/展开/全展开/全收起、叶子值复制、后台「复制结果」与 Toast、仅失败筛选与快捷键无回归"
+    },
+    {
+      "id": "wp10-check-project-ci",
+      "mode": "command",
+      "ac_ids": ["AC-05"],
+      "argv": [
+        "bash",
+        "-c",
+        "set -euo pipefail; ! grep -rn 'serde_json' crates/inspector-app/src/views/network_window/json_tape.rs crates/inspector-app/src/views/network_window/json_tree.rs crates/inspector-app/src/views/network_window/store.rs crates/inspector-app/src/views/network_window/response_view.rs crates/inspector-app/src/views/network_window/request_card.rs crates/inspector-app/src/views/network_window/mod.rs; CI=true ./scripts/check-project.sh; echo 'WP10_AC05_OK'"
+      ],
+      "timeout_sec": 300,
+      "pass_pattern": "(?=[\\s\\S]*ok: version=3\\.4\\.1)(?=[\\s\\S]*ok: checked \\d+ files \\(0 exempt, 1 shrink-only baselines\\))(?=[\\s\\S]*ok: validated e2e-plan\\.json coverage across 1[0-9]\\d* frozen tasks)(?=[\\s\\S]*All checks passed)(?=[\\s\\S]*WP10_AC05_OK)",
+      "summary": "CI=true ./scripts/check-project.sh (--locked) 全绿：全仓 Rust 生产文件 < 1,000 行、零新增外部 crate、版本号 3.4.1 一致、views/network_window/ 无 serde_json DOM 残留、全部冻结任务与 E2E 校验通过"
+    }
+  ]
+}

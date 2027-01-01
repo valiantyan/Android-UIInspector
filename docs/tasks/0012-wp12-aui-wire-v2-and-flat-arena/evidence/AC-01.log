@@ -1,0 +1,19 @@
+[e2e-project] step=wp12-release-bench-and-fuzz mode=command ac_ids=AC-01
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --release --locked -p inspector-protocol --test wire_v2_bench -- --nocapture; echo '"'"'WP12_AC01_OK'"'"''
+    Finished `release` profile [optimized] target(s) in 0.15s
+     Running tests/wire_v2_bench.rs (target/release/build/inspector-protocol/32668901f53dac03/out/wire_v2_bench-32668901f53dac03)
+
+running 2 tests
+[WP-12 Bench] 1500-node binary wire=37358 B (vs raw JSON 569250 B, 15.2x smaller)
+[WP-12 Bench] decode_allocs=5 (bytes=147341), drop_deallocs=5
+[WP-12 Bench] decode p50=0.0624 ms (p95=0.0653 ms), drop p50=0.125 us (p95=0.208 us)
+test bench_1500_node_binary_decode_allocs_latency_and_drop ... ok
+[WP-12 Fuzz] 500 rounds PASSED (final nodes=48): avg full=3758 B vs avg delta=363 B (10.4x bandwidth reduction)
+test fuzz_500_rounds_random_add_delete_modify_move_delta_equals_full_snapshot ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+WP12_AC01_OK
+
+[e2e-project] exit_code=0

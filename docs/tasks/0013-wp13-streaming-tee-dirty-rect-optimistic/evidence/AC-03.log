@@ -1,0 +1,37 @@
+[e2e-project] step=wp13-desktop-dirty-rect-and-optimistic-unit mode=command ac_ids=AC-03
+[e2e-project] cwd=/Users/yanhao/Desktop/allsaints_code/Android-UIInspector
+[e2e-project] cmd=bash -c 'set -euo pipefail; cargo test --locked -p inspector-app --lib state::screenshot::tests::dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb -- --nocapture; cargo test --locked -p inspector-app --lib state::optimistic::tests -- --nocapture; cargo test --locked -p inspector-source --lib config::tests -- --nocapture; echo '"'"'WP13_AC03_OK'"'"''
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 1 test
+test state::screenshot::tests::dirty_rect_lossless_patch_composites_over_nv12_and_bgra_with_exact_zero_delta_rgb ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 84 filtered out; finished in 0.02s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/lib.rs (target/debug/build/inspector-app/387ea14445e6580b/out/inspector_app-387ea14445e6580b)
+
+running 3 tests
+test state::optimistic::tests::rollback_respects_edit_seq_and_calibration_clears_only_calibrated_edits ... ok
+test state::optimistic::tests::prediction_covers_padding_margin_bg_alpha_hidden_and_transforms ... ok
+[WP-13 Optimistic Bench] 50x rapid +1dp nudges + prediction builds: total=94us (1.88us/click)
+test state::optimistic::tests::rapid_1dp_nudges_update_optimistic_predictions_under_1ms ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running unittests src/lib.rs (target/debug/build/inspector-source/12c62d4ba5bc23a7/out/inspector_source-12c62d4ba5bc23a7)
+
+running 5 tests
+test config::tests::config_path_override_prefers_cli_flag_then_env_and_ignores_empty ... ok
+test config::tests::legacy_config_without_adb_favorites_deserializes_with_default ... ok
+test config::tests::adb_favorites_roundtrip_and_default_device_scoped_true ... ok
+test config::tests::empty_json_object_deserializes_to_exact_defaults_and_recent_roots_cap_at_8 ... ok
+test config::tests::concurrent_save_to_across_20_threads_has_zero_enoent_or_corruption ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.02s
+
+WP13_AC03_OK
+
+[e2e-project] exit_code=0

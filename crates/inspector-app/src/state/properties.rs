@@ -1,244 +1,284 @@
-use super::session::fetch_snapshot_with_selected_props;
-use super::{EditDiffRecord, InspectorApp, PropertyEditorEntry, StatusLevel};
+use super::optimistic::OPTIMISTIC_TAIL_SYNC_DEBOUNCE;
+use super::screenshot::{ScreenshotApplyResult, apply_screenshot_update};
+use super::snapshot::{
+    fetch_snapshot_tree_only, fetch_snapshot_with_selected_props, set_property_and_sync_prepared,
+};
+use super::{ActivePropertyEditor, EditDiffRecord, InspectorApp, PanelMask, StatusLevel};
+use crate::views::ui::{InputEvent, InputState};
 use gpui::{AppContext as _, Context, Focusable, Window};
-use gpui_component::input::{InputEvent, InputState};
-use inspector_protocol::{PropertyItem, PropertyValue};
+use inspector_protocol::{PropertyItem, PropertyValue, Snapshot};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-pub fn is_pixel_dimension_key(key: &str) -> bool {
-    matches!(
-        key,
-        "width"
-            | "height"
-            | "padding_left"
-            | "padding_top"
-            | "padding_right"
-            | "padding_bottom"
-            | "margin_left"
-            | "margin_top"
-            | "margin_right"
-            | "margin_bottom"
-            | "elevation"
-    )
+pub(crate) fn resolve_property_edit_origin(
+    snap: Option<&Snapshot>,
+    prop_cache: &HashMap<u64, Vec<PropertyItem>>,
+    node_id: u64,
+    key: &str,
+) -> Option<(String, PropertyValue)> {
+    let node = snap?.get_node(node_id)?;
+    let label = node
+        .res_id_name()
+        .map(|id| format!("{} @id/{id}", node.simple_name()))
+        .unwrap_or_else(|| node.simple_name().to_string());
+    if let Some(prop) = node.properties().iter().find(|p| p.key == key) {
+        return Some((label, prop.value.clone()));
+    }
+    if let Some(cached) = prop_cache.get(&node_id)
+        && let Some(prop) = cached.iter().find(|p| p.key == key)
+    {
+        return Some((label, prop.value.clone()));
+    }
+    // Unselected skeleton nodes omit `properties`; synthesize visibility baseline from `node.visible()`
+    // so Hit Stack quick-hide always lands in the Diff Drawer and supports single-property restore.
+    if key == "visibility" {
+        let orig = if node.visible() {
+            "VISIBLE"
+        } else {
+            "INVISIBLE"
+        };
+        return Some((label, PropertyValue::String(orig.to_string())));
+    }
+    None
 }
 
-pub fn format_diff_as_xml(diffs: &HashMap<(u64, String), EditDiffRecord>, density: f32) -> String {
-    let mut by_node: HashMap<u64, Vec<&EditDiffRecord>> = HashMap::new();
-    for rec in diffs.values() {
-        by_node.entry(rec.node_id).or_default().push(rec);
-    }
-    let d = if density > 0.0 { density } else { 3.0 };
-    let mut out = String::new();
-    let mut node_ids: Vec<u64> = by_node.keys().copied().collect();
-    node_ids.sort();
-    for nid in node_ids {
-        let mut recs = by_node.remove(&nid).unwrap_or_default();
-        recs.sort_by(|a, b| a.key.cmp(&b.key));
-        out.push_str(&format!("<!-- {} (#{nid}) -->\n", recs[0].node_label));
-        for rec in recs {
-            if let Some(line) = xml_attr_for(&rec.key, &rec.current_raw, d) {
-                out.push_str(&line);
-                out.push('\n');
-            }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_successful_property_edit(
+    edit_diffs: &mut HashMap<(u64, String), EditDiffRecord>,
+    edit_diff_seqs: &mut HashMap<(u64, String), u64>,
+    dirty_nodes: &mut Arc<HashSet<u64>>,
+    node_id: u64,
+    key: String,
+    orig_val: Option<(String, PropertyValue)>,
+    new_val: PropertyValue,
+    seq: u64,
+) {
+    Arc::make_mut(dirty_nodes).insert(node_id);
+    if let Some((node_label, orig)) = orig_val {
+        let map_key = (node_id, key.clone());
+        let prev_seq = edit_diff_seqs.get(&map_key).copied().unwrap_or(0);
+        let entry = edit_diffs.entry(map_key.clone()).or_insert(EditDiffRecord {
+            node_id,
+            node_label,
+            key,
+            original_raw: orig,
+            current_raw: new_val.clone(),
+        });
+        if seq >= prev_seq {
+            entry.current_raw = new_val;
+            edit_diff_seqs.insert(map_key, seq);
         }
     }
-    out
 }
 
-fn xml_attr_for(key: &str, val: &PropertyValue, density: f32) -> Option<String> {
-    let to_dp = |px: i64| ((px as f32 / density).round() as i64).to_string() + "dp";
-    Some(match (key, val) {
-        ("width", PropertyValue::Int(v)) => format!("android:layout_width=\"{}\"", to_dp(*v)),
-        ("height", PropertyValue::Int(v)) => format!("android:layout_height=\"{}\"", to_dp(*v)),
-        ("padding_left", PropertyValue::Int(v)) => {
-            format!("android:paddingLeft=\"{}\"", to_dp(*v))
-        }
-        ("padding_top", PropertyValue::Int(v)) => format!("android:paddingTop=\"{}\"", to_dp(*v)),
-        ("padding_right", PropertyValue::Int(v)) => {
-            format!("android:paddingRight=\"{}\"", to_dp(*v))
-        }
-        ("padding_bottom", PropertyValue::Int(v)) => {
-            format!("android:paddingBottom=\"{}\"", to_dp(*v))
-        }
-        ("margin_left", PropertyValue::Int(v)) => {
-            format!("android:layout_marginLeft=\"{}\"", to_dp(*v))
-        }
-        ("margin_top", PropertyValue::Int(v)) => {
-            format!("android:layout_marginTop=\"{}\"", to_dp(*v))
-        }
-        ("margin_right", PropertyValue::Int(v)) => {
-            format!("android:layout_marginRight=\"{}\"", to_dp(*v))
-        }
-        ("margin_bottom", PropertyValue::Int(v)) => {
-            format!("android:layout_marginBottom=\"{}\"", to_dp(*v))
-        }
-        ("alpha", PropertyValue::Float(v)) => format!("android:alpha=\"{v:.2}\""),
-        ("elevation", PropertyValue::Float(v)) => {
-            format!(
-                "android:elevation=\"{:.0}dp\"",
-                (*v as f32 / density).round()
-            )
-        }
-        ("bg_color", PropertyValue::Color(c)) => format!("android:background=\"{c}\""),
-        ("text", PropertyValue::String(s)) => format!("android:text=\"{s}\""),
-        ("text_color", PropertyValue::Color(c)) => format!("android:textColor=\"{c}\""),
-        ("text_size_sp", PropertyValue::Float(v)) => format!("android:textSize=\"{v:.0}sp\""),
-        ("visibility", PropertyValue::String(s)) => {
-            format!("android:visibility=\"{}\"", s.to_ascii_lowercase())
-        }
-        ("max_lines", PropertyValue::Int(v)) => format!("android:maxLines=\"{v}\""),
-        ("include_font_padding", PropertyValue::Bool(b)) => {
-            format!("android:includeFontPadding=\"{b}\"")
-        }
-        ("scale_type", PropertyValue::String(s)) => {
-            format!("android:scaleType=\"{}\"", s.to_ascii_lowercase())
-        }
-        ("clip_children", PropertyValue::Bool(b)) => format!("android:clipChildren=\"{b}\""),
-        ("clip_to_padding", PropertyValue::Bool(b)) => format!("android:clipToPadding=\"{b}\""),
-        _ => return None,
-    })
+pub(crate) fn remove_reset_property_diff(
+    edit_diffs: &mut HashMap<(u64, String), EditDiffRecord>,
+    edit_diff_seqs: &mut HashMap<(u64, String), u64>,
+    node_id: u64,
+    key: &str,
+) {
+    edit_diffs.remove(&(node_id, key.to_string()));
+    edit_diff_seqs.remove(&(node_id, key.to_string()));
+    // Mirror PropertyMutator.canonicalKey: width/width_mode and height/height_mode share one baseline.
+    let paired = match key {
+        "width" => Some("width_mode"),
+        "width_mode" => Some("width"),
+        "height" => Some("height_mode"),
+        "height_mode" => Some("height"),
+        _ => None,
+    };
+    if let Some(other) = paired {
+        edit_diffs.remove(&(node_id, other.to_string()));
+        edit_diff_seqs.remove(&(node_id, other.to_string()));
+    }
 }
 
-pub fn format_diff_as_compose(
-    diffs: &HashMap<(u64, String), EditDiffRecord>,
-    density: f32,
-) -> String {
-    let d = if density > 0.0 { density } else { 3.0 };
-    let mut lines = Vec::new();
-    let mut recs: Vec<&EditDiffRecord> = diffs.values().collect();
-    recs.sort_by(|a, b| a.node_id.cmp(&b.node_id).then(a.key.cmp(&b.key)));
-    for rec in recs {
-        match (rec.key.as_str(), &rec.current_raw) {
-            ("width", PropertyValue::Int(v)) => lines.push(format!(
-                ".width({}.dp) // {}",
-                (*v as f32 / d).round() as i64,
-                rec.node_label
-            )),
-            ("height", PropertyValue::Int(v)) => lines.push(format!(
-                ".height({}.dp) // {}",
-                (*v as f32 / d).round() as i64,
-                rec.node_label
-            )),
-            ("padding_left", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(start = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_top", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(top = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_right", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(end = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("padding_bottom", PropertyValue::Int(v)) => lines.push(format!(
-                ".padding(bottom = {}.dp)",
-                (*v as f32 / d).round() as i64
-            )),
-            ("alpha", PropertyValue::Float(v)) => lines.push(format!(".alpha({v:.2}f)")),
-            ("bg_color", PropertyValue::Color(c)) => {
-                lines.push(format!(
-                    ".background(Color(0x{}))",
-                    c.trim_start_matches('#')
-                ));
-            }
-            ("text_size_sp", PropertyValue::Float(v)) => {
-                lines.push(format!("fontSize = {v:.0}.sp"));
-            }
-            _ => {}
-        }
-    }
-    lines.join("\n")
-}
+use super::property_format::{clamp_property_value, parse_editor_value};
+pub use super::property_format::{
+    format_diff_as_compose, format_diff_as_xml, format_editor_value, is_pixel_dimension_key,
+};
+#[cfg(test)]
+use super::property_format::{parse_value_like, xml_attr_for};
 
 impl InspectorApp {
-    /// Updates property editors in-place when staying on the same node so auto-refresh or
-    /// property commit never destroys focused inputs or discards in-progress user typing.
-    pub(super) fn rebuild_property_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let same_node = self.prop_editor_node_id == self.selected_node_id;
-        if !same_node {
-            self.prop_editors.clear();
-            self.invalid_prop_keys.clear();
-            self.prop_editor_node_id = self.selected_node_id;
+    /// Click-to-Edit: lazily allocates AT MOST ONE `InputState` entity only when the user clicks
+    /// an editable property's value pill. Switching nodes keeps 0 `InputState` entities allocated.
+    pub fn activate_property_editor(
+        &mut self,
+        node_id: u64,
+        prop: &PropertyItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !prop.editable {
+            return;
+        }
+        if let Some(existing) = &self.selection.active_prop_editor
+            && existing.node_id == node_id
+            && existing.key == prop.key
+        {
+            existing.input.update(cx, |inp, cx| inp.focus(window, cx));
+            return;
         }
 
-        let Some(node) = self.selected_node().cloned() else {
-            self.prop_editors.clear();
-            self.prop_editor_node_id = None;
-            return;
-        };
-
         let density = self
+            .snapshot
             .snapshot
             .as_ref()
             .map(|s| s.density)
             .filter(|&d| d > 0.0)
             .unwrap_or(3.0);
-        let use_dp = self.use_dp_unit;
+        let effective_val = self
+            .edits
+            .pending_prop_values
+            .get(&(node_id, prop.key.clone()))
+            .unwrap_or(&prop.value);
+        let val_text = format_editor_value(
+            &prop.key,
+            effective_val,
+            density,
+            self.selection.use_dp_unit,
+        );
+        let key = prop.key.clone();
+        let template = prop.value.clone();
 
-        let mut active_keys = HashSet::new();
-        for prop in &node.properties {
-            if !prop.editable {
-                continue;
-            }
-            let key = prop.key.clone();
-            active_keys.insert(key.clone());
-            let val_text = format_editor_value(&key, &prop.value, density, use_dp);
-            let template = prop.value.clone();
+        let input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx);
+            st.set_value(val_text.clone(), window, cx);
+            st
+        });
+        input.update(cx, |inp, cx| inp.focus(window, cx));
 
-            if same_node && let Some(existing) = self.prop_editors.get_mut(&key) {
-                existing.value_template = template;
-                let prev_snapshot = existing.snapshot_text.clone();
-                existing.snapshot_text = val_text.clone();
-                let is_focused = existing.input.read(cx).focus_handle(cx).is_focused(window);
-                if !is_focused {
-                    let cur = existing.input.read(cx).value().to_string();
-                    // Preserve uncommitted user typing across background auto-refreshes
-                    let user_dirty = cur != prev_snapshot;
-                    if !user_dirty && cur != val_text {
-                        existing
-                            .input
-                            .update(cx, |inp, cx| inp.set_value(val_text, window, cx));
+        let key_for_cb = key.clone();
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, ev, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_property_editor(&key_for_cb, window, cx);
+                }
+                InputEvent::Blur => {
+                    let is_same = this
+                        .selection
+                        .active_prop_editor
+                        .as_ref()
+                        .is_some_and(|e| e.node_id == node_id && e.key == key_for_cb);
+                    if !is_same {
+                        return;
+                    }
+                    let cur = state.read(cx).value().trim().to_string();
+                    let snap_val = this
+                        .selection
+                        .active_prop_editor
+                        .as_ref()
+                        .map(|e| e.snapshot_text.trim().to_string());
+                    if snap_val.as_deref() != Some(cur.as_str()) {
+                        this.commit_property_editor(&key_for_cb, window, cx);
+                    } else {
+                        this.deactivate_property_editor(cx);
                     }
                 }
-                continue;
-            }
+                InputEvent::Change => {
+                    this.edits.invalid_prop_keys.remove(&key_for_cb);
+                    this.notify_panels(PanelMask::PROPERTY, cx);
+                }
+                _ => {}
+            },
+        );
 
-            let input = cx.new(|cx| {
-                let mut st = InputState::new(window, cx);
-                st.set_value(val_text.clone(), window, cx);
-                st
-            });
-            let key_for_cb = key.clone();
-            let sub = cx.subscribe_in(
-                &input,
-                window,
-                move |this, _state, ev, window, cx| match ev {
-                    InputEvent::PressEnter { .. } => {
-                        this.commit_property_editor(&key_for_cb, window, cx);
-                    }
-                    InputEvent::Change => {
-                        this.invalid_prop_keys.remove(&key_for_cb);
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            );
-            self.prop_editors.insert(
-                key,
-                PropertyEditorEntry {
-                    value_template: template,
-                    snapshot_text: val_text,
-                    input,
-                    _sub: sub,
-                },
-            );
+        self.edits.invalid_prop_keys.remove(&key);
+        self.selection.active_prop_editor = Some(ActivePropertyEditor {
+            node_id,
+            key: key.clone(),
+            value_template: template,
+            snapshot_text: val_text,
+            input,
+            _sub: sub,
+        });
+        self.selection.click_to_edit_slot.activate(node_id, key);
+        self.notify_panels(PanelMask::PROPERTY, cx);
+    }
+
+    pub fn deactivate_property_editor(&mut self, cx: &mut Context<Self>) {
+        if self.selection.active_prop_editor.is_some() {
+            self.selection.active_prop_editor = None;
+            self.selection.click_to_edit_slot.deactivate();
+            self.notify_panels(PanelMask::PROPERTY, cx);
         }
+    }
 
-        if same_node {
-            self.prop_editors.retain(|k, _| active_keys.contains(k));
-            self.invalid_prop_keys.retain(|k| active_keys.contains(k));
+    /// Synchronizes the single active Click-to-Edit slot (if any) after a snapshot refresh or
+    /// dp/px unit toggle without allocating new `InputState` entities for idle properties.
+    pub(crate) fn sync_active_property_editor_after_snapshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selected_id) = self.selection.selected_node_id else {
+            self.selection.active_prop_editor = None;
+            self.selection.click_to_edit_slot.deactivate();
+            self.edits.invalid_prop_keys.clear();
+            return;
+        };
+        let should_drop = self
+            .selection
+            .active_prop_editor
+            .as_ref()
+            .is_some_and(|e| e.node_id != selected_id);
+        if should_drop {
+            self.selection.active_prop_editor = None;
+            self.selection
+                .click_to_edit_slot
+                .on_node_selected(Some(selected_id));
+            self.edits.invalid_prop_keys.clear();
+            return;
+        }
+        let Some(active_key) = self
+            .selection
+            .active_prop_editor
+            .as_ref()
+            .map(|e| e.key.clone())
+        else {
+            return;
+        };
+        let Some(prop) = self
+            .selected_node()
+            .and_then(|n| {
+                n.properties()
+                    .iter()
+                    .find(|p| p.key == active_key && p.editable)
+            })
+            .cloned()
+        else {
+            self.selection.active_prop_editor = None;
+            self.selection.click_to_edit_slot.deactivate();
+            return;
+        };
+
+        let density = self
+            .snapshot
+            .snapshot
+            .as_ref()
+            .map(|s| s.density)
+            .filter(|&d| d > 0.0)
+            .unwrap_or(3.0);
+        let val_text =
+            format_editor_value(&prop.key, &prop.value, density, self.selection.use_dp_unit);
+        if let Some(existing) = self.selection.active_prop_editor.as_mut() {
+            existing.value_template = prop.value;
+            let prev_snapshot = existing.snapshot_text.clone();
+            existing.snapshot_text = val_text.clone();
+            let is_focused = existing.input.read(cx).focus_handle(cx).is_focused(window);
+            if !is_focused {
+                let cur = existing.input.read(cx).value().to_string();
+                let user_dirty = cur != prev_snapshot;
+                if !user_dirty && cur != val_text {
+                    existing
+                        .input
+                        .update(cx, |inp, cx| inp.set_value(val_text, window, cx));
+                }
+            }
         }
     }
 
@@ -247,25 +287,14 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut target_key: Option<(String, String)> = None;
-        for (k, entry) in &self.prop_editors {
-            if entry.input.read(cx).focus_handle(cx).is_focused(window) {
-                target_key = Some((k.clone(), entry.snapshot_text.clone()));
-                break;
-            }
-        }
-        if let Some((key, snapshot_text)) = target_key {
-            if let Some(entry) = self.prop_editors.get(&key) {
-                entry
-                    .input
-                    .update(cx, |inp, cx| inp.set_value(snapshot_text, window, cx));
-            }
-            self.invalid_prop_keys.remove(&key);
-            cx.notify();
-            true
-        } else {
-            false
-        }
+        let Some(active) = self.selection.active_prop_editor.take() else {
+            return false;
+        };
+        self.selection.click_to_edit_slot.deactivate();
+        self.edits.invalid_prop_keys.remove(&active.key);
+        self.root_focus_handle.focus(window, cx);
+        self.notify_panels(PanelMask::PROPERTY, cx);
+        true
     }
 
     pub fn commit_property_editor(
@@ -274,13 +303,29 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(node_id) = self.selected_node_id else {
+        let Some(node_id) = self.selection.selected_node_id else {
             return;
         };
-        let Some(entry) = self.prop_editors.get(key) else {
+        let is_active_key = self
+            .selection
+            .active_prop_editor
+            .as_ref()
+            .is_some_and(|e| e.node_id == node_id && e.key == key);
+        if !is_active_key {
+            if let Some(prop) = self
+                .selected_node()
+                .and_then(|n| n.properties().iter().find(|p| p.key == key && p.editable))
+                .cloned()
+            {
+                self.activate_property_editor(node_id, &prop, window, cx);
+            }
+            return;
+        }
+        let Some(entry) = self.selection.active_prop_editor.as_ref() else {
             return;
         };
         let density = self
+            .snapshot
             .snapshot
             .as_ref()
             .map(|s| s.density)
@@ -292,17 +337,23 @@ impl InspectorApp {
             &entry.value_template,
             &raw_text,
             density,
-            self.use_dp_unit,
+            self.selection.use_dp_unit,
         ) {
             Ok(v) => clamp_property_value(key, v),
             Err(msg) => {
-                self.invalid_prop_keys.insert(key.to_string());
+                self.edits.invalid_prop_keys.insert(key.to_string());
                 self.set_status(StatusLevel::Error, format!("属性 {key} 格式无效: {msg}"));
-                cx.notify();
+                self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
                 return;
             }
         };
-        self.invalid_prop_keys.remove(key);
+        self.edits.invalid_prop_keys.remove(key);
+        self.selection.active_prop_editor = None;
+        self.selection.click_to_edit_slot.deactivate();
+        self.root_focus_handle.focus(window, cx);
+        self.edits
+            .pending_prop_values
+            .insert((node_id, key.to_string()), parsed.clone());
         self.apply_property_edit(node_id, key.to_string(), parsed, window, cx);
     }
 
@@ -313,24 +364,27 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(node_id) = self.selected_node_id else {
+        let Some(node_id) = self.selection.selected_node_id else {
             return;
         };
         let density = self
+            .snapshot
             .snapshot
             .as_ref()
             .map(|s| s.density)
             .filter(|&d| d > 0.0)
             .unwrap_or(3.0);
-        let scale_px = if self.use_dp_unit && is_pixel_dimension_key(&prop.key) {
+        let scale_px = if self.selection.use_dp_unit && is_pixel_dimension_key(&prop.key) {
             density as f64
         } else {
             1.0
         };
-        // Read live editor text first so rapid consecutive clicks accumulate properly
+        // Read active editor first, then optimistic pending nudge value, else snapshot baseline
         let base_val = self
-            .prop_editors
-            .get(&prop.key)
+            .selection
+            .active_prop_editor
+            .as_ref()
+            .filter(|e| e.node_id == node_id && e.key == prop.key)
             .and_then(|e| {
                 let raw = e.input.read(cx).value().trim().to_string();
                 parse_editor_value(
@@ -338,9 +392,15 @@ impl InspectorApp {
                     &e.value_template,
                     &raw,
                     density,
-                    self.use_dp_unit,
+                    self.selection.use_dp_unit,
                 )
                 .ok()
+            })
+            .or_else(|| {
+                self.edits
+                    .pending_prop_values
+                    .get(&(node_id, prop.key.clone()))
+                    .cloned()
             })
             .unwrap_or_else(|| prop.value.clone());
 
@@ -353,14 +413,138 @@ impl InspectorApp {
             _ => return,
         };
         let next_val = clamp_property_value(&prop.key, raw_next);
-        if let Some(entry) = self.prop_editors.get(&prop.key) {
-            let txt = format_editor_value(&prop.key, &next_val, density, self.use_dp_unit);
+        self.edits
+            .pending_prop_values
+            .insert((node_id, prop.key.clone()), next_val.clone());
+        if let Some(entry) = self
+            .selection
+            .active_prop_editor
+            .as_mut()
+            .filter(|e| e.node_id == node_id && e.key == prop.key)
+        {
+            let txt =
+                format_editor_value(&prop.key, &next_val, density, self.selection.use_dp_unit);
+            entry.snapshot_text = txt.clone();
             entry
                 .input
                 .update(cx, |inp, cx| inp.set_value(txt, window, cx));
         }
-        self.invalid_prop_keys.remove(&prop.key);
+        self.edits.invalid_prop_keys.remove(&prop.key);
         self.apply_property_edit(node_id, prop.key.clone(), next_val, window, cx);
+    }
+
+    pub(crate) fn sync_optimistic_overlay_entity(&self, cx: &mut Context<Self>) {
+        let predictions = self.edits.optimistic_tracker.build_predictions();
+        self.optimistic_overlay_state.update(cx, |st, cx| {
+            if st.predictions != predictions {
+                st.predictions = predictions;
+                st.version = st.version.wrapping_add(1);
+                cx.notify();
+            }
+        });
+    }
+
+    pub(crate) fn clear_all_optimistic_overlays(&mut self, cx: &mut Context<Self>) {
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        self.edits.optimistic_tracker.clear_all();
+        self.sync_optimistic_overlay_entity(cx);
+    }
+
+    pub fn toggle_optimistic_rendering(&mut self, cx: &mut Context<Self>) {
+        self.edits.optimistic_rendering = !self.edits.optimistic_rendering;
+        self.config.source_config.optimistic_rendering = self.edits.optimistic_rendering;
+        if !self.edits.optimistic_rendering {
+            self.clear_all_optimistic_overlays(cx);
+        }
+        self.save_source_config(cx);
+        self.set_status(
+            StatusLevel::Info,
+            if self.edits.optimistic_rendering {
+                "已开启 <1ms 乐观预览叠加层（停手 100ms 脏矩形校准）"
+            } else {
+                "已切换为同步校准模式（每次热改直接等待端侧同步）"
+            },
+        );
+        self.notify_panels(PanelMask::CANVAS | PanelMask::STATUS, cx);
+    }
+
+    fn schedule_optimistic_tail_sync(
+        &mut self,
+        node_id: u64,
+        calibrated_seq: u64,
+        epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        let my_gen = self.edits.tail_sync_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(OPTIMISTIC_TAIL_SYNC_DEBOUNCE)
+                .await;
+            let req_ctx = this
+                .update(cx, |this, _| {
+                    if this.session.session_gen != epoch || this.edits.tail_sync_gen != my_gen {
+                        return None;
+                    }
+                    let session = this.session.session.clone()?;
+                    let dirty_rect = this
+                        .edits
+                        .optimistic_tracker
+                        .dirty_union_rect(node_id, this.snapshot.snapshot.as_deref());
+                    let existing_surface = this.snapshot.screenshot.clone();
+                    Some((session, dirty_rect, existing_surface))
+                })
+                .ok()
+                .flatten();
+            let Some((session, dirty_rect, existing_surface)) = req_ctx else {
+                return;
+            };
+
+            let calib_task = cx.background_executor().spawn(async move {
+                let prepared = fetch_snapshot_tree_only(&session, Some(node_id))?;
+                let shot_res = session
+                    .fetch_dirty_screenshot(node_id, dirty_rect, true)
+                    .ok()
+                    .map(|u| apply_screenshot_update(existing_surface.as_deref(), u));
+                Ok::<_, std::io::Error>((prepared, shot_res))
+            });
+
+            let res = calib_task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session.session_gen != epoch || this.edits.tail_sync_gen != my_gen {
+                    return;
+                }
+                if let Ok((prepared, shot_res)) = res {
+                    let keep_newer_pending =
+                        this.edits.edit_seq.load(Ordering::Acquire) > calibrated_seq;
+                    let saved_pending = if keep_newer_pending {
+                        this.edits.pending_prop_values.clone()
+                    } else {
+                        HashMap::new()
+                    };
+                    this.apply_prepared_snapshot(prepared, window, cx);
+                    if keep_newer_pending {
+                        this.edits.pending_prop_values = saved_pending;
+                    }
+                    if let Some(ScreenshotApplyResult::Replace(Some(surf))) = shot_res {
+                        this.replace_screenshot_surface(Some(surf), window, cx);
+                    }
+                    if this
+                        .edits
+                        .optimistic_tracker
+                        .clear_calibrated_up_to(calibrated_seq)
+                    {
+                        this.sync_optimistic_overlay_entity(cx);
+                    }
+                    this.notify_panels(
+                        PanelMask::CANVAS | PanelMask::PROPERTY | PanelMask::TREE,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn apply_property_edit(
@@ -371,94 +555,195 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
-            self.status_text = "目标进程已断开，无法热改属性".into();
-            cx.notify();
+        let Some(session) = self.session.session.clone() else {
+            self.set_status(StatusLevel::Error, "目标进程已断开，无法热改属性");
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
-        // Record original value once for the live Diff Drawer / XML & Compose export
-        let orig_val = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.find_node(node_id))
-            .and_then(|n| {
-                let label = n
-                    .res_id_name
-                    .as_deref()
-                    .map(|id| format!("{} @id/{id}", n.simple_name))
-                    .unwrap_or_else(|| n.simple_name.clone());
-                n.properties
-                    .iter()
-                    .find(|p| p.key == key)
-                    .map(|p| (label, p.value.clone()))
-            });
+        let orig_val = resolve_property_edit_origin(
+            self.snapshot.snapshot.as_deref(),
+            &self.snapshot.prop_cache,
+            node_id,
+            &key,
+        );
+        let prev_pending_val = self
+            .edits
+            .pending_prop_values
+            .get(&(node_id, key.clone()))
+            .cloned();
         let value_for_diff = value.clone();
         let key_for_diff = key.clone();
-        let epoch = self.session_gen;
-        let seq = self.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let seq_counter = self.edit_seq.clone();
+        let epoch = self.session.session_gen;
+        let seq = self.edits.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let seq_counter = self.edits.edit_seq.clone();
         let key_display = key.clone();
         let val_display = value.display_text();
+
+        // Fast `< 1 ms` optimistic rendering path on Wire v2 (1-click fallback to sync calibration)
+        let use_optimistic = self.edits.optimistic_rendering && session.is_wire_v2();
+        if use_optimistic {
+            if let Some(node) = self
+                .snapshot
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.get_node(node_id))
+            {
+                let base_bounds = node.bounds();
+                let props = node.properties();
+                self.edits.optimistic_tracker.record_edit(
+                    node_id,
+                    base_bounds,
+                    props,
+                    key.clone(),
+                    value.clone(),
+                    prev_pending_val,
+                    seq,
+                );
+                self.sync_optimistic_overlay_entity(cx);
+            }
+            self.edits
+                .pending_prop_values
+                .insert((node_id, key.clone()), value.clone());
+            self.set_status(
+                StatusLevel::Info,
+                format!("⚡ 乐观预览 {key_display} = {val_display} ..."),
+            );
+            self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
+
+            let task = cx.background_executor().spawn(async move {
+                session.set_property_with_frame_wait(node_id, &key, value, false)
+            });
+
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.session.session_gen != epoch {
+                        return;
+                    }
+                    match res {
+                        Ok(_maybe_node) => {
+                            record_successful_property_edit(
+                                &mut this.edits.edit_diffs,
+                                &mut this.edits.edit_diff_seqs,
+                                &mut this.edits.dirty_nodes,
+                                node_id,
+                                key_for_diff,
+                                orig_val,
+                                value_for_diff,
+                                seq,
+                            );
+                            this.edits.dirty_edits = !this.edits.dirty_nodes.is_empty();
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                            );
+                            this.schedule_optimistic_tail_sync(node_id, seq, epoch, window, cx);
+                            this.notify_panels(
+                                PanelMask::TOOLBAR | PanelMask::PROPERTY | PanelMask::STATUS,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            // Precise rollback by `edit_seq`: never clobbers a newer rapid click!
+                            if let Some(prev_val) = this
+                                .edits
+                                .optimistic_tracker
+                                .rollback_failed_edit(node_id, &key_display, seq)
+                            {
+                                match prev_val {
+                                    Some(pv) => {
+                                        this.edits
+                                            .pending_prop_values
+                                            .insert((node_id, key_display.clone()), pv);
+                                    }
+                                    None => {
+                                        this.edits
+                                            .pending_prop_values
+                                            .remove(&(node_id, key_display.clone()));
+                                    }
+                                }
+                                this.sync_optimistic_overlay_entity(cx);
+                            }
+                            this.set_status(
+                                StatusLevel::Error,
+                                format!("热改失败 ({key_display}): {e}"),
+                            );
+                            this.notify_panels(
+                                PanelMask::CANVAS | PanelMask::PROPERTY | PanelMask::STATUS,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
         self.set_status(
             StatusLevel::Info,
             format!("正在热重载 {key_display} = {val_display} ..."),
         );
-        cx.notify();
+        self.notify_panels(PanelMask::PROPERTY | PanelMask::STATUS, cx);
 
-        let svg_renderer = cx.svg_renderer();
         let task = cx.background_executor().spawn(async move {
-            // Skip stale edits superseded by newer rapid clicks before touching the RPC mutex
+            if session.is_wire_v2() {
+                if seq_counter.load(Ordering::Acquire) != seq {
+                    let _ = session.set_property_with_frame_wait(node_id, &key, value, false)?;
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let prepared =
+                    set_property_and_sync_prepared(&session, node_id, &key, value, true, true)?;
+                return Ok(Some(prepared));
+            }
             let _ = session.set_property(node_id, &key, value)?;
             if seq_counter.load(Ordering::Acquire) != seq {
                 return Ok::<_, std::io::Error>(None);
             }
-            // Agent already synchronized on the next Choreographer frame; fetch skeleton + selected node props
-            let prepared =
-                fetch_snapshot_with_selected_props(&session, Some(node_id), svg_renderer)?;
+            let prepared = fetch_snapshot_with_selected_props(&session, Some(node_id))?;
             Ok(Some(prepared))
         });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.session_gen != epoch {
+                if this.session.session_gen != epoch {
                     return;
                 }
                 match res {
-                    Ok(Some(prepared)) => {
-                        if this.edit_seq.load(Ordering::Acquire) != seq {
-                            return;
-                        }
-                        if let Some((node_label, orig)) = orig_val {
-                            let entry = this
-                                .edit_diffs
-                                .entry((node_id, key_for_diff.clone()))
-                                .or_insert(EditDiffRecord {
-                                    node_id,
-                                    node_label,
-                                    key: key_for_diff,
-                                    original_raw: orig,
-                                    current_raw: value_for_diff.clone(),
-                                });
-                            entry.current_raw = value_for_diff;
-                        }
-                        this.dirty_nodes.insert(node_id);
-                        this.dirty_edits = !this.dirty_nodes.is_empty();
-                        this.apply_prepared_snapshot(prepared, window, cx);
-                        this.set_status(
-                            StatusLevel::Success,
-                            format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                    Ok(maybe_prepared) => {
+                        record_successful_property_edit(
+                            &mut this.edits.edit_diffs,
+                            &mut this.edits.edit_diff_seqs,
+                            &mut this.edits.dirty_nodes,
+                            node_id,
+                            key_for_diff,
+                            orig_val,
+                            value_for_diff,
+                            seq,
                         );
+                        this.edits.dirty_edits = !this.edits.dirty_nodes.is_empty();
+                        if let Some(prepared) = maybe_prepared
+                            && this.edits.edit_seq.load(Ordering::Acquire) == seq
+                        {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                            this.set_status(
+                                StatusLevel::Success,
+                                format!("热重载已生效（仅内存）: {key_display} = {val_display}"),
+                            );
+                        }
                     }
-                    Ok(None) => {}
                     Err(e) => {
+                        this.edits
+                            .pending_prop_values
+                            .remove(&(node_id, key_display.clone()));
                         this.set_status(
                             StatusLevel::Error,
                             format!("热改失败 ({key_display}): {e}"),
                         );
                     }
                 }
-                cx.notify();
+                this.notify_panels(PanelMask::ALL, cx);
             });
         })
         .detach();
@@ -470,72 +755,92 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.clone() else {
+        let Some(session) = self.session.session.clone() else {
             return;
         };
-        let epoch = self.session_gen;
-        let svg_renderer = cx.svg_renderer();
-        let preferred_node = target_node.or(self.selected_node_id);
+        let epoch = self.session.session_gen;
+        let seq = self.edits.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        match target_node {
+            Some(nid) => {
+                self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+                self.edits.optimistic_tracker.clear_node(nid);
+                self.sync_optimistic_overlay_entity(cx);
+            }
+            None => {
+                self.clear_all_optimistic_overlays(cx);
+            }
+        }
+        let preferred_node = target_node.or(self.selection.selected_node_id);
         let task = cx.background_executor().spawn(async move {
             let n = match target_node {
                 Some(node_id) => session.reset_node(node_id)?,
                 None => session.reset_all()?,
             };
-            let prepared =
-                fetch_snapshot_with_selected_props(&session, preferred_node, svg_renderer)?;
+            let prepared = fetch_snapshot_with_selected_props(&session, preferred_node)?;
             Ok::<_, std::io::Error>((n, prepared))
         });
 
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.session_gen != epoch {
+                if this.session.session_gen != epoch {
                     return;
                 }
                 match res {
                     Ok((n, prepared)) => {
                         match target_node {
                             Some(node_id) => {
-                                this.dirty_nodes.remove(&node_id);
-                                this.edit_diffs.retain(|(nid, _), _| *nid != node_id);
-                                this.dirty_edits = !this.dirty_nodes.is_empty();
+                                Arc::make_mut(&mut this.edits.dirty_nodes).remove(&node_id);
+                                this.edits.edit_diffs.retain(|(nid, _), _| *nid != node_id);
+                                this.edits
+                                    .edit_diff_seqs
+                                    .retain(|(nid, _), _| *nid != node_id);
+                                this.edits
+                                    .pending_prop_values
+                                    .retain(|(nid, _), _| *nid != node_id);
+                                this.edits.dirty_edits = !this.edits.dirty_nodes.is_empty();
                                 this.set_status(
                                     StatusLevel::Success,
                                     format!("已还原当前节点 {n} 项热修改属性"),
                                 );
                             }
                             None => {
-                                this.dirty_nodes.clear();
-                                this.edit_diffs.clear();
-                                this.show_diff_drawer = false;
-                                this.dirty_edits = false;
+                                Arc::make_mut(&mut this.edits.dirty_nodes).clear();
+                                this.edits.edit_diffs.clear();
+                                this.edits.edit_diff_seqs.clear();
+                                this.edits.pending_prop_values.clear();
+                                this.edits.show_diff_drawer = false;
+                                this.edits.dirty_edits = false;
                                 this.set_status(
                                     StatusLevel::Success,
                                     format!("已还原全部 {n} 项热修改属性"),
                                 );
                             }
                         }
-                        this.apply_prepared_snapshot(prepared, window, cx);
+                        if this.edits.edit_seq.load(Ordering::Acquire) == seq {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                        }
                     }
                     Err(e) => {
-                        this.status_text = if target_node.is_some() {
+                        let msg = if target_node.is_some() {
                             format!("还原失败: {e}")
                         } else {
                             format!("还原全部失败: {e}")
                         };
+                        this.set_status(StatusLevel::Error, msg);
                     }
                 }
-                cx.notify();
+                this.notify_panels(PanelMask::ALL, cx);
             });
         })
         .detach();
     }
 
     pub fn reset_selected_node(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node_id) = self.selected_node_id else {
+        let Some(node_id) = self.selection.selected_node_id else {
             return;
         };
-        if !self.dirty_nodes.contains(&node_id) {
+        if !self.edits.dirty_nodes.contains(&node_id) {
             return;
         }
         self.run_reset_task(Some(node_id), window, cx);
@@ -548,105 +853,76 @@ impl InspectorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rec) = self.edit_diffs.get(&(node_id, key.clone())).cloned() else {
+        let Some(session) = self.session.session.clone() else {
+            self.set_status(StatusLevel::Error, "目标进程已断开，无法还原属性");
+            self.notify_panels(PanelMask::STATUS, cx);
             return;
         };
-        self.apply_property_edit(node_id, key.clone(), rec.original_raw, window, cx);
-        self.edit_diffs.remove(&(node_id, key));
-        cx.notify();
+        if !self.edits.edit_diffs.contains_key(&(node_id, key.clone())) {
+            return;
+        }
+        let epoch = self.session.session_gen;
+        let seq = self.edits.edit_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // Cancel any in-flight optimistic tail-sync for this node so a stale pre-reset
+        // snapshot cannot overwrite the freshly restored dirty state.
+        self.edits.tail_sync_gen = self.edits.tail_sync_gen.wrapping_add(1);
+        self.edits.optimistic_tracker.clear_node(node_id);
+        self.sync_optimistic_overlay_entity(cx);
+        let preferred_node = self.selection.selected_node_id.or(Some(node_id));
+        let key_for_rpc = key.clone();
+        let key_for_status = key.clone();
+        self.set_status(StatusLevel::Info, format!("正在还原 {key_for_status} ..."));
+        self.notify_panels(PanelMask::STATUS, cx);
+
+        let task = cx.background_executor().spawn(async move {
+            let n = session.reset_property(node_id, &key_for_rpc)?;
+            let prepared = fetch_snapshot_with_selected_props(&session, preferred_node)?;
+            Ok::<_, std::io::Error>((n, prepared))
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.session.session_gen != epoch {
+                    return;
+                }
+                match res {
+                    Ok((_, prepared)) => {
+                        remove_reset_property_diff(
+                            &mut this.edits.edit_diffs,
+                            &mut this.edits.edit_diff_seqs,
+                            node_id,
+                            &key,
+                        );
+                        this.edits.pending_prop_values.remove(&(node_id, key));
+                        if this.edits.edit_seq.load(Ordering::Acquire) == seq {
+                            this.apply_prepared_snapshot(prepared, window, cx);
+                        } else {
+                            this.sync_dirty_from_snapshot(&prepared.snapshot);
+                        }
+                        this.set_status(
+                            StatusLevel::Success,
+                            format!("已还原 {key_for_status} 热修改属性"),
+                        );
+                    }
+                    Err(e) => {
+                        this.set_status(
+                            StatusLevel::Error,
+                            format!("还原 {key_for_status} 失败: {e}"),
+                        );
+                    }
+                }
+                this.notify_panels(PanelMask::ALL, cx);
+            });
+        })
+        .detach();
     }
 
     pub fn reset_all_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dirty_edits && self.edit_diffs.is_empty() {
+        if !self.edits.dirty_edits && self.edits.edit_diffs.is_empty() {
             return;
         }
         self.run_reset_task(None, window, cx);
-    }
-}
-
-pub fn format_editor_value(key: &str, value: &PropertyValue, density: f32, use_dp: bool) -> String {
-    if use_dp && is_pixel_dimension_key(key) {
-        let d = if density > 0.0 { density } else { 3.0 };
-        match value {
-            PropertyValue::Int(v) => return format!("{}", (*v as f32 / d).round() as i64),
-            PropertyValue::Float(v) => return format!("{:.1}", (*v as f32 / d)),
-            _ => {}
-        }
-    }
-    value.display_text()
-}
-
-fn parse_editor_value(
-    key: &str,
-    template: &PropertyValue,
-    raw: &str,
-    density: f32,
-    use_dp: bool,
-) -> Result<PropertyValue, String> {
-    if use_dp && is_pixel_dimension_key(key) {
-        let d = if density > 0.0 { density } else { 3.0 } as f64;
-        return match template {
-            PropertyValue::Int(_) => raw
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .map(|dp| PropertyValue::Int((dp * d).round() as i64))
-                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
-            PropertyValue::Float(_) => raw
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .map(|dp| PropertyValue::Float(((dp * d) * 100.0).round() / 100.0))
-                .ok_or_else(|| "需要有限数字 (dp)".to_string()),
-            _ => parse_value_like(template, raw),
-        };
-    }
-    parse_value_like(template, raw)
-}
-
-fn clamp_property_value(key: &str, val: PropertyValue) -> PropertyValue {
-    match (key, val) {
-        ("alpha", PropertyValue::Float(v)) => PropertyValue::Float(v.clamp(0.0, 1.0)),
-        ("text_size_sp", PropertyValue::Float(v)) => PropertyValue::Float(v.max(1.0)),
-        ("scale_x" | "scale_y", PropertyValue::Float(v)) => PropertyValue::Float(v.max(0.0)),
-        (
-            "width" | "height" | "padding_left" | "padding_top" | "padding_right"
-            | "padding_bottom",
-            PropertyValue::Int(v),
-        ) => PropertyValue::Int(v.max(0)),
-        (_, other) => other,
-    }
-}
-
-fn parse_value_like(template: &PropertyValue, raw: &str) -> Result<PropertyValue, String> {
-    match template {
-        PropertyValue::Int(_) => raw
-            .parse::<i64>()
-            .map(PropertyValue::Int)
-            .map_err(|_| "需要整数".to_string()),
-        PropertyValue::Float(_) => raw
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(PropertyValue::Float)
-            .ok_or_else(|| "需要有限数字".to_string()),
-        PropertyValue::Bool(_) => match raw.to_ascii_lowercase().as_str() {
-            "true" | "1" => Ok(PropertyValue::Bool(true)),
-            "false" | "0" => Ok(PropertyValue::Bool(false)),
-            _ => Err("需要 true / false".to_string()),
-        },
-        PropertyValue::Color(_) => {
-            let hex = raw.trim().trim_start_matches('#');
-            if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
-                Ok(PropertyValue::Color(format!(
-                    "#{}",
-                    hex.to_ascii_uppercase()
-                )))
-            } else {
-                Err("需要 #RRGGBB 或 #AARRGGBB".to_string())
-            }
-        }
-        PropertyValue::String(_) => Ok(PropertyValue::String(raw.to_string())),
     }
 }
 
@@ -714,5 +990,367 @@ mod tests {
         );
         assert!(format_diff_as_xml(&diffs, 3.0).contains("android:layout_marginTop=\"16dp\""));
         assert!(format_diff_as_compose(&diffs, 3.0).is_empty());
+    }
+
+    #[test]
+    fn format_diff_as_compose_covers_all_modifiers_sorting_and_density_fallback() {
+        let mut diffs = HashMap::new();
+        let insert = |m: &mut HashMap<(u64, String), EditDiffRecord>,
+                      id: u64,
+                      label: &str,
+                      key: &str,
+                      val: PropertyValue| {
+            m.insert(
+                (id, key.into()),
+                EditDiffRecord {
+                    node_id: id,
+                    node_label: label.into(),
+                    key: key.into(),
+                    original_raw: PropertyValue::Int(0),
+                    current_raw: val,
+                },
+            );
+        };
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "width",
+            PropertyValue::Int(300),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "height",
+            PropertyValue::Int(150),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_left",
+            PropertyValue::Int(24),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_top",
+            PropertyValue::Int(12),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_right",
+            PropertyValue::Int(36),
+        );
+        insert(
+            &mut diffs,
+            2,
+            "Box @id/card",
+            "padding_bottom",
+            PropertyValue::Int(48),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "alpha",
+            PropertyValue::Float(0.65),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "bg_color",
+            PropertyValue::Color("#FF112233".into()),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "text_size_sp",
+            PropertyValue::Float(18.0),
+        );
+        insert(
+            &mut diffs,
+            1,
+            "Text @id/title",
+            "visibility",
+            PropertyValue::String("GONE".into()),
+        );
+
+        let out = format_diff_as_compose(&diffs, 3.0);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                ".alpha(0.65f)",
+                ".background(Color(0xFF112233))",
+                "fontSize = 18.sp",
+                ".height(50.dp) // Box @id/card",
+                ".padding(bottom = 16.dp)",
+                ".padding(start = 8.dp)",
+                ".padding(end = 12.dp)",
+                ".padding(top = 4.dp)",
+                ".width(100.dp) // Box @id/card",
+            ]
+        );
+        assert_eq!(format_diff_as_compose(&diffs, 0.0), out);
+    }
+
+    #[test]
+    fn records_rapid_multi_property_diffs_unselected_hide_fallback_and_paired_reset_cleanup() {
+        use inspector_protocol::{
+            NO_IDX, NodeBuildInput, NodeKind, Rect, SnapshotBuilder, WindowKind,
+        };
+
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let mut builder = SnapshotBuilder::new("com.demo", 1, 1080, 2400, 3.0);
+        let win_idx = builder.begin_window(1, WindowKind::Activity, "Main", bounds);
+        let idx = builder.push_node(
+            win_idx,
+            NO_IDX,
+            0,
+            NodeBuildInput {
+                node_id: 9,
+                kind: NodeKind::XmlView,
+                class_name: "android.widget.ImageView",
+                simple_name: "ImageView",
+                res_id_name: Some("banner"),
+                source_layout_res: None,
+                fragment_name: None,
+                compose_source: None,
+                text_preview: None,
+                content_desc: None,
+                transparent_bg: false,
+                bounds,
+                visible: true,
+            },
+            Vec::new(),
+        );
+        builder.finish_node(idx);
+        builder.end_window(win_idx);
+        let snap = builder.build();
+
+        let prop_cache = HashMap::new();
+        let origin = resolve_property_edit_origin(Some(&snap), &prop_cache, 9, "visibility");
+        assert_eq!(
+            origin,
+            Some((
+                "ImageView @id/banner".into(),
+                PropertyValue::String("VISIBLE".into())
+            ))
+        );
+
+        let mut diffs = HashMap::new();
+        let mut seqs = HashMap::new();
+        let mut dirty = Arc::new(HashSet::new());
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(120),
+            1,
+        );
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "visibility".into(),
+            origin,
+            PropertyValue::String("GONE".into()),
+            2,
+        );
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(150),
+            3,
+        );
+        record_successful_property_edit(
+            &mut diffs,
+            &mut seqs,
+            &mut dirty,
+            9,
+            "width".into(),
+            Some(("ImageView @id/banner".into(), PropertyValue::Int(100))),
+            PropertyValue::Int(110),
+            1,
+        );
+        assert!(dirty.contains(&9));
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(
+            diffs.get(&(9, "width".into())).unwrap().current_raw,
+            PropertyValue::Int(150)
+        );
+        assert_eq!(
+            diffs.get(&(9, "visibility".into())).unwrap().original_raw,
+            PropertyValue::String("VISIBLE".into())
+        );
+
+        diffs.insert(
+            (9, "width_mode".into()),
+            EditDiffRecord {
+                node_id: 9,
+                node_label: "ImageView @id/banner".into(),
+                key: "width_mode".into(),
+                original_raw: PropertyValue::String("WRAP_CONTENT".into()),
+                current_raw: PropertyValue::String("EXACT".into()),
+            },
+        );
+        remove_reset_property_diff(&mut diffs, &mut seqs, 9, "width");
+        assert!(!diffs.contains_key(&(9, "width".into())));
+        assert!(!diffs.contains_key(&(9, "width_mode".into())));
+        assert!(diffs.contains_key(&(9, "visibility".into())));
+    }
+
+    #[test]
+    fn parses_natural_units_short_hex_and_exports_graphics_layer_and_xml_transforms_with_escaping()
+    {
+        assert_eq!(
+            parse_editor_value("width", &PropertyValue::Int(0), "16dp", 3.0, false).unwrap(),
+            PropertyValue::Int(48)
+        );
+        assert_eq!(
+            parse_editor_value("width", &PropertyValue::Int(0), "48px", 3.0, true).unwrap(),
+            PropertyValue::Int(48)
+        );
+        assert_eq!(
+            parse_editor_value("elevation", &PropertyValue::Float(0.0), "8 dip", 3.0, false)
+                .unwrap(),
+            PropertyValue::Float(24.0)
+        );
+        assert_eq!(
+            parse_editor_value(
+                "text_size_sp",
+                &PropertyValue::Float(14.0),
+                "14sp",
+                3.0,
+                true
+            )
+            .unwrap(),
+            PropertyValue::Float(14.0)
+        );
+        assert_eq!(
+            parse_editor_value(
+                "text_size_sp",
+                &PropertyValue::Float(14.0),
+                "42px",
+                3.0,
+                true
+            )
+            .unwrap(),
+            PropertyValue::Float(14.0)
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#FFF").unwrap(),
+            PropertyValue::Color("#FFFFFFFF".into())
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#0f8").unwrap(),
+            PropertyValue::Color("#FF00FF88".into())
+        );
+        assert_eq!(
+            parse_value_like(&PropertyValue::Color("#00000000".into()), "#80F0").unwrap(),
+            PropertyValue::Color("#8800FF00".into())
+        );
+        assert!(parse_value_like(&PropertyValue::Color("#00000000".into()), "#12").is_err());
+
+        let mut diffs = HashMap::new();
+        let mut add = |key: &str, val: PropertyValue| {
+            diffs.insert(
+                (5, key.into()),
+                EditDiffRecord {
+                    node_id: 5,
+                    node_label: "ComposeCard @id/hero".into(),
+                    key: key.into(),
+                    original_raw: PropertyValue::Float(0.0),
+                    current_raw: val,
+                },
+            );
+        };
+        add("alpha", PropertyValue::Float(0.8));
+        add("scale_x", PropertyValue::Float(1.25));
+        add("scale_y", PropertyValue::Float(0.95));
+        add("rotation", PropertyValue::Float(15.0));
+        add("translation_x", PropertyValue::Float(12.0));
+        add("translation_y", PropertyValue::Float(-6.0));
+        let compose = format_diff_as_compose(&diffs, 3.0);
+        assert!(compose.contains("Modifier.graphicsLayer {"), "{compose}");
+        assert!(compose.contains("alpha = 0.80f"), "{compose}");
+        assert!(compose.contains("scaleX = 1.25f"), "{compose}");
+        assert!(compose.contains("scaleY = 0.95f"), "{compose}");
+        assert!(compose.contains("rotationZ = 15.00f"), "{compose}");
+        assert!(compose.contains("translationX = 12.00f"), "{compose}");
+        assert!(compose.contains("translationY = -6.00f"), "{compose}");
+
+        assert_eq!(
+            xml_attr_for(
+                "scale_type",
+                &PropertyValue::String("CENTER_CROP".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:scaleType=\"centerCrop\"")
+        );
+        assert_eq!(
+            xml_attr_for("scale_type", &PropertyValue::String("FIT_XY".into()), 3.0).as_deref(),
+            Some("android:scaleType=\"fitXY\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "width_mode",
+                &PropertyValue::String("MATCH_PARENT".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:layout_width=\"match_parent\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "height_mode",
+                &PropertyValue::String("WRAP_CONTENT".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:layout_height=\"wrap_content\"")
+        );
+        assert_eq!(
+            xml_attr_for("scale_x", &PropertyValue::Float(1.25), 3.0).as_deref(),
+            Some("android:scaleX=\"1.25\"")
+        );
+        assert_eq!(
+            xml_attr_for("rotation", &PropertyValue::Float(15.0), 3.0).as_deref(),
+            Some("android:rotation=\"15.00\"")
+        );
+        assert_eq!(
+            xml_attr_for("translation_x", &PropertyValue::Float(48.0), 3.0).as_deref(),
+            Some("android:translationX=\"16dp\"")
+        );
+        assert_eq!(
+            xml_attr_for(
+                "text",
+                &PropertyValue::String("A & B <tag> \"hi\"".into()),
+                3.0
+            )
+            .as_deref(),
+            Some("android:text=\"A &amp; B &lt;tag&gt; &quot;hi&quot;\"")
+        );
     }
 }
