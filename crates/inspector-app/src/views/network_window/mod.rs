@@ -2,12 +2,14 @@ mod export;
 pub mod json_tape;
 mod json_tape_view;
 mod json_tree;
+mod pin_dock;
 mod request_card;
 mod response_view;
 mod store;
 
 use self::export::{render_export_control, render_reveal_export_btn};
-use self::json_tree::{ListSyncAction, MethodFilter};
+use self::json_tree::{ListSyncAction, MethodFilter, compute_adaptive_response_max_height};
+use self::pin_dock::{StickyDockHeightState, StickyPinDockCtx, render_sticky_pin_dock};
 use self::request_card::{CardRenderCtx, render_empty_list, render_request_card};
 use self::store::{
     CachedResponseBody, NetworkWindowStore, ResponseCacheLookup, parse_response_body,
@@ -27,8 +29,9 @@ use crate::views::ui::{Input, InputEvent, InputState, ScrollableElement as _};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, div, list, px,
+    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, list,
+    px,
 };
 use inspector_adb::ConnectionMode;
 use inspector_protocol::{NetworkRecord, format_byte_size};
@@ -65,6 +68,10 @@ pub struct NetworkWindowView {
     list_state: ListState,
     resp_scroll_handles: HashMap<u64, UniformListScrollHandle>,
     curl_scroll_handles: HashMap<u64, UniformListScrollHandle>,
+    pinned_resp_scroll: UniformListScrollHandle,
+    pinned_curl_scroll: UniformListScrollHandle,
+    dock_height: StickyDockHeightState,
+    body_avail_height: f32,
 }
 
 impl Focusable for NetworkWindowView {
@@ -116,6 +123,10 @@ impl NetworkWindowView {
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             resp_scroll_handles: HashMap::new(),
             curl_scroll_handles: HashMap::new(),
+            pinned_resp_scroll: UniformListScrollHandle::new(),
+            pinned_curl_scroll: UniformListScrollHandle::new(),
+            dock_height: StickyDockHeightState::default(),
+            body_avail_height: 560.0,
         }
     }
 
@@ -229,24 +240,6 @@ impl NetworkWindowView {
         let gen_id = self.store.set_toast(msg, tone);
         cx.notify();
         self.schedule_toast_dismiss(gen_id, cx);
-    }
-
-    pub(super) fn toggle_pin(&mut self, request_id: u64, cx: &mut Context<Self>) {
-        let snapshot = if self.store.pinned_request_id.is_none() {
-            self.app.read(cx).network_records_snapshot()
-        } else {
-            Vec::new()
-        };
-        if let Some(gen_id) = self.store.toggle_pin(request_id, snapshot) {
-            self.schedule_toast_dismiss(gen_id, cx);
-        }
-        cx.notify();
-    }
-
-    fn unpin(&mut self, cx: &mut Context<Self>) {
-        let gen_id = self.store.unpin();
-        self.schedule_toast_dismiss(gen_id, cx);
-        cx.notify();
     }
 
     fn ensure_cached_response(
@@ -393,7 +386,7 @@ impl NetworkWindowView {
         let app_for_pause = self.app.clone();
         let app_for_clear = self.app.clone();
         let app_for_theme = self.app.clone();
-        let has_records = snap.total_records > 0 || self.store.pinned_request_id.is_some();
+        let has_records = snap.total_records > 0 || self.store.pinned_record.is_some();
         let export_control = render_export_control(
             p,
             &self.store,
@@ -676,61 +669,10 @@ impl NetworkWindowView {
             .into_any_element()
     }
 
-    fn render_pin_banner(
-        &self,
-        p: GlassPalette,
-        hidden_new_count: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.store.pinned_request_id.map(|_| {
-            let banner_msg = if hidden_new_count > 0 {
-                format!(
-                    "● 视图已固定 · 后台新捕获 +{hidden_new_count} 条请求（当前位置静止不跳动）"
-                )
-            } else {
-                "● 视图已固定 · 新请求将在后台暂存，不会导致当前查看位置闪烁或滚动".to_string()
-            };
-            div()
-                .id("net-pin-banner")
-                .role(Role::Status)
-                .accessibility_id("net-pin-banner")
-                .aria_label(banner_msg.clone())
-                .flex_shrink_0()
-                .w_full()
-                .px_3p5()
-                .py_1p5()
-                .bg(p.accent_soft_bg)
-                .border_b_1()
-                .border_color(p.accent_soft_border)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .text_size(px(GlassType::BODY))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent_text)
-                        .child(banner_msg),
-                )
-                .child(action_btn(
-                    p,
-                    "btn-net-unpin-banner",
-                    "取消固定并同步",
-                    GlassBtnKind::Secondary,
-                    true,
-                    cx.listener(|this, _, _, cx| this.unpin(cx)),
-                ))
-                .into_any_element()
-        })
-    }
-
     fn render_status_bar(
         &self,
         snap: &AppSnapshot,
         shown_count: usize,
-        hidden_new_count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = snap.p;
@@ -739,7 +681,7 @@ impl NetworkWindowView {
             .toast
             .text()
             .unwrap_or(
-                "点击 URL 展开完整 cURL · 点击「查看结果」折叠查看 JSON · ⌘F 搜索 / ⌘G 下一条 / Esc 清筛选",
+                "点击 URL 展开完整 cURL · 点击「固定」吸顶大视野查看 · ⌘F 搜索 / ⌘G 下一条 / Esc 清筛选",
             )
             .to_string();
         let status_color = if self.store.toast.text().is_some() {
@@ -757,19 +699,11 @@ impl NetworkWindowView {
         } else {
             String::new()
         };
-        let counter_str = if hidden_new_count > 0 {
-            format!(
-                "{shown_count} / {} 条 (后台 +{hidden_new_count}) · 缓冲 {} / 32 MB{okhttp_suffix}",
-                snap.total_records,
-                format_byte_size(snap.total_body_bytes as u64)
-            )
-        } else {
-            format!(
-                "{shown_count} / {} 条 · 缓冲 {} / 32 MB{okhttp_suffix}",
-                snap.total_records,
-                format_byte_size(snap.total_body_bytes as u64)
-            )
-        };
+        let counter_str = format!(
+            "{shown_count} / {} 条 · 缓冲 {} / 32 MB{okhttp_suffix}",
+            snap.total_records,
+            format_byte_size(snap.total_body_bytes as u64)
+        );
         window_status_bar(
             p,
             div()
@@ -804,7 +738,11 @@ impl NetworkWindowView {
 }
 
 impl Render for NetworkWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let window_height = f32::from(window.viewport_size().height);
+        self.body_avail_height = (window_height - 120.0).max(260.0);
+        let resp_max_h = compute_adaptive_response_max_height(window_height);
+
         let snap = self.read_app_snapshot(cx);
         let prev_len = self.list_state.item_count();
         let mut outcome = self
@@ -812,6 +750,11 @@ impl Render for NetworkWindowView {
             .sync(snap.network_session_epoch, &snap.live_records);
 
         self.sync_scroll_handles(outcome.reset_all_scroll_handles, &outcome.evicted_ids);
+        if outcome.reset_all_scroll_handles {
+            self.pinned_resp_scroll = UniformListScrollHandle::new();
+            self.pinned_curl_scroll = UniformListScrollHandle::new();
+            self.dock_height.end_drag();
+        }
 
         let mut open_curl_map = HashMap::new();
         let mut open_curl_handles = HashMap::new();
@@ -838,6 +781,15 @@ impl Render for NetworkWindowView {
             }
         }
 
+        let pinned_rec = self.store.pinned_record.clone();
+        let pinned_curl_preview = pinned_rec
+            .as_ref()
+            .filter(|_| self.store.pinned_curl_open)
+            .map(|rec| self.store.ensure_cached_curl(rec));
+        let pinned_resp_body = pinned_rec
+            .as_ref()
+            .map(|rec| self.ensure_cached_response(rec, cx));
+
         outcome.dirty_ids.extend(self.store.take_dirty_list_ids());
         let new_row_ids: Vec<u64> = outcome
             .display_rows
@@ -862,7 +814,7 @@ impl Render for NetworkWindowView {
         let match_count = outcome.match_count;
         self.last_match_count = match_count;
         let active_row_idx = outcome.active_row_idx;
-        let pinned_request_id = self.store.pinned_request_id;
+        let pinned_request_id = self.store.pinned_request_id();
 
         let header_bar = self.render_header_bar(&snap, shown_count, cx);
         let fallback_banner = snap.is_read_only.then(|| {
@@ -879,8 +831,27 @@ impl Render for NetworkWindowView {
                 .child("当前处于纯 ADB 只读降级模式（非可调试进程或未挂载 JVMTI 探针），无法拦截进程内网络请求。切换至可调试 Debug 进程后将自动开启采集。")
         });
         let filter_bar = self.render_filter_bar(p, match_count, outcome.current_match_pos, cx);
-        let pin_banner = self.render_pin_banner(p, outcome.hidden_new_count, cx);
-        let status_bar = self.render_status_bar(&snap, shown_count, outcome.hidden_new_count, cx);
+        let pin_dock =
+            pinned_rec
+                .as_ref()
+                .zip(pinned_resp_body.as_ref())
+                .map(|(rec, resp_body)| {
+                    let dock_h = self.dock_height.dock_height_px(self.body_avail_height);
+                    render_sticky_pin_dock(StickyPinDockCtx {
+                        p,
+                        rec,
+                        dock_height_px: dock_h,
+                        is_maximized: self.dock_height.is_maximized(),
+                        is_dragging: self.dock_height.is_dragging(),
+                        curl_preview: pinned_curl_preview.as_ref(),
+                        curl_handle: self.pinned_curl_scroll.clone(),
+                        resp_body,
+                        resp_handle: self.pinned_resp_scroll.clone(),
+                        headers_open: self.store.expanded_header_ids.contains(&rec.request_id),
+                        view_entity: cx.entity(),
+                    })
+                });
+        let status_bar = self.render_status_bar(&snap, shown_count, cx);
 
         let list_content = if outcome.display_rows.is_empty() {
             render_empty_list(p, snap.total_records == 0)
@@ -920,6 +891,7 @@ impl Render for NetworkWindowView {
                             curl_handle: open_curl_handles_rc.get(&req_id).cloned(),
                             cached_resp: open_resp_rc.get(&req_id),
                             resp_handle: open_handles_rc.get(&req_id).cloned(),
+                            resp_max_h,
                             headers_open: expanded_header_ids.contains(&req_id),
                             view_entity: view_entity.clone(),
                         })
@@ -934,6 +906,21 @@ impl Render for NetworkWindowView {
             .id("network-window-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_dock_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_dock_mouse_up(ev, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.handle_dock_mouse_up(ev, cx);
+                }),
+            )
             .size_full()
             .flex()
             .flex_col()
@@ -943,7 +930,7 @@ impl Render for NetworkWindowView {
             .child(header_bar)
             .children(fallback_banner)
             .child(filter_bar)
-            .children(pin_banner)
+            .children(pin_dock)
             .child(list_content)
             .child(status_bar)
     }

@@ -10,8 +10,18 @@ pub(super) const MAX_EXPAND_ALL_PATHS: usize = 2_000;
 pub(super) const MAX_PLAIN_DISPLAY_LINES: usize = 20_000;
 /// Soft-wrap threshold for single plain-text lines (e.g. minified 2MB truncated JSON).
 pub(super) const PLAIN_LINE_WRAP_CHARS: usize = 240;
+pub(super) const CURL_ROW_HEIGHT: f32 = 18.0;
+const CURL_SCROLL_MAX_H: f32 = 260.0;
+const CURL_BOX_VPAD: f32 = 12.0;
+
+pub(super) fn compute_curl_viewport_height(total_rows: usize) -> f32 {
+    ((total_rows as f32) * CURL_ROW_HEIGHT + CURL_BOX_VPAD)
+        .clamp(CURL_ROW_HEIGHT + CURL_BOX_VPAD, CURL_SCROLL_MAX_H)
+}
+
 pub(super) const JSON_ROW_HEIGHT: f32 = 22.0;
 pub(super) const RESP_SCROLL_MAX_H: f32 = 380.0;
+pub(super) const RESP_SCROLL_ADAPTIVE_CAP_H: f32 = 560.0;
 pub(super) const RESP_BOX_VPAD: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,9 +146,18 @@ pub(super) fn compute_nested_scroll_decision(
     }
 }
 
+pub(super) fn compute_adaptive_response_max_height(window_height: f32) -> f32 {
+    ((window_height - 140.0) * 0.58).clamp(RESP_SCROLL_MAX_H, RESP_SCROLL_ADAPTIVE_CAP_H)
+}
+
+pub(super) fn compute_response_viewport_height_with_max(total_rows: usize, max_h: f32) -> f32 {
+    let min_h = JSON_ROW_HEIGHT + RESP_BOX_VPAD;
+    ((total_rows as f32) * JSON_ROW_HEIGHT + RESP_BOX_VPAD).clamp(min_h, max_h.max(min_h))
+}
+
+#[cfg(test)]
 pub(super) fn compute_response_viewport_height(total_rows: usize) -> f32 {
-    ((total_rows as f32) * JSON_ROW_HEIGHT + RESP_BOX_VPAD)
-        .clamp(JSON_ROW_HEIGHT + RESP_BOX_VPAD, RESP_SCROLL_MAX_H)
+    compute_response_viewport_height_with_max(total_rows, RESP_SCROLL_MAX_H)
 }
 
 pub(super) fn format_timestamp_hms(ms: i64, tz_offset_ms: i32) -> String {
@@ -451,5 +470,50 @@ mod tests {
             JSON_ROW_HEIGHT + RESP_BOX_VPAD
         );
         assert_eq!(compute_response_viewport_height(500), RESP_SCROLL_MAX_H);
+        assert_eq!(
+            compute_adaptive_response_max_height(600.0),
+            RESP_SCROLL_MAX_H
+        );
+        assert!(compute_adaptive_response_max_height(900.0) > RESP_SCROLL_MAX_H);
+        assert_eq!(
+            compute_adaptive_response_max_height(1400.0),
+            RESP_SCROLL_ADAPTIVE_CAP_H
+        );
+        assert_eq!(
+            compute_response_viewport_height_with_max(500, RESP_SCROLL_ADAPTIVE_CAP_H),
+            RESP_SCROLL_ADAPTIVE_CAP_H
+        );
+    }
+
+    #[test]
+    fn json_tree_key_and_container_formatting_has_no_leading_space_before_colon() {
+        let (lit, sep) = format_json_key_literal_parts("\"data\"");
+        assert_eq!(format!("{lit}{sep}"), "\"data\": ");
+        assert!(!sep.starts_with(' '));
+
+        let open_aria = format_json_container_aria(Some("\"data\""), "{", None);
+        assert_eq!(open_aria, "JSON 节点 \"data\": {");
+        assert!(!open_aria.contains("\" :"));
+
+        let collapsed_aria =
+            format_json_container_aria(Some("\"items\""), "[", Some(("3 items", "]")));
+        assert_eq!(collapsed_aria, "JSON 节点 \"items\": [ 3 items ]");
+        assert!(!collapsed_aria.contains("\" :"));
+        assert_eq!(
+            format_json_container_aria(None, "{", Some(("4 keys", "}"))),
+            "JSON 节点 { 4 keys }"
+        );
+    }
+
+    #[test]
+    fn json_tape_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
+        let tape = JsonTape::parse(Arc::from(
+            r#"{"str":"hello \"world\"","num":42.50,"flag":true,"nil":null}"#,
+        ))
+        .expect("valid json");
+        assert_eq!(tape.primitive_copy_value(1), "hello \"world\"");
+        assert_eq!(tape.primitive_copy_value(2), "42.50");
+        assert_eq!(tape.primitive_copy_value(3), "true");
+        assert_eq!(tape.primitive_copy_value(4), "null");
     }
 }

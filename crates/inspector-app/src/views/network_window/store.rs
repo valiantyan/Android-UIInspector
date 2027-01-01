@@ -278,7 +278,6 @@ pub(super) enum ResponseCacheLookup {
 
 pub(super) struct SyncOutcome {
     pub(super) display_rows: Vec<DisplayRow>,
-    pub(super) hidden_new_count: usize,
     pub(super) match_count: usize,
     pub(super) current_match_pos: Option<usize>,
     pub(super) active_row_idx: Option<usize>,
@@ -290,7 +289,7 @@ pub(super) struct SyncOutcome {
 }
 
 /// Pure Rust state and cache lifecycle owner for `NetworkWindowView`.
-/// Enforces session-epoch resets, external-clear Pin release, and symmetric ring-buffer eviction
+/// Enforces session-epoch resets, eviction-safe sticky pin retention, and symmetric ring-buffer
 /// pruning without depending on GPUI windows or contexts.
 pub(super) struct NetworkWindowStore {
     last_network_epoch: Option<u64>,
@@ -310,10 +309,11 @@ pub(super) struct NetworkWindowStore {
     pub(super) expanded_json_nodes: HashMap<u64, HashSet<u32>>,
     /// Per-request generation counter bumped whenever JSON expand/collapse changes.
     pub(super) json_expand_gens: HashMap<u64, u64>,
-    /// When set, the visible request list is frozen to `frozen_records` so live incoming
-    /// requests never shift or flicker the user's current position.
-    pub(super) pinned_request_id: Option<u64>,
-    pub(super) frozen_records: Vec<Arc<NetworkRecord>>,
+    /// Single pinned request anchored in the sticky top dock (protected from ring-buffer eviction
+    /// while live traffic continues streaming into the lower list).
+    pub(super) pinned_record: Option<Arc<NetworkRecord>>,
+    /// Whether compact cURL is expanded inside the sticky top dock.
+    pub(super) pinned_curl_open: bool,
     rendered_row_ids: Vec<u64>,
     dirty_list_ids: HashSet<u64>,
     pub(super) resp_cache: HashMap<u64, CachedResponseEntry>,
@@ -339,8 +339,8 @@ impl Default for NetworkWindowStore {
             expanded_header_ids: HashSet::new(),
             expanded_json_nodes: HashMap::new(),
             json_expand_gens: HashMap::new(),
-            pinned_request_id: None,
-            frozen_records: Vec::new(),
+            pinned_record: None,
+            pinned_curl_open: false,
             rendered_row_ids: Vec::new(),
             dirty_list_ids: HashSet::new(),
             resp_cache: HashMap::new(),
@@ -354,9 +354,12 @@ impl Default for NetworkWindowStore {
 }
 
 impl NetworkWindowStore {
+    pub(super) fn pinned_request_id(&self) -> Option<u64> {
+        self.pinned_record.as_ref().map(|r| r.request_id)
+    }
+
     fn has_transient_state(&self) -> bool {
-        self.pinned_request_id.is_some()
-            || !self.frozen_records.is_empty()
+        self.pinned_record.is_some()
             || !self.expanded_curl_ids.is_empty()
             || !self.expanded_resp_ids.is_empty()
             || !self.expanded_header_ids.is_empty()
@@ -373,8 +376,8 @@ impl NetworkWindowStore {
         self.expanded_header_ids.clear();
         self.expanded_json_nodes.clear();
         self.json_expand_gens.clear();
-        self.pinned_request_id = None;
-        self.frozen_records.clear();
+        self.pinned_record = None;
+        self.pinned_curl_open = false;
         self.rendered_row_ids.clear();
         self.dirty_list_ids.clear();
         self.resp_cache.clear();
@@ -407,12 +410,12 @@ impl NetworkWindowStore {
         self.method_filter != MethodFilter::All
             || self.only_failed
             || (search_active && self.only_matches)
-            || self.pinned_request_id.is_some()
+            || self.pinned_record.is_some()
     }
 
     pub(super) fn visible_filter_summary(&self) -> String {
         let mut parts = Vec::new();
-        if self.pinned_request_id.is_some() {
+        if self.pinned_record.is_some() {
             parts.push("已固定".to_string());
         }
         if self.method_filter != MethodFilter::All {
@@ -436,12 +439,6 @@ impl NetworkWindowStore {
         &self,
         live_records: &[Arc<NetworkRecord>],
     ) -> Vec<Arc<NetworkRecord>> {
-        let frozen_slice = if self.pinned_request_id.is_some() && !self.frozen_records.is_empty() {
-            Some(self.frozen_records.as_slice())
-        } else {
-            None
-        };
-        let (source_records, _) = resolve_source_records(live_records, frozen_slice);
         let query = self.search_text.trim();
         let search_active = !query.is_empty();
         let query_tokens: Vec<String> = query
@@ -450,8 +447,8 @@ impl NetworkWindowStore {
             .filter(|t| !t.is_empty())
             .collect();
 
-        source_records
-            .into_iter()
+        let mut out: Vec<Arc<NetworkRecord>> = live_records
+            .iter()
             .filter(|rec| {
                 if !self.method_filter.matches(&rec.method) {
                     return false;
@@ -467,12 +464,21 @@ impl NetworkWindowStore {
                 }
                 true
             })
-            .collect()
+            .cloned()
+            .collect();
+        if let Some(pinned) = &self.pinned_record
+            && !out.iter().any(|r| r.request_id == pinned.request_id)
+            && !search_active
+            && self.method_filter == MethodFilter::All
+            && !self.only_failed
+        {
+            out.insert(0, pinned.clone());
+        }
+        out
     }
 
-    /// Single truth entry point reconciling local caches, Pin Freeze, and filter state with
-    /// the current `network_epoch` (incremented only on session switch or explicit clear — NOT
-    /// on target crash/disconnect) and live ring buffer.
+    /// Single truth entry point reconciling local caches, eviction-safe sticky pin, and live
+    /// request stream with `network_epoch`.
     pub(super) fn sync(
         &mut self,
         network_epoch: u64,
@@ -493,7 +499,6 @@ impl NetworkWindowStore {
             if live_records.is_empty() {
                 return SyncOutcome {
                     display_rows: Vec::new(),
-                    hidden_new_count: 0,
                     match_count: 0,
                     current_match_pos: None,
                     active_row_idx: None,
@@ -506,29 +511,20 @@ impl NetworkWindowStore {
             }
         }
 
-        // Build active ID set from live records plus pinned frozen snapshot (if still valid).
+        // Refresh the pinned record in place when an in-flight/delta update arrives in live_records,
+        // while keeping it alive even if evicted from the 500-item / 32MB ring buffer.
         let mut active_ids: HashSet<u64> = live_records.iter().map(|r| r.request_id).collect();
-        if let Some(pin_id) = self.pinned_request_id {
-            if !active_ids.contains(&pin_id)
-                && !self.frozen_records.iter().any(|r| r.request_id == pin_id)
+        if let Some(pinned) = &self.pinned_record {
+            let pin_id = pinned.request_id;
+            if let Some(latest) = live_records.iter().find(|r| r.request_id == pin_id)
+                && !Arc::ptr_eq(pinned, latest)
             {
-                self.pinned_request_id = None;
-                self.frozen_records.clear();
-            } else {
-                for r in &self.frozen_records {
-                    active_ids.insert(r.request_id);
-                }
+                self.pinned_record = Some(latest.clone());
             }
+            active_ids.insert(pin_id);
         }
 
         let evicted_ids = self.prune_inactive(&active_ids);
-
-        let frozen_slice = if self.pinned_request_id.is_some() && !self.frozen_records.is_empty() {
-            Some(self.frozen_records.as_slice())
-        } else {
-            None
-        };
-        let (source_records, hidden_new_count) = resolve_source_records(live_records, frozen_slice);
 
         let query = self.search_text.trim();
         let search_active = !query.is_empty();
@@ -538,16 +534,16 @@ impl NetworkWindowStore {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let mut display_rows = Vec::with_capacity(source_records.len());
+        let mut display_rows = Vec::with_capacity(live_records.len());
         let mut match_row_indices = Vec::new();
-        for rec in source_records {
+        for rec in live_records {
             if !self.method_filter.matches(&rec.method) {
                 continue;
             }
-            if self.only_failed && classify_outcome(&rec) != RecordOutcome::Failed {
+            if self.only_failed && classify_outcome(rec) != RecordOutcome::Failed {
                 continue;
             }
-            let matched = search_active && matches_network_url_tokens(&rec, &query_tokens);
+            let matched = search_active && matches_network_url_tokens(rec, &query_tokens);
             if search_active && self.only_matches && !matched {
                 continue;
             }
@@ -558,7 +554,7 @@ impl NetworkWindowStore {
                 ord
             });
             display_rows.push(DisplayRow {
-                rec,
+                rec: rec.clone(),
                 is_match: matched,
                 match_ordinal,
             });
@@ -591,7 +587,6 @@ impl NetworkWindowStore {
 
         SyncOutcome {
             display_rows,
-            hidden_new_count,
             match_count,
             current_match_pos,
             active_row_idx,
@@ -716,29 +711,27 @@ impl NetworkWindowStore {
         self.bump_json_expand_gen(request_id);
     }
 
-    /// Pins or unpins `request_id`. Pinning suppresses a redundant bottom toast because the top
-    /// pin banner already communicates pinned status; unpinning returns a toast generation ID so
-    /// the caller can auto-dismiss the confirmation after 3 seconds.
-    pub(super) fn toggle_pin(
-        &mut self,
-        request_id: u64,
-        snapshot: Vec<Arc<NetworkRecord>>,
-    ) -> Option<u64> {
-        if self.pinned_request_id == Some(request_id) {
+    /// Pins `rec` to the sticky top dock (replacing any prior pinned item) or unpins if already
+    /// pinned. Suppresses redundant bottom toast on pin because the sticky dock makes pinned state
+    /// immediately visible; unpinning returns a toast generation ID for 3-second auto-dismiss.
+    pub(super) fn toggle_pin(&mut self, rec: Arc<NetworkRecord>) -> Option<u64> {
+        if self.pinned_request_id() == Some(rec.request_id) {
             return Some(self.unpin());
         }
-        if self.pinned_request_id.is_none() {
-            self.frozen_records = snapshot;
-        }
-        self.pinned_request_id = Some(request_id);
+        self.pinned_record = Some(rec);
+        self.pinned_curl_open = false;
         self.toast.clear();
         None
     }
 
     pub(super) fn unpin(&mut self) -> u64 {
-        self.pinned_request_id = None;
-        self.frozen_records.clear();
-        self.set_toast("已取消固定，列表已恢复实时同步", ToastTone::Info)
+        self.pinned_record = None;
+        self.pinned_curl_open = false;
+        self.set_toast("已取消固定", ToastTone::Info)
+    }
+
+    pub(super) fn toggle_pinned_curl(&mut self) {
+        self.pinned_curl_open = !self.pinned_curl_open;
     }
 
     pub(super) fn take_dirty_list_ids(&mut self) -> HashSet<u64> {
@@ -919,36 +912,6 @@ pub(super) fn parse_response_body(
     }
 }
 
-/// Resolves the records to display and how many newer live records are buffered in the background.
-/// While pinned, keeps the frozen snapshot order untouched (zero list shift) while refreshing any
-/// in-flight record whose response completed after pinning.
-pub(super) fn resolve_source_records(
-    live: &[Arc<NetworkRecord>],
-    frozen: Option<&[Arc<NetworkRecord>]>,
-) -> (Vec<Arc<NetworkRecord>>, usize) {
-    let Some(frozen_slice) = frozen else {
-        return (live.to_vec(), 0);
-    };
-    let live_by_id: HashMap<u64, &Arc<NetworkRecord>> =
-        live.iter().map(|r| (r.request_id, r)).collect();
-    let mut frozen_ids = HashSet::with_capacity(frozen_slice.len());
-    let resolved: Vec<Arc<NetworkRecord>> = frozen_slice
-        .iter()
-        .map(|snap| {
-            frozen_ids.insert(snap.request_id);
-            live_by_id
-                .get(&snap.request_id)
-                .map(|latest| (*latest).clone())
-                .unwrap_or_else(|| snap.clone())
-        })
-        .collect();
-    let hidden_new_count = live
-        .iter()
-        .filter(|r| !frozen_ids.contains(&r.request_id))
-        .count();
-    (resolved, hidden_new_count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -988,37 +951,58 @@ mod tests {
     }
 
     #[test]
-    fn pin_freeze_keeps_order_stable_counts_hidden_new_records_and_updates_inflight_in_place() {
-        let mut r2 = (*sample_rec(2, "https://api.example.com/v2")).clone();
-        r2.state = NetworkState::Pending;
-        r2.status_code = None;
-        r2.response_body = None;
+    fn sticky_pin_streams_live_lower_list_updates_inflight_and_survives_ring_buffer_eviction() {
+        let mut store = NetworkWindowStore::default();
+        let mut r2_pending = (*sample_rec(2, "https://api.example.com/v2")).clone();
+        r2_pending.state = NetworkState::Pending;
+        r2_pending.status_code = None;
+        r2_pending.response_body = None;
+        let r2_pending = Arc::new(r2_pending);
         let r1 = sample_rec(1, "https://api.example.com/v1");
-        let frozen = vec![Arc::new(r2.clone()), r1.clone()];
+        let _ = store.sync(1, &[r2_pending.clone(), r1.clone()]);
 
-        let mut r2_done = r2;
-        r2_done.state = NetworkState::Completed;
+        // Pin r2 while Pending: suppresses duplicate bottom toast
+        assert!(store.toggle_pin(r2_pending).is_none());
+        assert_eq!(store.pinned_request_id(), Some(2));
+        assert!(store.toast.text().is_none());
+
+        // Live stream continues updating below AND refreshes pinned Pending record in place
+        let mut r2_done = (*sample_rec(2, "https://api.example.com/v2")).clone();
         r2_done.status_code = Some(200);
         r2_done.response_body = Some(r#"{"ok":true}"#.into());
-        let live = vec![
-            sample_rec(4, "https://api.example.com/v4"),
-            sample_rec(3, "https://api.example.com/v3"),
-            Arc::new(r2_done),
-            r1,
-        ];
-
-        let (resolved, hidden_new) = resolve_source_records(&live, Some(&frozen));
-        assert_eq!(hidden_new, 2);
+        let r2_done = Arc::new(r2_done);
+        let r3 = sample_rec(3, "https://api.example.com/v3");
+        let r4 = sample_rec(4, "https://api.example.com/v4");
+        let out = store.sync(1, &[r4.clone(), r3.clone(), r2_done, r1]);
         assert_eq!(
-            resolved.iter().map(|r| r.request_id).collect::<Vec<_>>(),
-            vec![2, 1]
+            out.display_rows
+                .iter()
+                .map(|r| r.rec.request_id)
+                .collect::<Vec<_>>(),
+            vec![4, 3, 2, 1]
         );
-        assert_eq!(resolved[0].status_code, Some(200));
-        assert_eq!(resolved[0].response_body.as_deref(), Some(r#"{"ok":true}"#));
+        let pinned_now = store.pinned_record.clone().unwrap();
+        assert_eq!(pinned_now.status_code, Some(200));
+        assert_eq!(pinned_now.response_body.as_deref(), Some(r#"{"ok":true}"#));
+        let _ = store.prepare_cached_response(&pinned_now);
+
+        // Ring buffer evicts r2 & r1 -> pinned r2 and its cache STILL survive in the sticky dock!
+        let r5 = sample_rec(5, "https://api.example.com/v5");
+        let out_evict = store.sync(1, &[r5.clone(), r4.clone(), r3.clone()]);
+        assert_eq!(store.pinned_request_id(), Some(2));
+        assert!(store.resp_cache.contains_key(&2));
+        assert!(!out_evict.evicted_ids.contains(&2));
+
+        // Pinning a different request replaces the single pinned slot cleanly
+        assert!(store.toggle_pin(r5).is_none());
+        assert_eq!(store.pinned_request_id(), Some(5));
+        assert!(store.unpin() > 0);
+        assert_eq!(store.pinned_request_id(), None);
+        assert_eq!(store.toast.text(), Some("已取消固定"));
     }
 
     #[test]
-    fn session_gen_change_resets_caches_expanded_state_and_pin_freeze() {
+    fn session_gen_change_resets_caches_expanded_state_and_sticky_pin() {
         let mut store = NetworkWindowStore::default();
         let r1 = sample_rec(1, "https://api.example.com/v1");
         let live1 = vec![r1.clone()];
@@ -1030,13 +1014,12 @@ mod tests {
         store.toggle_json_node(1, 0);
         store.ensure_cached_curl(&r1);
         let _ = store.prepare_cached_response(&r1);
-        store.toggle_pin(1, live1);
+        store.toggle_pin(r1);
 
         let r2 = sample_rec(2, "https://api.example.com/v2");
         let out = store.sync(2, &[r2]);
         assert!(out.reset_all_scroll_handles);
         assert_eq!(out.list_action, ListSyncAction::Reset);
-        // Even on a new epoch, non-empty live records MUST still populate display_rows (never blank!).
         assert_eq!(out.display_rows.len(), 1);
         assert_eq!(out.display_rows[0].rec.request_id, 2);
         assert!(store.resp_cache.is_empty());
@@ -1046,8 +1029,7 @@ mod tests {
         assert!(store.expanded_header_ids.is_empty());
         assert!(store.expanded_json_nodes.is_empty());
         assert!(store.json_expand_gens.is_empty());
-        assert_eq!(store.pinned_request_id, None);
-        assert!(store.frozen_records.is_empty());
+        assert_eq!(store.pinned_request_id(), None);
     }
 
     #[test]
@@ -1064,7 +1046,6 @@ mod tests {
         store.ensure_cached_curl(&r2);
         let _ = store.prepare_cached_response(&r2);
 
-        // Target app crashes/disconnects: `network_session_epoch` stays 10 and live buffer is intact
         let out_after_crash = store.sync(10, &live);
         assert!(!out_after_crash.reset_all_scroll_handles);
         assert_eq!(out_after_crash.display_rows.len(), 2);
@@ -1074,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn external_clear_drops_pin_freeze_and_caches() {
+    fn external_clear_drops_sticky_pin_and_caches() {
         let mut store = NetworkWindowStore::default();
         let r1 = sample_rec(1, "https://api.example.com/v1");
         let live = vec![r1.clone()];
@@ -1083,13 +1064,12 @@ mod tests {
         store.toggle_curl(1);
         store.ensure_cached_curl(&r1);
         let _ = store.prepare_cached_response(&r1);
-        store.toggle_pin(1, live);
+        store.toggle_pin(r1);
 
         let out = store.sync(1, &[]);
         assert!(out.reset_all_scroll_handles);
         assert!(out.display_rows.is_empty());
-        assert_eq!(store.pinned_request_id, None);
-        assert!(store.frozen_records.is_empty());
+        assert_eq!(store.pinned_request_id(), None);
         assert!(store.resp_cache.is_empty());
         assert!(store.curl_cache.is_empty());
     }
@@ -1111,7 +1091,6 @@ mod tests {
             let _ = store.prepare_cached_response(rec);
         }
 
-        // Request 1 evicted from live ring buffer (unpinned).
         let out = store.sync(1, &[r3, r2]);
         assert!(!out.reset_all_scroll_handles);
         assert_eq!(out.evicted_ids, vec![1]);
@@ -1123,7 +1102,6 @@ mod tests {
         assert!(!store.expanded_json_nodes.contains_key(&1));
         assert!(!store.json_expand_gens.contains_key(&1));
 
-        // Active request 2 remains completely intact.
         assert!(store.resp_cache.contains_key(&2));
         assert!(store.curl_cache.contains_key(&2));
         assert!(store.expanded_curl_ids.contains(&2));
@@ -1134,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_export_records_respect_method_search_only_matches_and_pin_freeze() {
+    fn visible_export_records_respect_method_search_only_matches_and_sticky_pin() {
         let mut store = NetworkWindowStore::default();
         let mut r3 = (*sample_rec(3, "https://api.example.com/messages/unread")).clone();
         r3.method = "GET".into();
@@ -1150,7 +1128,6 @@ mod tests {
         assert!(!store.is_view_filtered_or_pinned());
         assert_eq!(store.current_visible_records(&live).len(), 3);
 
-        // Method filter + search with only_matches=true
         store.method_filter = MethodFilter::Get;
         store.search_text = "messages".into();
         store.only_matches = true;
@@ -1160,25 +1137,25 @@ mod tests {
         assert_eq!(visible[0].request_id, 3);
         assert_eq!(store.visible_filter_summary(), "GET · 匹配\"messages\"");
 
-        // Pin freeze holds snapshot order even after newer live records arrive
         store.method_filter = MethodFilter::All;
         store.search_text.clear();
         store.only_matches = false;
-        store.toggle_pin(1, vec![r2.clone(), r1.clone()]);
+        store.toggle_pin(r1.clone());
         assert!(store.is_view_filtered_or_pinned());
+        assert_eq!(store.visible_filter_summary(), "已固定");
         let pinned_visible = store.current_visible_records(&live);
         assert_eq!(
             pinned_visible
                 .iter()
                 .map(|r| r.request_id)
                 .collect::<Vec<_>>(),
-            vec![2, 1]
+            vec![3, 2, 1]
         );
-
-        // Pinning suppresses duplicate bottom toast (top pin banner already indicates pinned state)
+        // Even if pinned r1 is evicted from live_records, unfiltered export retains it
+        let with_evicted_pin = store.current_visible_records(&[r3, r2]);
+        assert_eq!(with_evicted_pin[0].request_id, 1);
         assert!(store.toast.text().is_none());
 
-        // Export success toast & reset cleanup
         store.show_export_menu = true;
         store.set_export_success_toast("ok".into(), PathBuf::from("/tmp/out.json"));
         assert!(store.last_export_path.is_some());
@@ -1244,9 +1221,9 @@ mod tests {
                 assert!(rows[0].is_first_line);
                 // Viewport height is clamped so uniform_list only paints constant ~15 visible DOM rows
                 let total_rows = rows.len() + usize::from(truncated);
-                let vp_h = super::super::response_view::compute_curl_viewport_height(total_rows);
+                let vp_h = super::super::json_tree::compute_curl_viewport_height(total_rows);
                 let visible_dom_rows =
-                    (vp_h / super::super::response_view::CURL_ROW_HEIGHT).ceil() as usize;
+                    (vp_h / super::super::json_tree::CURL_ROW_HEIGHT).ceil() as usize;
                 assert!(
                     visible_dom_rows <= 20,
                     "visible DOM rows must stay constant O(1), got {visible_dom_rows}"

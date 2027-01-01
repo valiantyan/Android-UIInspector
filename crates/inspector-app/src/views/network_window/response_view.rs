@@ -3,8 +3,9 @@ use super::json_tape::{
     JsonNodeKind, JsonTape, VisibleRowKind, VisibleTapeRow, format_json_string_display,
 };
 use super::json_tree::{
-    JSON_ROW_HEIGHT, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES, compute_nested_scroll_decision,
-    compute_response_viewport_height, container_delims, container_summary,
+    CURL_ROW_HEIGHT, JSON_ROW_HEIGHT, MAX_JSON_TREE_ROWS, MAX_PLAIN_DISPLAY_LINES,
+    compute_curl_viewport_height, compute_nested_scroll_decision,
+    compute_response_viewport_height_with_max, container_delims, container_summary,
     format_json_container_aria, format_json_key_literal_parts, truncate_aria_copy_preview,
 };
 use super::store::{CachedCurlPreview, CachedResponseBody, CurlPreviewRow};
@@ -17,15 +18,6 @@ use gpui::{
 };
 use inspector_protocol::{CurlDisplayLine, NetworkRecord, format_byte_size};
 use std::sync::Arc;
-
-pub(super) const CURL_ROW_HEIGHT: f32 = 18.0;
-const CURL_SCROLL_MAX_H: f32 = 260.0;
-const CURL_BOX_VPAD: f32 = 12.0;
-
-pub(super) fn compute_curl_viewport_height(total_rows: usize) -> f32 {
-    ((total_rows as f32) * CURL_ROW_HEIGHT + CURL_BOX_VPAD)
-        .clamp(CURL_ROW_HEIGHT + CURL_BOX_VPAD, CURL_SCROLL_MAX_H)
-}
 
 fn handle_nested_scroll_event(
     handle: &UniformListScrollHandle,
@@ -171,11 +163,12 @@ fn render_curl_compact_lines(p: GlassPalette, lines: &[CurlDisplayLine]) -> Vec<
 
 pub(super) fn render_curl_syntax_block(
     p: GlassPalette,
+    id_prefix: &'static str,
     preview: &CachedCurlPreview,
     curl_handle: Option<UniformListScrollHandle>,
     req_id: u64,
 ) -> AnyElement {
-    let region_id = SharedString::from(format!("net-curl-code-{req_id}"));
+    let region_id = SharedString::from(format!("{id_prefix}-curl-code-{req_id}"));
     match preview {
         CachedCurlPreview::Compact(lines) => div()
             .id(region_id.clone())
@@ -223,7 +216,7 @@ pub(super) fn render_curl_syntax_block(
                 })
                 .child(
                     uniform_list(
-                        SharedString::from(format!("net-curl-scroll-{req_id}")),
+                        SharedString::from(format!("{id_prefix}-curl-scroll-{req_id}")),
                         total_rows,
                         move |range, _window, _cx| {
                             range
@@ -282,8 +275,15 @@ fn render_json_key_prefix(p: GlassPalette, key_literal: &str) -> gpui::Div {
         )
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ResponseHeightMode {
+    FixedMax(f32),
+    FillParent,
+}
+
 fn render_json_tree_row(
     p: GlassPalette,
+    id_prefix: &'static str,
     req_id: u64,
     row_idx: usize,
     row: VisibleTapeRow,
@@ -309,7 +309,7 @@ fn render_json_tree_row(
             let summary = container_summary(node.kind(), node.child_count());
             let aria_name =
                 format_json_container_aria(key_lit, open_delim, Some((&summary, close_delim)));
-            let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
+            let node_id = SharedString::from(format!("{id_prefix}-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
                 .role(Role::Button)
@@ -369,7 +369,7 @@ fn render_json_tree_row(
         VisibleRowKind::OpenContainer => {
             let (open_delim, _, _) = container_delims(node.kind());
             let aria_name = format_json_container_aria(key_lit, open_delim, None);
-            let node_id = SharedString::from(format!("net-json-node-{req_id}-{row_idx}"));
+            let node_id = SharedString::from(format!("{id_prefix}-json-node-{req_id}-{row_idx}"));
             div()
                 .id(node_id.clone())
                 .role(Role::Button)
@@ -452,7 +452,7 @@ fn render_json_tree_row(
                 truncate_aria_copy_preview(&tape.primitive_copy_value(node_idx))
             };
             let tape_for_copy = tape.clone();
-            let leaf_id = SharedString::from(format!("net-json-leaf-{req_id}-{row_idx}"));
+            let leaf_id = SharedString::from(format!("{id_prefix}-json-leaf-{req_id}-{row_idx}"));
             let val_el = match node.kind() {
                 JsonNodeKind::Null => div()
                     .flex_shrink_0()
@@ -515,55 +515,64 @@ fn render_json_tree_row(
 
 /// Shared virtualized response scroller for both JSON trees and plain-text lines.
 /// Deliberately avoids `.occlude()` and hands off edge scroll deltas to the outer request list (ADR-0005).
+#[allow(clippy::too_many_arguments)]
 fn render_virtual_response_scroller(
     p: GlassPalette,
+    id_prefix: &'static str,
     req_id: u64,
     total_rows: usize,
     widest_idx: usize,
+    height_mode: ResponseHeightMode,
     resp_handle: UniformListScrollHandle,
     render_row: impl Fn(usize) -> AnyElement + 'static,
 ) -> AnyElement {
-    let viewport_h = compute_response_viewport_height(total_rows);
     let scroll_handle_for_wheel = resp_handle.clone();
-
-    div()
-        .id(SharedString::from(format!("net-resp-body-wrap-{req_id}")))
+    let wrap_id = SharedString::from(format!("{id_prefix}-resp-body-wrap-{req_id}"));
+    let mut wrap = div()
+        .id(wrap_id.clone())
         .role(Role::Region)
-        .accessibility_id(SharedString::from(format!("net-resp-body-wrap-{req_id}")))
+        .accessibility_id(wrap_id)
         .aria_label("响应内容滚动区")
         .relative()
-        .flex_shrink_0()
         .w_full()
-        .h(px(viewport_h))
         .rounded(px(8.0))
         .bg(p.input_bg)
         .border_1()
         .border_color(p.border_hairline)
-        .overflow_hidden()
-        .on_scroll(move |ev, window, cx| {
-            if handle_nested_scroll_event(&scroll_handle_for_wheel, ev, window) {
-                cx.stop_propagation();
-            }
-        })
-        .child(
-            uniform_list(
-                SharedString::from(format!("net-resp-scroll-{req_id}")),
-                total_rows,
-                move |range, _window, _cx| range.map(&render_row).collect(),
-            )
-            .size_full()
-            .py_2()
-            .pl_2p5()
-            .pr_4()
-            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .with_width_from_item(Some(widest_idx))
-            .track_scroll(&resp_handle)
-            .font_family(MONO_FONT)
-            .text_xs()
-            .text_color(p.text_primary),
+        .overflow_hidden();
+    wrap = match height_mode {
+        ResponseHeightMode::FixedMax(max_h) => {
+            wrap.flex_shrink_0()
+                .h(px(compute_response_viewport_height_with_max(
+                    total_rows, max_h,
+                )))
+        }
+        ResponseHeightMode::FillParent => wrap.flex_1().min_h(px(72.0)),
+    };
+    wrap.on_scroll(move |ev, window, cx| {
+        if handle_nested_scroll_event(&scroll_handle_for_wheel, ev, window) {
+            cx.stop_propagation();
+        }
+    })
+    .child(
+        uniform_list(
+            SharedString::from(format!("{id_prefix}-resp-scroll-{req_id}")),
+            total_rows,
+            move |range, _window, _cx| range.map(&render_row).collect(),
         )
-        .scrollbar(&resp_handle, ScrollbarAxis::Both)
-        .into_any_element()
+        .size_full()
+        .py_2()
+        .pl_2p5()
+        .pr_4()
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(Some(widest_idx))
+        .track_scroll(&resp_handle)
+        .font_family(MONO_FONT)
+        .text_xs()
+        .text_color(p.text_primary),
+    )
+    .scrollbar(&resp_handle, ScrollbarAxis::Both)
+    .into_any_element()
 }
 
 fn render_truncation_row(p: GlassPalette, msg: String, padded: bool) -> AnyElement {
@@ -579,12 +588,15 @@ fn render_truncation_row(p: GlassPalette, msg: String, padded: bool) -> AnyEleme
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_response_drawer(
     p: GlassPalette,
     rec: &Arc<NetworkRecord>,
     resp_body: &CachedResponseBody,
     resp_handle: UniformListScrollHandle,
     headers_open: bool,
+    height_mode: ResponseHeightMode,
+    id_prefix: &'static str,
     view_entity: Entity<NetworkWindowView>,
 ) -> AnyElement {
     let req_id = rec.request_id;
@@ -634,9 +646,13 @@ pub(super) fn render_response_drawer(
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .id(SharedString::from(format!(
+                        "btn-copy-{id_prefix}-err-{req_id}"
+                    )))
                     .role(Role::Button)
-                    .accessibility_id(SharedString::from(format!("btn-copy-net-err-{req_id}")))
+                    .accessibility_id(SharedString::from(format!(
+                        "btn-copy-{id_prefix}-err-{req_id}"
+                    )))
                     .aria_label("复制错误")
                     .flex_shrink_0()
                     .px_2()
@@ -690,14 +706,17 @@ pub(super) fn render_response_drawer(
                 let view_for_rows = view_entity;
                 render_virtual_response_scroller(
                     p,
+                    id_prefix,
                     req_id,
                     total_rows,
                     *widest_idx,
+                    height_mode,
                     resp_handle,
                     move |idx| {
                         if let Some(&row) = rows_for_list.get(idx) {
                             render_json_tree_row(
                                 p,
+                                id_prefix,
                                 req_id,
                                 idx,
                                 row,
@@ -727,9 +746,11 @@ pub(super) fn render_response_drawer(
                 let ranges_for_list = line_ranges.clone();
                 render_virtual_response_scroller(
                     p,
+                    id_prefix,
                     req_id,
                     total_rows,
                     *widest_idx,
+                    height_mode,
                     resp_handle,
                     move |idx| {
                         if let Some(&(start, end)) = ranges_for_list.get(idx) {
@@ -767,14 +788,14 @@ pub(super) fn render_response_drawer(
         }
     };
 
-    div()
-        .id(SharedString::from(format!("net-resp-panel-{req_id}")))
+    let fill_parent = matches!(height_mode, ResponseHeightMode::FillParent);
+    let panel_id = SharedString::from(format!("{id_prefix}-resp-panel-{req_id}"));
+    let heading_id = SharedString::from(format!("{id_prefix}-resp-heading-{req_id}"));
+    let mut panel = div()
+        .id(panel_id.clone())
         .role(Role::Region)
-        .accessibility_id(SharedString::from(format!("net-resp-panel-{req_id}")))
+        .accessibility_id(panel_id)
         .aria_label("响应结果")
-        .flex_shrink_0()
-        .mx_3()
-        .mb_3()
         .p_2p5()
         .rounded(px(GlassRadius::MD))
         .bg(p.subcard_bg)
@@ -783,9 +804,16 @@ pub(super) fn render_response_drawer(
         .flex()
         .flex_col()
         .gap_2()
-        .text_size(px(GlassType::BODY))
+        .text_size(px(GlassType::BODY));
+    panel = if fill_parent {
+        panel.flex_1().min_h(px(0.0)).w_full()
+    } else {
+        panel.flex_shrink_0().mx_3().mb_3()
+    };
+    panel
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -799,11 +827,9 @@ pub(super) fn render_response_drawer(
                         .gap_3()
                         .child(
                             div()
-                                .id(SharedString::from(format!("net-resp-heading-{req_id}")))
+                                .id(heading_id.clone())
                                 .role(Role::Heading)
-                                .accessibility_id(SharedString::from(format!(
-                                    "net-resp-heading-{req_id}"
-                                )))
+                                .accessibility_id(heading_id)
                                 .aria_label("响应结果")
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
@@ -811,7 +837,9 @@ pub(super) fn render_response_drawer(
                         )
                         .children((resp_header_count > 0).then(|| {
                             div()
-                                .id(SharedString::from(format!("btn-net-headers-{req_id}")))
+                                .id(SharedString::from(format!(
+                                    "btn-{id_prefix}-headers-{req_id}"
+                                )))
                                 .cursor_pointer()
                                 .text_color(p.accent_text)
                                 .hover(move |s| s.text_color(p.text_primary))
@@ -834,11 +862,11 @@ pub(super) fn render_response_drawer(
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
-                                            "btn-net-json-expand-all-{req_id}"
+                                            "btn-{id_prefix}-json-expand-all-{req_id}"
                                         )))
                                         .role(Role::Button)
                                         .accessibility_id(SharedString::from(format!(
-                                            "btn-net-json-expand-all-{req_id}"
+                                            "btn-{id_prefix}-json-expand-all-{req_id}"
                                         )))
                                         .aria_label("全部展开")
                                         .cursor_pointer()
@@ -856,11 +884,11 @@ pub(super) fn render_response_drawer(
                                 .child(
                                     div()
                                         .id(SharedString::from(format!(
-                                            "btn-net-json-collapse-all-{req_id}"
+                                            "btn-{id_prefix}-json-collapse-all-{req_id}"
                                         )))
                                         .role(Role::Button)
                                         .accessibility_id(SharedString::from(format!(
-                                            "btn-net-json-collapse-all-{req_id}"
+                                            "btn-{id_prefix}-json-collapse-all-{req_id}"
                                         )))
                                         .aria_label("全部收起")
                                         .cursor_pointer()
@@ -878,9 +906,13 @@ pub(super) fn render_response_drawer(
                 )
                 .children(has_copyable_resp.then(|| {
                     div()
-                        .id(SharedString::from(format!("btn-copy-resp-{req_id}")))
+                        .id(SharedString::from(format!(
+                            "btn-copy-{id_prefix}-resp-{req_id}"
+                        )))
                         .role(Role::Button)
-                        .accessibility_id(SharedString::from(format!("btn-copy-resp-{req_id}")))
+                        .accessibility_id(SharedString::from(format!(
+                            "btn-copy-{id_prefix}-resp-{req_id}"
+                        )))
                         .aria_label("复制结果")
                         .px_2p5()
                         .py_0p5()
@@ -904,8 +936,13 @@ pub(super) fn render_response_drawer(
         .children((headers_open && !headers_text.is_empty()).then(|| {
             let headers_for_copy = headers_text.clone();
             div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-headers-wrap-{req_id}"
+                )))
                 .flex_shrink_0()
                 .w_full()
+                .max_h(px(140.0))
+                .overflow_y_scroll()
                 .p_2p5()
                 .rounded(px(8.0))
                 .bg(p.subcard_bg)
@@ -925,10 +962,12 @@ pub(super) fn render_response_drawer(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("btn-copy-net-headers-{req_id}")))
+                        .id(SharedString::from(format!(
+                            "btn-copy-{id_prefix}-headers-{req_id}"
+                        )))
                         .role(Role::Button)
                         .accessibility_id(SharedString::from(format!(
-                            "btn-copy-net-headers-{req_id}"
+                            "btn-copy-{id_prefix}-headers-{req_id}"
                         )))
                         .aria_label("复制 Headers")
                         .flex_shrink_0()
@@ -953,41 +992,4 @@ pub(super) fn render_response_drawer(
         }))
         .child(body_el)
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn json_tree_key_and_container_formatting_has_no_leading_space_before_colon() {
-        let (lit, sep) = format_json_key_literal_parts("\"data\"");
-        assert_eq!(format!("{lit}{sep}"), "\"data\": ");
-        assert!(!sep.starts_with(' '));
-
-        let open_aria = format_json_container_aria(Some("\"data\""), "{", None);
-        assert_eq!(open_aria, "JSON 节点 \"data\": {");
-        assert!(!open_aria.contains("\" :"));
-
-        let collapsed_aria =
-            format_json_container_aria(Some("\"items\""), "[", Some(("3 items", "]")));
-        assert_eq!(collapsed_aria, "JSON 节点 \"items\": [ 3 items ]");
-        assert!(!collapsed_aria.contains("\" :"));
-        assert_eq!(
-            format_json_container_aria(None, "{", Some(("4 keys", "}"))),
-            "JSON 节点 { 4 keys }"
-        );
-    }
-
-    #[test]
-    fn json_tape_primitive_copy_value_unquotes_strings_and_preserves_scalars() {
-        let tape = JsonTape::parse(Arc::from(
-            r#"{"str":"hello \"world\"","num":42.50,"flag":true,"nil":null}"#,
-        ))
-        .expect("valid json");
-        assert_eq!(tape.primitive_copy_value(1), "hello \"world\"");
-        assert_eq!(tape.primitive_copy_value(2), "42.50");
-        assert_eq!(tape.primitive_copy_value(3), "true");
-        assert_eq!(tape.primitive_copy_value(4), "null");
-    }
 }

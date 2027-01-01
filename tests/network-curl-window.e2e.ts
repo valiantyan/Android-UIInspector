@@ -91,12 +91,12 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     const capturedCount = await openNetworkWindowWithTraffic(app, desktop, screen, truth, 3);
     expect(capturedCount).toBeGreaterThanOrEqual(3);
 
-    // Act 1: Pin the top card so live traffic cannot push rows off screen
-    const firstPinBtn = screen.getByRole('button', '固定').first();
-    await expect(firstPinBtn).toBeVisible({ timeout: 10_000 });
-    await firstPinBtn.tap();
-    await expect(screen.getByTestId('net-pin-banner')).toBeVisible({ timeout: 10_000 });
-    await expect(screen.getByRole('button', '已固定').first()).toBeVisible();
+    // Act 1: Pause capture briefly to assert URL-only card collapse & copy cURL before pinning,
+    // then pin the top card into the sticky dock (which auto-expands its response pane).
+    await screen.getByTestId('btn-net-pause').tap();
+    await expect(screen.getByTestId('net-capture-status')).toContainText('已暂停', {
+      timeout: 10_000,
+    });
 
     const firstUrlCard = screen
       .getByRole('button', /^(GET|POST|PUT|DELETE|PATCH|HEAD)\s+https?:\/\//i)
@@ -127,7 +127,17 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     await firstUrlCard.tap();
     await expect(screen.getByRole('group', '完整 cURL')).toBeHidden({ timeout: 10_000 });
 
-    // Act 4: Filter to a JSON API endpoint while pinned and verify headers + collapsible JSON tree
+    // Pin top card -> sticky dock appears with auto-expanded response pane, then unpin before lower card JSON check
+    const firstPinBtn = screen.getByRole('button', '固定').first();
+    await expect(firstPinBtn).toBeVisible({ timeout: 10_000 });
+    await firstPinBtn.tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByTestId('net-pin-dock')).toBeVisible({ timeout: 10_000 });
+    await expect(screen.getByRole('button', '已固定').first()).toBeVisible();
+    await screen.getByTestId('btn-net-unpin-banner').tap();
+    await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
+
+    // Act 4: Filter to a JSON API endpoint and verify headers + collapsible JSON tree
     const searchBox = screen.getByRole('textbox', '模糊搜索接口 URL（如 messages/unread）...');
     const apiFilter = truth.pkg === DEFAULT_SAMPLE_PKG ? 'workspace/tokens' : 'api/';
     await searchBox.fill(apiFilter);
@@ -174,7 +184,7 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     const respBox = await respScrollArea.boundingBox();
     expect(respBox).not.toBeNull();
     expect(respBox!.height).toBeGreaterThan(20);
-    expect(respBox!.height).toBeLessThanOrEqual(400);
+    expect(respBox!.height).toBeLessThanOrEqual(580);
 
     // Verify zero-copy JsonTape leaf click-to-copy and background "复制结果" pretty formatting
     const firstJsonLeaf = screen.getByRole('button', /^复制字段值 /).first();
@@ -202,10 +212,12 @@ describe('Network cURL standalone window E2E', { platforms: ['macos'] }, () => {
     await screen.getByRole('button', '收起结果').first().tap();
     await expect(screen.getByText('响应结果')).toBeHidden({ timeout: 10_000 });
 
-    // Act 5: Clear search and unpin restores live sync
+    // Act 5: Clear search and resume capture
     await screen.getByTestId('btn-net-clear-search').tap();
-    await screen.getByTestId('btn-net-unpin-banner').tap();
-    await expect(screen.getByTestId('net-pin-banner')).toBeHidden({ timeout: 10_000 });
+    await screen.getByTestId('btn-net-pause').tap();
+    await expect(screen.getByTestId('net-capture-status')).toContainText('采集中', {
+      timeout: 10_000,
+    });
     expect(readPid(truth.serial, truth.pkg)).toBe(truth.pid);
   });
 

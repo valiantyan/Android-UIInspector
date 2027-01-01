@@ -1,0 +1,31 @@
+{
+  "runner": "command+desktop",
+  "command": "./scripts/e2e-project.sh docs/tasks/0019-network-sticky-pin-dock",
+  "executed_at": "2026-12-31T18:47:38Z",
+  "results": [
+    {
+      "ac_id": "AC-01",
+      "status": "PASS",
+      "log": "evidence/AC-01.log",
+      "summary": "inspector-app 离线单元测试 102/102 全绿（覆盖吸顶固定防缓冲淘汰与 Pending 原地更新、下方实时流不冻结、分栏拖拽钳位与一键放大还原、以及普通卡片视口自适应响应高度）"
+    },
+    {
+      "ac_id": "AC-02",
+      "status": "PASS",
+      "log": "evidence/AC-02.log",
+      "summary": "桌面真机 E2E 通过：吸顶槽自动展开响应、一键放大突破 380px 并可还原、下方新流量实时流入且吸顶不跳动、搜索不隐藏固定项、切换固定与取消固定全部实测通过"
+    },
+    {
+      "ac_id": "AC-03",
+      "status": "PASS",
+      "log": "evidence/AC-03.log",
+      "summary": "既有网络请求窗口桌面 E2E 3/3 全绿回归：URL 检索高亮跳转、cURL 展开复制、JSON 树折叠与格式化复制、JSON/TXT/Excel 导出全部通过"
+    },
+    {
+      "ac_id": "AC-04",
+      "status": "PASS",
+      "log": "evidence/AC-04.log",
+      "summary": "CI=true ./scripts/check-project.sh 全绿（store.rs 仅减不增基线、全仓生产文件 < 1,000 行、AgentPureSelfTest、cargo fmt、cargo clippy -D warnings、cargo test --workspace）"
+    }
+  ]
+}
