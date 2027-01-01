@@ -12,7 +12,6 @@ on:
   push:
     branches:
       - main
-      - valiantyan/feat-integrate-agent-scaffold
 
 permissions:
   contents: read

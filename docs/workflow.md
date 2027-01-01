@@ -67,7 +67,7 @@
 ## 4. 端到端研发闭环
 
 ### Step 1：拉取特性分支
-- 从当前基准分支（日常迭代为 `main`；`AgentScaffold` 专项验证轨为独立基线分支 `valiantyan/feat-integrate-agent-scaffold`）创建独立特性分支，前缀遵循 `feat/`、`fix/`、`refactor/`、`perf/`、`chore/`、`docs/`。
+- 从最新 `main` 创建独立特性分支，前缀遵循 `feat/`、`fix/`、`refactor/`、`perf/`、`chore/`、`docs/`。
 - 提交信息遵循 Conventional Commits，例如：`feat(app): ...`、`fix(adb): ...`、`refactor(app): ...`、`chore(ci): ...`。
 
 ### Step 2：本地全量质量门禁与单元测试
@@ -95,8 +95,8 @@
   gh pr checks --watch
   ```
 - **云端 CI 排队拥堵处理**：若 `check-macos`（`macOS scaffold / agent / fmt / clippy / test`）因 GitHub hosted `macos-latest` runner 容量紧张连续 2 次排队满 10 分钟仍未启动或被取消（`steps: []`），**严禁静默绕过 CI 直接合入**；必须如实报告排队超时状态，由用户明确选择「继续等待/重试云端 CI」或「基于本机全量 `./scripts/build-agent.sh` + `./scripts/check.sh` + E2E 绿灯合入并执行 `./scripts/publish-release.sh` 本地兜底发版」。
-- CI 全部绿灯后执行 Squash 合并并删除远端特性分支（注意：专项验证轨的 PR 合入专项基线分支，不合入 `main`）。
-- 仅当合入 `main` 且按第 2 节规则需要发布 GitHub Release 时，在最新 `main` 上打 `vX.Y.Z` 标签推送触发 `.github/workflows/release.yml` 并跟踪验收：
+- CI 全部绿灯后执行 Squash 合并并删除远端特性分支。
+- 合入 `main` 后若按第 2 节规则需要发布 GitHub Release，在最新 `main` 上打 `vX.Y.Z` 标签推送触发 `.github/workflows/release.yml` 并跟踪验收：
   ```bash
   git tag -a vX.Y.Z -m "Release vX.Y.Z"
   git push origin vX.Y.Z
@@ -120,7 +120,6 @@
   1. 每次在 `Android-UIInspector` 完成新需求或 Bug 修复的验收后，在 PR 模板「AgentScaffold 检验记录」中显式评估：四阶段文档流、`verify-tasks.py`、`generate-e2e-report.py`、`e2e.sh`、`check.sh` 或 `pr-policy` 是否存在 Bug、误报、漏检或高摩擦点。
   2. 一旦在真实任务中复现问题，**不要在本仓库直接魔改上述 12 个锁定文件**；直接向 `valiantyan/AgentScaffold` 提交 GitHub Issue（注明来源任务编号、触发命令、实际现象、期望改进与最小复现证据）。
   3. 优先在 `valiantyan/AgentScaffold` 完成修复并合入 `main`，再将更新后的核心文件逐字节同步回本仓库，并更新本节基线 commit SHA。
-- **独立验证分支说明**：当前独立分支 `valiantyan/feat-integrate-agent-scaffold` 从 `main` 切出专门用于承载 `AgentScaffold` 接入与持续实战检验，**不合并回 `main`**；后续用于验收检验的新需求/Bug 分支可基于该分支切出，并以该分支作为 PR 目标分支触发完整 `pr-policy` + `check-macos` 门禁。
 
 ---
 

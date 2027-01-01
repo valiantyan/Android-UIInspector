@@ -8,7 +8,7 @@
 
 ![Android UI Inspector 工作区](./docs/screenshots/workspace.png)
 
-### 独立网络请求窗口：多行高亮 cURL、可折叠 JSON 树与固定防抖
+### 独立网络请求窗口：多行高亮 cURL、吸顶固定分栏与可折叠 JSON 树
 
 ![Android UI Inspector 网络请求窗口](./docs/screenshots/network-window.png)
 
@@ -25,7 +25,7 @@
   - 完整支持「深色液态玻璃 / 浅色液态玻璃」双主题（默认跟随系统外观，支持顶栏一键切换并持久化至本地配置）。
 - **零配置自动挂载与安全降级**
   - 适配 **Android 8.0+（API 26+）**、32/64 位进程与工作资料；通过 ADB 发现运行中的 `debuggable` 进程，自动推送并挂载内置 JVMTI 探针（16KB 页对齐 `.so` + 只读 `.dex`），目标 App 无需 `INTERNET` 权限，重复附着复用通道不闪退；启动页内置无线连接（`adb connect host:port`）与「重启 ADB」快捷入口。
-  - 遇到 Release 包或低版本设备（API < 26）时，自动安全降级为纯 ADB 只读检视模式，工作区二级条提供可点击的降级原因常驻入口，且拔线/掉线时主动标记断连。
+  - 遇到 Release 包或低版本设备（API < 26）时，自动启用 `shell` UID 常驻 `app_process` Helper 高速只读检视（受限机型无感回退 `screencap` + `uiautomator`），工作区二级条提供可点击的降级原因常驻入口，且拔线/掉线时主动标记断连。
   - 启动时后台静默检测 `adb` 环境：正常时直接进入启动页，异常时展示内置 ADB 配置引导与健康检查页（支持 Homebrew 命令复制、官方 Platform-Tools 下载页、自定义 `adb` 路径与一键重启 ADB 服务）。
 - **多窗口画布拾取与视图树检视**
   - 同步采集 `Activity`、`Fragment`、`Dialog`、`PopupWindow`、`Toast` 及悬浮窗多窗口层级（为浮窗预留保底节点预算，超限截断时在树顶明确提示）。
@@ -36,7 +36,7 @@
   - 支持 `dp | px` 单位切换、2×2 `Padding / Margin` 网格热改、失焦自动提交与自然单位/短 Hex 解析（如 `16dp`、`48px`、`14sp`、`#FFF`），实时修改宽高、可见性、颜色、文字、字号与位移/缩放/旋转（Compose 安全支持 `GraphicsLayer` 变换热改）；所有改动仅在手机内存生效，内置 `Diff` 抽屉支持 XML（含属性转义与 `scaleType`）/ Compose（含 `Modifier.graphicsLayer`）片段复制、单节点还原与一键全部还原。
 - **零配置网络抓包与独立 cURL 查看窗口**
   - 复用现有 JVMTI 探针通道，免手机代理、免装 CA 证书即可在进程内直接捕获目标 Debug App 的 `OkHttp`（Retrofit 等）与 `HttpURLConnection` / `HttpsURLConnection` 明文请求，严格单进程隔离，支持手动「重扫客户端」与已挂载 OkHttp 数量显示。
-  - 进入工作区后自动后台静默采集（内存保留最近 500 条，文本/JSON 单条上限 2MB + 32MB 总缓冲预算防 OOM，二进制仅展示类型与大小）；点击顶栏「网络请求」按钮弹出独立窗口并排对照，采用虚拟化列表与按需懒计算缓存保证数百条记录顺滑滚动；每条卡片默认紧凑展示 URL、点击 URL 展开完整多行语法高亮 `curl`（展开后仅点顶栏收起防误触）并支持一键复制，点击「查看结果」可展开虚拟化定高、带双向滚动条且默认全收起的语法高亮 JSON 折叠树（叶子值/错误堆栈/响应头均支持点击一键复制）；支持卡片「固定」冻结当前视图防新请求闪烁滚动、URL 模糊搜索高亮定位、「仅失败」快捷筛选、`GET/POST/PUT/PATCH/DELETE` 方法筛选，以及顶栏「导出 ▾」支持按 JSON / TXT / 原生 Excel（`.xlsx`）三种格式将全部 / 仅成功 / 仅失败 / 当前可见请求后台导出（精简保留 `method`、`url`、`curl`、请求头与结果 5 项核心信息）并在 Finder 中一键定位。
+  - 进入工作区后自动后台静默采集（内存保留最近 500 条，文本/JSON 单条上限 2MB + 32MB 总缓冲预算防 OOM，二进制仅展示类型与大小）；点击顶栏「网络请求」按钮弹出独立窗口并排对照，采用虚拟化列表与 24B `JsonTape` 零拷贝引擎保证数百条记录与大响应顺滑滚动；每条卡片默认紧凑展示 URL、点击 URL 展开完整多行语法高亮 `curl`（展开后仅点顶栏收起防误触）并支持一键复制，点击「查看结果」可展开随视口自适应高度（380～560px）、带双向滚动条且默认全收起的语法高亮 JSON 折叠树（叶子值/错误堆栈/响应头均支持点击一键复制）；支持卡片「固定」停靠顶部可拖拽吸顶分栏（取消高度上限、支持一键「放大 ⤢ / 还原 ⤡」，下方列表保持实时流入且固定项免受环形缓冲淘汰）、URL 模糊搜索高亮定位、「仅失败」快捷筛选、`GET/POST/PUT/PATCH/DELETE` 方法筛选，以及顶栏「导出 ▾」支持按 JSON / TXT / 原生 Excel（`.xlsx`）三种格式将全部 / 仅成功 / 仅失败 / 当前可见请求后台流式导出（精简保留 `method`、`url`、`curl`、请求头与结果 5 项核心信息）并在 Finder 中一键定位。
 - **切页自动同步、零插件源码跳转与崩溃日志**
   - 开启自动同步后，手机端切页或弹窗自动防抖刷新快照；内置实时 ADB / 崩溃日志抽屉，支持按级别/Agent 过滤、按当前筛选结果复制与未读错误提醒。
   - 按包名可选关联本地 Android 源码目录（本地只读并行 XML `@+id` 与惰性 `.kt` `testTag` 倒排索引，支持 Compose 祖先回溯，自动拦截根目录与系统/家目录误扫），点击控件、`OnClick` 或顶部 `Activity / Fragment` 徽标直接唤起 Android Studio / IntelliJ IDEA / VS Code / Cursor / Windsurf / Trae / Antigravity / Zed 定位对应文件与行号。
